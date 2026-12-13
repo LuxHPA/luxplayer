@@ -28,6 +28,11 @@ At start the player reads which formats and rates the device takes and
 declares them to the server.
 When the connection breaks it reconnects, waiting 250 ms, doubled after each
 failure up to 10 s.
+A refusal of the server, other than a player ID still in use, ends the
+player, and so does a 401 or 403 answer to the connection: through its
+reverse proxy LuxDSP takes only players with a session, which
+.B luxplayer
+does not open.
 .PP
 Each option is given once, except
 .BR \-d .
@@ -49,7 +54,12 @@ A
 .B ws://
 or
 .B wss://
-URL, such as the address of a reverse proxy, gives the scheme, host and port of the server.
+URL gives the scheme, host and port of the server.
+The player connects to the WebSockets
+.B /player/control
+and
+.B /player/audio
+of the server.
 Required, with
 .BR \-I .
 .TP
