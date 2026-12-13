@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="LuxHPA.Player/LuxHPA.Player.csproj" />
+  <Project Path="LuxHPA.Player.Cli/LuxHPA.Player.Cli.csproj" />
+  <Project Path="LuxHPA.Player.Tests/LuxHPA.Player.Tests.csproj" />
+</Solution>

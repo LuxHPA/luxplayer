@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <RootNamespace>LuxHPA.Player</RootNamespace>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="luxplayer" />
+    <InternalsVisibleTo Include="LuxHPA.Player.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\luxoutput\LuxHPA.Output\LuxHPA.Output.csproj" />
+    <ProjectReference Include="..\..\luxprotocol\LuxHPA.Protocol\LuxHPA.Protocol.csproj" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,292 @@
+.TH LUXPLAYER 1 "December 13, 2026" "LuxHPA" "LuxHPA Manual"
+.SH NAME
+luxplayer \- network audio player for LuxDSP
+.SH SYNOPSIS
+.B luxplayer
+.B \-w
+.IR host [: port ]
+.B \-I
+.I id
+.RI [ options ]
+.br
+.B luxplayer
+.BR \-l " | " \-t " | " \-h
+.br
+.B luxplayer
+.B \-L
+.RB [ \-o
+.IR device ]
+.SH DESCRIPTION
+.B luxplayer
+connects to a LuxDSP server, registers under a stable player ID and plays
+the PCM or DSD stream the server sends, bit-perfect, on an output device or
+on standard output.
+The outputs are ALSA on Linux, CoreAudio on macOS, OSS on FreeBSD, WASAPI and
+ASIO on Windows.
+.PP
+At start the player reads which formats and rates the device takes and
+declares them to the server.
+When the connection breaks it reconnects, waiting 250 ms, doubled after each
+failure up to 10 s.
+.PP
+Each option is given once, except
+.BR \-d .
+.BR \-l ,
+.B \-t
+and
+.B \-h
+go alone,
+.B \-L
+alone or with
+.BR \-o .
+.B \-h
+lists only the options of the platform it runs on.
+.SH OPTIONS
+.TP
+\fB\-w\fR, \fB\-\-middleware\fR \fIhost\fR[:\fIport\fR]
+The LuxDSP server, by name or address; port 8791 by default.
+Required, with
+.BR \-I .
+.TP
+\fB\-I\fR, \fB\-\-player\-id\fR \fIid\fR
+The stable player ID: 1 to 128 characters from [A\-Za\-z0\-9._\-].
+.TP
+\fB\-n\fR, \fB\-\-name\fR \fIname\fR
+The player name, cut to 64 bytes, with no control characters.
+Default: the player ID.
+.TP
+\fB\-o\fR, \fB\-\-output\fR \fIdevice\fR
+The output device:
+.B default
+(the default), the system default device;
+.BR \- ,
+standard output; otherwise the name or number shown by
+.BR \-l ,
+or the full device ID.
+On Windows the device takes the prefix
+.B wasapi:
+or
+.BR asio: ,
+except for
+.B default
+and
+.BR \- .
+.TP
+.BR \-l ", " \-\-list\-devices
+List the output devices, numbered, with name and backend.
+.TP
+.BR \-L ", " \-\-list\-mixers
+On ALSA, list the volume controls of the
+.B \-o
+device; with an
+.B asio:
+device, list the WASAPI endpoints
+.B \-V
+takes.
+.TP
+\fB\-a\fR, \fB\-\-output\-params\fR \fIparams\fR
+The output parameters, colon-separated fields by backend; an empty field keeps
+its default.
+.RS
+.TP
+ALSA \fIb\fP:\fIp\fP:\fIf\fP:\fIm\fP:\fIr\fP:\fIe\fP
+.I b
+buffer, ms below 500, frames otherwise (default 40 ms);
+.I p
+period, count below 50, frames otherwise (default 4);
+.I f
+sample format, 16, 24, 24_3 or 32 (default the first of 32, 24, 24_3, 16 that
+opens);
+.I m
+1 for mmap, 0 for read/write (default mmap, then read/write);
+.I r
+flags, 1 to open the device twice before playing, 2 to open PCM at 44.1 kHz
+before native DSD;
+.I e
+1 for exclusive access, which needs a PCM that opens the hardware directly.
+.TP
+CoreAudio \fIe\fP
+1 for exclusive access (hog mode).
+.TP
+OSS \fIb\fP:\fIf\fP:\fIe\fP
+.I b
+buffer in ms, as four fragments, 1 to 1000 (default 40);
+.I f
+sample format, 16, 24_3 or 32 (default the first of 32, 24_3, 16 that opens);
+.I e
+1 for exclusive access, which needs the sysctls
+.BI dev.pcm. N .bitperfect=1
+and
+.BI dev.pcm. N .play.vchans=0\fR.
+.TP
+WASAPI \fIl\fP:\fIe\fP:\fIf\fP
+.I l
+latency in ms on top of one device period (default one device period);
+.I e
+1 for exclusive access;
+.I f
+sample format, 16, 24 (packed) or 32 (default the first of 32, 24, 16 that
+opens).
+.TP
+ASIO \fIl\fP
+Latency in ms (default the largest buffer of the driver).
+.TP
+standard output \fIf\fP
+Sample format, 16, 24 (packed) or 32 (default 32), interleaved little endian.
+.RE
+.TP
+\fB\-b\fR, \fB\-\-buffers\fR :\fIoutput\fR
+The output buffer in KB, at least 16; default 4096.
+.TP
+\fB\-C\fR, \fB\-\-idle\-seconds\fR \fItimeout\fR
+Close the output device after
+.I timeout
+idle seconds.
+By default it stays open.
+.TP
+\fB\-d\fR, \fB\-\-log\fR \fIlog\fR=\fIlevel\fR
+The log level of
+.I log
+.RB ( all ", " output " or " middleware ),
+one of
+.BR warn " (default), " info ", " debug " or " sdebug .
+.TP
+\fB\-f\fR, \fB\-\-log\-file\fR \fIlogfile\fR
+Append standard error, with the log, to
+.IR logfile .
+If the file does not open, the log stays on standard error.
+.TP
+\fB\-p\fR, \fB\-\-priority\fR \fIpriority\fR
+Linux, ALSA: the real-time priority of the output thread, 1 to 99; default 45.
+.TP
+\fB\-P\fR, \fB\-\-pid\-file\fR \fIfilename\fR
+Linux and FreeBSD: write the process ID to
+.IR filename ,
+removed at exit.
+.TP
+\fB\-r\fR, \fB\-\-rates\fR \fIrates\fR[:\fIdelay\fR]
+The sample rates offered, among those the device takes:
+.I max
+or
+.IR min \- max ,
+taken from the standard rates 8000 to 1536000 Hz plus
+.IR max ;
+or a list
+.IR rate1 , rate2 ,...
+of at most 20.
+.I delay
+is a pause in ms when the rate changes.
+Default: every rate the device takes; 44100 on standard output.
+.TP
+\fB\-D\fR, \fB\-\-dsd\fR [\fIdelay\fR][:\fIformat\fR]
+The device takes DSD.
+The value is optional and is taken unless the next argument starts with
+.BR \- .
+.I delay
+is a pause in ms when switching between PCM and DSD.
+DSD is declared to the server only with
+.B \-g hardware
+or
+.BR fixed ;
+with software volume the server sends PCM.
+.I format
+by backend, the first being the default:
+.RS
+.TP
+ALSA
+.BR dop ", " dop24 ", " dop24_3 ,
+or native
+.BR u8 ", " u16le ", " u16be ", " u32le ", " u32be .
+.TP
+CoreAudio, OSS
+.BR dop .
+.TP
+WASAPI
+.BR dop " (32-bit) or " dop24 ;
+.B \-D
+needs exclusive access,
+.B \-a
+:1.
+.TP
+ASIO
+.BR dop " or " u8
+(native DSD).
+.TP
+standard output
+.B dop
+in the
+.B \-a
+container, or native
+.BR u8 ", " u16le " or " u32le
+in a 32-bit container, aligned to its high end.
+.RE
+.TP
+\fB\-V\fR, \fB\-\-mixer\fR \fIcontrol\fR[,\fIindex\fR]
+Implies
+.BR "\-g hardware" .
+On ALSA, the volume control, index 0 by default; the output opens only on a
+card that has it, and at each open the other playback controls are unmuted
+and set to full volume.
+With an
+.B asio:
+device,
+.I control
+is the WASAPI render endpoint of the same DAC, by name or ID.
+.TP
+\fB\-g\fR, \fB\-\-volume\fR \fBsoftware\fR|\fBhardware\fR|\fBfixed\fR
+Who sets the volume:
+.B software
+(default), the player on the samples;
+.BR hardware ,
+the device, through
+.B \-V
+on ALSA and ASIO;
+.BR fixed ,
+unity gain.
+Standard output does not take
+.BR hardware .
+.TP
+.BR \-t ", " \-\-version
+Print the version and the license notice.
+.TP
+.BR \-? ", " \-h ", " \-\-help
+Print the options of this platform and the build features.
+.SH EXIT STATUS
+.TP
+0
+The action ended, or the player stopped on SIGINT, SIGTERM, SIGQUIT or SIGHUP
+(Ctrl+C or Ctrl+Break on Windows).
+.TP
+1
+An error, printed on standard error as
+.BI "luxplayer: " error .
+.SH EXAMPLES
+List the output devices:
+.PP
+.EX
+luxplayer \-l
+.EE
+.PP
+Play on device 2, at 44.1 to 384 kHz, with the ALSA control PCM for the
+volume and DSD as DoP:
+.PP
+.EX
+luxplayer \-w luxdsp.local \-I livingroom \-o 2 \-r 44100\-384000 \-V PCM \-D
+.EE
+.PP
+Play on an ASIO device, with the volume of the WASAPI endpoint of the same DAC
+and native DSD:
+.PP
+.EX
+luxplayer \-w 192.168.1.10 \-I studio \-o "asio:USB DAC ASIO" \e
+    \-V "Speakers (USB DAC)" \-D :u8
+.EE
+.PP
+Write 24-bit samples at 44.1 kHz to standard output:
+.PP
+.EX
+luxplayer \-w 192.168.1.10 \-I pipe \-o \- \-a 24 \-r 44100 |
+    aplay \-t raw \-f S24_3LE \-c 2 \-r 44100
+.EE
+.SH SEE ALSO
+.BR luxdsp (8)

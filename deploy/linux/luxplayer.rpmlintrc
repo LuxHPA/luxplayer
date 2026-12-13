@@ -1,0 +1,2 @@
+# rpmlint filters of the luxplayer rpm: the program lives in /opt/luxplayer.
+addFilter("dir-or-file-in-opt")

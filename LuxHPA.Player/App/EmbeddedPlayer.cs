@@ -1,0 +1,196 @@
+using LuxHPA.Output;
+using LuxHPA.Player.Configuration;
+using LuxHPA.Player.Diagnostics;
+using LuxHPA.Player.Middleware;
+using LuxHPA.Player.Outputs;
+using LuxHPA.Player.Platform;
+using LuxHPA.Protocol.Messages;
+
+namespace LuxHPA.Player.App;
+
+/// <summary>
+/// A player running inside another application, on a thread of its own, as the player of a LuxDSP server. The
+/// process services of the command line stay off: no signal handlers, no PID file and no stderr redirection.
+/// The log and the stop request are process-wide, so one player runs at a time; once stopped, a new one can
+/// start in the same process.
+/// </summary>
+/// <remarks>The application sets the properties of an <see cref="AppConfig"/>, which <see cref="Start"/>
+/// validates, and can select an output of the Android drivers in <see cref="AppConfig.Android"/>. It can hand
+/// the configuration an <see cref="EmbedderVolume"/>, which owns the volume, an <see cref="EmbedderRemote"/>,
+/// whose buttons reach LMS as IR codes, and an <see cref="OutputRelease"/>, which gives the device to others
+/// for a while: the output closes as soon as playback is held and opens again at the next control that plays,
+/// with the connection to the LuxDSP server kept.</remarks>
+public sealed class EmbeddedPlayer : IDisposable
+{
+    #region Static fields
+
+    /// <summary>
+    /// 1 while an embedded player exists, 0 otherwise
+    /// </summary>
+    private static int s_running;
+
+    #endregion
+
+    #region Fields
+
+    /// <summary>
+    /// The configuration the player runs with
+    /// </summary>
+    private readonly AppConfig _config;
+
+    /// <summary>
+    /// Receives the log lines; null writes them to stderr
+    /// </summary>
+    private readonly Action<LogRecord>? _log;
+
+    /// <summary>
+    /// The thread the player runs on
+    /// </summary>
+    private readonly Thread _thread;
+
+    /// <summary>
+    /// Why the run ended, null when it ended cleanly; written by the player thread before it ends
+    /// </summary>
+    private string? _failure;
+
+    /// <summary>
+    /// Why the server refused the player, when its refusal ended the run; written by the player thread before it ends
+    /// </summary>
+    private RejectCode? _rejection;
+
+    /// <summary>
+    /// The player thread has been joined
+    /// </summary>
+    private bool _joined;
+
+    #endregion
+
+    #region Constructor
+
+    /// <summary>
+    /// Builds the player and its thread, not started
+    /// </summary>
+    /// <param name="config">The validated configuration</param>
+    /// <param name="log">Receives the log lines; null writes them to stderr</param>
+    private EmbeddedPlayer(AppConfig config, Action<LogRecord>? log)
+    {
+        this._config = config;
+        this._log = log;
+        this._thread = new Thread(this.Run) { Name = "luxplayer" };
+    }
+
+    #endregion
+
+    #region Public methods
+
+    /// <summary>
+    /// Validates <paramref name="config"/> and starts the player. Its log lines go to <paramref name="log"/>,
+    /// or else to stderr.
+    /// </summary>
+    /// <param name="config">The configuration of the player</param>
+    /// <param name="log">Receives the log lines; null writes them to stderr</param>
+    /// <returns>The running player</returns>
+    /// <exception cref="PlayerException">The configuration is not valid for an embedded player, or a player
+    /// already runs in this process</exception>
+    public static EmbeddedPlayer Start(AppConfig config, Action<LogRecord>? log)
+    {
+        if (config.PidFile is not null || config.LogFile is not null)
+            throw new PlayerException("an embedded player has no PID file or log file");
+        if (config.Middleware is null)
+            throw new PlayerException("an embedded player requires the LuxDSP server (-w)");
+        config.Validate();
+        if (Interlocked.CompareExchange(ref s_running, 1, 0) != 0)
+            throw new PlayerException("a player is already running in this process");
+        Shutdown.Clear();
+        EmbeddedPlayer player = new EmbeddedPlayer(config, log);
+        PlayingStream.Changed = stream => player.StreamChanged?.Invoke(stream);
+        try
+        {
+            player._thread.Start();
+        }
+        catch (OutOfMemoryException error)
+        {
+            PlayingStream.Changed = null;
+            Volatile.Write(ref s_running, 0);
+            throw new PlayerException($"player thread not started: {error.Message}");
+        }
+        return player;
+    }
+
+    /// <summary>
+    /// Stops the player, waits for its thread and returns how the run ended
+    /// </summary>
+    /// <returns>Null when the run ended cleanly, else the error</returns>
+    public string? Stop()
+    {
+        if (this._joined)
+            return this._failure;
+        this._joined = true;
+        Shutdown.Request();
+        this._thread.Join();
+        PlayingStream.Changed = null;
+        Volatile.Write(ref s_running, 0);
+        return this._failure;
+    }
+
+    /// <summary>
+    /// Stops the player, as <see cref="Stop"/>
+    /// </summary>
+    public void Dispose() => this.Stop();
+
+    #endregion
+
+    #region Private methods
+
+    /// <summary>
+    /// The body of the player thread: resolves the output and runs the player until it stops, recording why
+    /// it failed
+    /// </summary>
+    private void Run()
+    {
+        try
+        {
+            Actions.ResolveOutput(this._config);
+            Client.Run(this._config, this._log);
+        }
+        catch (Exception error)
+        {
+            this._failure = error is PlayerException || error is OutputException ? error.Message : "the player panicked";
+            this._rejection = (error as PlayerException)?.Rejection;
+        }
+    }
+
+    #endregion
+
+    #region Properties
+
+    /// <summary>
+    /// What the open output plays and the underruns counted on it; null while no output is open. Reading it
+    /// does not allocate.
+    /// </summary>
+    public PlayerStream? Stream => PlayingStream.Read();
+
+    /// <summary>
+    /// What the library opened the open output with: access, physical rate, hardware volume; null while no
+    /// output is open
+    /// </summary>
+    public OpenedOutput? Output => PlayingStream.Output()?.Opened;
+
+    /// <summary>
+    /// Why the server refused the player, when its refusal ended the run; read after <see cref="Stop"/>
+    /// </summary>
+    public RejectCode? Rejection => this._rejection;
+
+    /// <summary>
+    /// Whether the player has ended on its own; <see cref="Stop"/> then returns why
+    /// </summary>
+    public bool Finished => !this._thread.IsAlive;
+
+    /// <summary>
+    /// Raised with <see cref="Stream"/> when the output opens, when it closes, with null, and when the underruns
+    /// counted on it change; on the output thread of the player, which the handler must leave at once
+    /// </summary>
+    public event Action<PlayerStream?>? StreamChanged;
+
+    #endregion
+}

@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>luxplayer</AssemblyName>
+    <RootNamespace>LuxHPA.Player.Cli</RootNamespace>
+    <!-- A publish gives one executable; the output library stays next to it, where the player loads it. -->
+    <PublishSingleFile>true</PublishSingleFile>
+    <PublishDocumentationFile>false</PublishDocumentationFile>
+    <PublishReferencesDocumentationFiles>false</PublishReferencesDocumentationFiles>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\LuxHPA.Player\LuxHPA.Player.csproj" />
+  </ItemGroup>
+
+</Project>

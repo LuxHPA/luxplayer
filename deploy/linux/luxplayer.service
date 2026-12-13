@@ -1,0 +1,24 @@
+[Unit]
+Description=LuxPlayer network audio player
+Documentation=man:luxplayer(1)
+After=network-online.target sound.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=luxplayer
+Group=luxplayer
+SupplementaryGroups=audio
+EnvironmentFile=/etc/luxplayer/luxplayer.env
+ExecStart=/opt/luxplayer/luxplayer $LUXPLAYER_OPTIONS
+Restart=always
+RestartSec=5s
+# The output thread runs at the real-time priority of -p, 45 by default.
+LimitRTPRIO=99
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

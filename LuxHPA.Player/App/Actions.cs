@@ -1,0 +1,237 @@
+using LuxHPA.Output;
+using LuxHPA.Player.Configuration;
+using System.Text;
+
+namespace LuxHPA.Player.App;
+
+/// <summary>
+/// The listings of <c>-l</c> and <c>-L</c>, and the resolution of the <c>-o</c> device
+/// </summary>
+public static class Actions
+{
+    #region Public methods
+
+    /// <summary>
+    /// Prints the output devices of this build to stdout, numbered as <c>-o</c> takes them
+    /// </summary>
+    public static void ListDevices()
+    {
+        Console.Out.Write("Output devices:\n");
+        IReadOnlyList<Device> devices = NativeOutput.Devices();
+        for (int i = 0; i < devices.Count; i++)
+            Console.Out.Write($"{DeviceLine(i + 1, devices[i])}\n");
+        Console.Out.Write("\n");
+    }
+
+    /// <summary>
+    /// Prints the volume controls of the <c>-o</c> device. With ASIO, whose <c>-V</c> takes a WASAPI endpoint
+    /// of the same DAC, prints the endpoints that offer a hardware volume.
+    /// </summary>
+    /// <param name="config">The configuration with the <c>-o</c> output</param>
+    /// <exception cref="PlayerException">The device does not resolve, or no card has its name</exception>
+    public static void ListMixers(AppConfig config)
+    {
+        ResolveOutput(config);
+        StringBuilder listing = new StringBuilder();
+        if (config.Output == OutputTarget.Alsa)
+        {
+            // The control device of the PCM, the card that the mixer of the output opens: hw:CARD=X for a CARD
+            // argument, hw:N for a card number
+            string pcm = config.Alsa.Device;
+            int colon = pcm.IndexOf(':');
+            string? card = pcm.Split(':', ',').FirstOrDefault(arg => arg.StartsWith("CARD=", StringComparison.Ordinal));
+            string number = colon < 0 ? "" : pcm.Substring(colon + 1).Split(',')[0];
+            string control;
+            if (card is not null)
+                control = $"hw:{card}";
+            else if (number.Length > 0 && number.All(char.IsAsciiDigit))
+                control = $"hw:{number}";
+            else
+                control = pcm;
+            IReadOnlyList<MixerControl> mixers;
+            try
+            {
+                mixers = NativeOutput.Mixers(new OutputConfig { Backend = Backend.Alsa, Device = control });
+            }
+            catch (OutputException e)
+            {
+                // -ENOENT and -ENODEV: no card answers to this name
+                throw new PlayerException(e.NativeCode == -2 || e.NativeCode == -19
+                    ? $"{control}: no card with mixer controls has this name"
+                    : $"{control}: {e.Message}");
+            }
+            listing.Append($"Volume controls for {control}\n");
+            foreach (MixerControl mixer in mixers)
+                listing.Append(mixer.Index == 0 ? $"   {mixer.Name}\n" : $"   {mixer.Name},{mixer.Index}\n");
+        }
+        else
+        {
+            listing.Append($"WASAPI endpoints with a hardware volume, for -V with ASIO {config.Asio.Clsid}\n");
+            foreach (MixerControl endpoint in NativeOutput.Mixers(new OutputConfig { Backend = Backend.Asio, Device = config.Asio.Clsid }))
+                listing.Append($"   {endpoint.Name} {endpoint.Id}\n");
+        }
+        Console.Out.Write(listing.Append('\n').ToString());
+    }
+
+    #endregion
+
+    #region Internal methods
+
+    /// <summary>
+    /// Turns the <c>-o</c> name, number or ID into the device of the backend: the full ID first, then the
+    /// number of the <c>-l</c> list, then the name. Any ALSA PCM name is taken as it is.
+    /// </summary>
+    /// <param name="config">The configuration whose <see cref="AppConfig.OutputDevice"/> is resolved</param>
+    /// <exception cref="PlayerException">No device, or several, answer to the selector</exception>
+    internal static void ResolveOutput(AppConfig config)
+    {
+        Backend backend;
+        bool numbered;
+        string id;
+
+        if (config.OutputDevice is not { } selector)
+            return;
+        config.OutputDevice = null;
+        switch (config.Output)
+        {
+            case OutputTarget.CoreAudio:
+                backend = Backend.CoreAudio;
+                break;
+            case OutputTarget.Alsa:
+                backend = Backend.Alsa;
+                break;
+            case OutputTarget.Oss:
+                backend = Backend.Oss;
+                break;
+            case OutputTarget.Wasapi:
+                backend = Backend.Wasapi;
+                break;
+            case OutputTarget.Asio:
+                backend = Backend.Asio;
+                break;
+            default:
+                return;
+        }
+        numbered = selector.Length > 0 && selector.All(char.IsAsciiDigit);
+        id = config.Output == OutputTarget.Alsa && !numbered ? selector : FindDevice(backend, selector, numbered);
+        switch (config.Output)
+        {
+            case OutputTarget.CoreAudio:
+                config.CoreAudioDevice = id;
+                break;
+            case OutputTarget.Alsa:
+                config.Alsa.Device = id;
+                break;
+            case OutputTarget.Oss:
+                config.Oss.Device = id;
+                break;
+            case OutputTarget.Wasapi:
+                config.Wasapi.Endpoint = id;
+                break;
+            case OutputTarget.Asio:
+                config.Asio.Clsid = id;
+                break;
+        }
+        config.Validate();
+    }
+
+    #endregion
+
+    #region Private methods
+
+    /// <summary>
+    /// The line of a device in the <c>-l</c> list
+    /// </summary>
+    /// <param name="number">The number of the device in the list</param>
+    /// <param name="device">The device</param>
+    /// <returns>Number, name, backend, ID when it differs from the name, and the description lines</returns>
+    private static string DeviceLine(int number, Device device)
+    {
+        StringBuilder line = new StringBuilder($"  {number} - {device.Name} [{device.Backend.ToString().ToLowerInvariant()}]");
+        if (device.Id != device.Name)
+            line.Append($" {device.Id}");
+        foreach (string part in (device.Description ?? "").Split('\n'))
+        {
+            string text = part.EndsWith('\r') ? part.Substring(0, part.Length - 1) : part;
+            if (text.Length > 0)
+                line.Append($" - {text}");
+        }
+        return line.ToString();
+    }
+
+    /// <summary>
+    /// Finds the device of <paramref name="backend"/> that answers to <paramref name="selector"/> in the <c>-l</c>
+    /// list: the full ID first, then the number, then the name
+    /// </summary>
+    /// <param name="backend">The backend of the <c>-o</c> output</param>
+    /// <param name="selector">The <c>-o</c> name, number or ID</param>
+    /// <param name="numbered">Whether the selector is all decimal digits</param>
+    /// <returns>The ID of the device</returns>
+    /// <exception cref="PlayerException">The number is a device of another backend, or no device or several
+    /// answer to the name</exception>
+    private static string FindDevice(Backend backend, string selector, bool numbered)
+    {
+        IReadOnlyList<Device> devices = NativeOutput.Devices();
+        List<int> named = new List<int>();
+
+        foreach (Device device in devices)
+        {
+            if (device.Backend == backend && SameId(device.Id, selector))
+                return device.Id;
+        }
+        if (numbered && int.TryParse(selector, out int number) && number >= 1 && number <= devices.Count)
+        {
+            Device device = devices[number - 1];
+            if (device.Backend != backend)
+            {
+                string other = device.Backend.ToString().ToLowerInvariant();
+                throw new PlayerException($"device {selector} of -l is a {other} device: use {other}:{selector}");
+            }
+            return device.Id;
+        }
+        for (int i = 0; i < devices.Count; i++)
+        {
+            if (devices[i].Backend == backend && devices[i].Name == selector)
+                named.Add(i);
+        }
+        if (named.Count == 1)
+            return devices[named[0]].Id;
+        if (named.Count == 0)
+        {
+            throw new PlayerException(
+                $"no {backend.ToString().ToLowerInvariant()} output device has the name, number or ID \"{selector}\"; -l lists the output devices");
+        }
+        StringBuilder message = new StringBuilder($"several output devices are named \"{selector}\"; use the number or the ID:");
+        foreach (int index in named)
+            message.Append('\n').Append(DeviceLine(index + 1, devices[index]));
+        throw new PlayerException(message.ToString());
+    }
+
+    /// <summary>
+    /// Whether a device ID is the one a selector names: Windows IDs compare ignoring the case of ASCII letters only,
+    /// the others exactly
+    /// </summary>
+    /// <param name="id">The ID of a listed device</param>
+    /// <param name="selector">The <c>-o</c> selector</param>
+    /// <returns>True when the selector is the ID</returns>
+    private static bool SameId(string id, string selector)
+    {
+        if (id.Length != selector.Length)
+            return false;
+        bool windows = OperatingSystem.IsWindows();
+        for (int i = 0; i < id.Length; i++)
+        {
+            char left = id[i];
+            char right = selector[i];
+            if (windows && char.IsAsciiLetterUpper(left))
+                left = (char)(left | 0x20);
+            if (windows && char.IsAsciiLetterUpper(right))
+                right = (char)(right | 0x20);
+            if (left != right)
+                return false;
+        }
+        return true;
+    }
+
+    #endregion
+}

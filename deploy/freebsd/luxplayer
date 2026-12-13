@@ -1,0 +1,42 @@
+#!/bin/sh
+#
+# PROVIDE: luxplayer
+# REQUIRE: LOGIN NETWORKING
+# KEYWORD: shutdown
+#
+# rc.d script of LuxPlayer, installed as /usr/local/etc/rc.d/luxplayer. daemon(8)
+# runs the player as luxplayer_user in the background, sends its output to
+# syslog and starts it again 5 seconds after it exits; the pid file is the one
+# of daemon(8).
+#
+# Variables of /etc/rc.conf:
+#   luxplayer_enable      YES starts LuxPlayer at boot (default NO)
+#   luxplayer_flags       the options of luxplayer(1); -w names the LuxDSP
+#                         server and -I the stable player ID
+#   luxplayer_user        the user the player runs as (default luxplayer)
+#   luxplayer_executable  the player (default /usr/local/luxplayer/luxplayer)
+
+. /etc/rc.subr
+
+name=luxplayer
+rcvar=luxplayer_enable
+load_rc_config $name
+
+: ${luxplayer_enable:=NO}
+: ${luxplayer_user:=luxplayer}
+: ${luxplayer_executable:=/usr/local/luxplayer/luxplayer}
+
+# The options and the user go to daemon(8): rc.subr would put luxplayer_flags
+# in front of the options of daemon(8) and start daemon(8) itself as
+# luxplayer_user, which then could not write its pid file.
+luxplayer_options=${luxplayer_flags}
+luxplayer_account=${luxplayer_user}
+luxplayer_flags=
+luxplayer_user=
+
+pidfile=/var/run/${name}.pid
+procname=/usr/sbin/daemon
+command=/usr/sbin/daemon
+command_args="-f -r -R 5 -S -T ${name} -u ${luxplayer_account} -P ${pidfile} ${luxplayer_executable} ${luxplayer_options}"
+
+run_rc_command "$1"

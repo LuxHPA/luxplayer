@@ -1,0 +1,880 @@
+using LuxHPA.Player.Middleware;
+using LuxHPA.Protocol;
+using LuxHPA.Protocol.Framing;
+using LuxHPA.Protocol.Messages;
+using System.Buffers;
+using System.Diagnostics;
+using System.IO.Pipelines;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+
+namespace LuxHPA.Player.Tests;
+
+/// <summary>
+/// Middleware mode end to end: the built player on the stdout output against a server played by the test on loopback.
+/// The checks follow the messages on the wire and their order
+/// </summary>
+public sealed class MiddlewareSessionTests
+{
+    #region Constants
+
+    /// <summary>The units of an audio block</summary>
+    private const uint BlockUnits = 1024;
+
+    /// <summary>The bytes of an audio block: stereo 32-bit PCM</summary>
+    private const int BlockBytes = (int)BlockUnits * 8;
+
+    /// <summary>Unity gain in 16.16</summary>
+    private const int UnityGain = 65_536;
+
+    /// <summary>A pause that cannot elapse during a test</summary>
+    private const uint HourMs = 3_600_000;
+
+    #endregion
+
+    #region Static fields
+
+    /// <summary>The session the server opens</summary>
+    private static readonly SessionId s_session = new SessionId(Convert.FromHexString("0123456789abcdef0123456789abcdef"));
+
+    /// <summary>A session other than the one the server opens</summary>
+    private static readonly SessionId s_otherSession = new SessionId(Convert.FromHexString("fedcba9876543210fedcba9876543210"));
+
+    /// <summary>The token of the audio lane</summary>
+    private static readonly AudioToken s_token = new AudioToken(Convert.FromHexString("abcdefabcdefabcdefabcdefabcdefab"));
+
+    #endregion
+
+    #region Public methods
+
+    /// <summary>
+    /// A session plays an epoch to its end, keeps the output for the next epoch of the same format, reopens it for
+    /// another rate, refuses the epochs it cannot play, answers the log requests between epochs, and when it reconnects
+    /// retries a duplicate player ID, which the server still holds after a broken connection, and ends with any other
+    /// refusal
+    /// </summary>
+    [Fact]
+    public void SessionPlaysEpochsAndReconnectsUntilRefused()
+    {
+        using FakeServer server = FakeServer.Start("middleware-session", "--rates", "44100,48000", "-d", "middleware=info");
+        ControlMessage.Hello hello = server.Handshake();
+        ControlMessage.Prepared prepared;
+        ControlMessage.PrepareFailed failed;
+        ControlMessage.PlaybackStatus ended;
+        ControlMessage.Stopped stopped;
+        ControlMessage.LogLines lines;
+        ControlMessage.Heartbeat beat;
+        ControlMessage.Hello again;
+
+        Assert.Equal("middleware-session", hello.PlayerId);
+        Assert.Equal("middleware-session", hello.Name);
+        Assert.Equal(ProtocolVersion.Current, hello.ProtocolVersion);
+        Assert.Contains(Pcm(48_000), hello.Capabilities.Formats.AsSpan().ToArray());
+        Assert.Contains(Pcm(44_100), hello.Capabilities.Formats.AsSpan().ToArray());
+        Assert.Null(hello.Info.Device.Capabilities);
+
+        // Between epochs: the log, the level of the log and the heartbeat
+        server.Send(new ControlMessage.LogRequest { Session = s_session, RequestId = 7, AfterSequence = 0, MaxLines = 32 });
+        lines = server.Expect<ControlMessage.LogLines>();
+        Assert.Equal(new WireU64(7), lines.RequestId);
+        Assert.Contains(lines.Lines.AsSpan().ToArray(), line => line.Message.Contains("ready on"));
+        server.Send(new ControlMessage.SetLogLevel { Session = s_session, RequestId = 8, Level = LogLevel.Info });
+        Assert.Equal(LogLevel.Info, server.Expect<ControlMessage.LogLevelApplied>().Level);
+        server.Send(new ControlMessage.Heartbeat { Session = s_session, Nonce = 99 });
+        beat = server.ExpectEcho(99);
+        Assert.Equal(new WireU64(99), beat.Nonce);
+
+        // The epochs the player cannot play
+        server.Send(Prepare(s_otherSession, 1, Pcm(48_000)));
+        failed = server.Expect<ControlMessage.PrepareFailed>();
+        Assert.Equal(ErrorCode.InvalidState, failed.Code);
+        Assert.Equal("epoch of another session", failed.Message);
+        server.Send(Prepare(s_session, 1, Pcm(96_000)));
+        failed = server.Expect<ControlMessage.PrepareFailed>();
+        Assert.Equal(new WireU64(1), failed.Epoch);
+        Assert.Equal(ErrorCode.UnsupportedFormat, failed.Code);
+        Assert.Equal("format was not advertised by this player", failed.Message);
+
+        // An epoch played to its end
+        prepared = server.PrepareEpoch(2, Pcm(48_000));
+        Assert.Equal(Pcm(48_000), prepared.Format);
+        Assert.Equal(new WireU64(0), prepared.LatencyUnits);
+        Assert.Equal(VolumeControl.Software, prepared.Output.Volume);
+        Assert.Null(prepared.Output.Access);
+        Assert.Null(prepared.Output.DelayUs);
+        Assert.Equal(48_000u, Assert.IsType<DeviceFormat.Pcm>(prepared.Output.Format).SampleRateHz);
+        server.SetVolume(2, UnityGain);
+        for (ulong block = 0; block < 4; block++)
+            server.SendAudio(2, block, block * BlockUnits);
+        server.Send(new ControlMessage.EndOfStream { Session = s_session, Epoch = 2, NextSequence = 4, EndPosition = 4 * BlockUnits });
+        server.Send(new ControlMessage.Start { Session = s_session, Epoch = 2 });
+        ended = server.ExpectStatus(PlaybackState.Ended);
+        Assert.Equal(new WireU64(4 * BlockUnits), ended.Position);
+        Assert.Equal(new WireU64(0), ended.BufferedUnits);
+        Assert.Equal(new WireU64(4 * BlockBytes), ended.TotalConsumedBytes);
+        server.Send(new ControlMessage.Stop { Session = s_session, Epoch = 2 });
+        stopped = server.Expect<ControlMessage.Stopped>();
+        Assert.Equal(new WireU64(2), stopped.Epoch);
+        Assert.Equal(new WireU64(4 * BlockUnits), stopped.Position);
+
+        // The output stays open for an epoch of the same format, and a Flush ends it
+        server.PrepareEpoch(3, Pcm(48_000));
+        server.Send(new ControlMessage.Flush { Session = s_session, Epoch = 3 });
+        Assert.Equal(new WireU64(3), server.Expect<ControlMessage.Flushed>().Epoch);
+
+        // What arrives for an epoch that ended is dropped; another rate reopens the output
+        server.Send(new ControlMessage.Stop { Session = s_session, Epoch = 3 });
+        prepared = server.PrepareEpoch(4, Pcm(44_100));
+        Assert.Equal(44_100u, Assert.IsType<DeviceFormat.Pcm>(prepared.Output.Format).SampleRateHz);
+        server.Send(new ControlMessage.Stop { Session = s_session, Epoch = 4 });
+        stopped = server.Expect<ControlMessage.Stopped>();
+        Assert.Equal(new WireU64(4), stopped.Epoch);
+        Assert.Equal(new WireU64(0), stopped.Position);
+
+        // A broken connection is reconnected, a duplicate player ID is retried, and another refusal ends the player
+        server.Disconnect();
+        again = server.AcceptHello();
+        Assert.Equal("middleware-session", again.PlayerId);
+        server.Send(new ControlMessage.Reject { Code = RejectCode.DuplicatePlayerId, Message = "taken" });
+        again = server.AcceptHello();
+        Assert.Equal("middleware-session", again.PlayerId);
+        server.Send(new ControlMessage.Reject { Code = RejectCode.IdentityCollision, Message = "collides" });
+        Assert.Equal(1, server.WaitForExit());
+        Assert.Contains("middleware rejected player (DuplicatePlayerId): taken; reconnecting in", server.Errors);
+        Assert.Contains("middleware rejected player (IdentityCollision): collides", server.Errors);
+    }
+
+    /// <summary>
+    /// A <c>Welcome</c> of another protocol version ends the player at its first handshake, without its audio lane
+    /// </summary>
+    [Fact]
+    public void WelcomeOfAnotherProtocolVersionEndsThePlayer()
+    {
+        using FakeServer server = FakeServer.Start("middleware-welcome-version");
+
+        server.AcceptHello();
+        server.Send(new ControlMessage.Welcome
+        {
+            Session = s_session, AudioToken = s_token, AudioPort = 1, HeartbeatIntervalMs = 250, TimeoutMs = 30_000,
+            ProtocolVersion = ProtocolVersion.Current + 1,
+        });
+        Assert.Equal(1, server.WaitForExit());
+        Assert.Contains(
+            $"middleware protocol version {ProtocolVersion.Current + 1}, player protocol version {ProtocolVersion.Current}: update the player",
+            server.Errors);
+    }
+
+    /// <summary>
+    /// A refusal for the protocol version ends the player at its first handshake, with the reason of the server on
+    /// stderr
+    /// </summary>
+    [Fact]
+    public void ProtocolVersionRefusalEndsThePlayer()
+    {
+        using FakeServer server = FakeServer.Start("middleware-version");
+        const string reason = "Update LuxPlayer: LuxPlayer protocol 0, LuxDSP protocol 1";
+
+        server.AcceptHello();
+        server.Send(new ControlMessage.Reject { Code = RejectCode.ProtocolVersionMismatch, Message = reason });
+        Assert.Equal(1, server.WaitForExit());
+        Assert.Contains($"middleware rejected player (ProtocolVersionMismatch): {reason}", server.Errors);
+    }
+
+    /// <summary>
+    /// The finite controls of a playing epoch report their phases: a pause applies and completes, a repeated command ID
+    /// is stale, a skip reports the units it advanced, and the controls queued behind a running pause are superseded
+    /// by the Stop that ends the epoch, before its Stopped
+    /// </summary>
+    [Fact]
+    public void FiniteControlsReportTheirPhasesUntilStopSupersedesThem()
+    {
+        using FakeServer server = FakeServer.Start("middleware-controls", "--rates", "48000");
+        ControlMessage.ControlResult result;
+        ControlMessage.VolumeApplied volume;
+        Dictionary<ulong, List<ControlPhase>> phases;
+
+        server.Handshake();
+        server.PrepareEpoch(1, Pcm(48_000));
+        server.SetVolume(1, UnityGain);
+        for (ulong block = 0; block < 16; block++)
+            server.SendAudio(1, block, block * BlockUnits);
+        server.Send(new ControlMessage.Start { Session = s_session, Epoch = 1 });
+        server.ExpectStatus(PlaybackState.Playing);
+
+        // A command ID of a control already seen is stale
+        server.Send(PauseFor(1, 0));
+        server.ExpectResult(1, ControlPhase.Applied);
+        server.ExpectResult(1, ControlPhase.Completed);
+        server.Send(PauseFor(1, 20));
+        result = server.ExpectResult(1, ControlPhase.Rejected);
+        Assert.Equal(ErrorCode.StaleCommand, result.Error);
+
+        // A skip reports the units it advanced
+        server.Send(new ControlMessage.Skip { Session = s_session, Epoch = 1, CommandId = 2, DurationMs = 0 });
+        server.ExpectResult(2, ControlPhase.Applied);
+        result = server.ExpectResult(2, ControlPhase.Completed);
+        Assert.Equal(new WireU64(0), result.AdvancedUnits);
+
+        // A pause runs while the output writes nothing; a volume waits behind the control queued after it
+        server.Send(PauseFor(10, HourMs));
+        server.ExpectResult(10, ControlPhase.Applied);
+        server.HoldOutput();
+        server.Send(new ControlMessage.Volume
+        {
+            Session = s_session, Epoch = 1, LeftGainQ16_16 = 32768, RightGainQ16_16 = 32768, NeutralVolume = 50, Fixed = false,
+            Reported = false,
+        });
+        volume = server.Expect<ControlMessage.VolumeApplied>();
+        // The neutral volume sets the gain on the software scale
+        Assert.Equal(Client.NeutralGain(50, ProtocolLimits.SoftwareVolumeMinDb, 0.0), volume.LeftGainQ16_16);
+
+        // A pause, a skip queued behind it and the Stop arrive together: the Stop supersedes the running pause, the
+        // pause it replaces and the skip, before its Stopped
+        server.SendTogether(
+            PauseFor(11, HourMs), new ControlMessage.Skip { Session = s_session, Epoch = 1, CommandId = 12, DurationMs = 1000 },
+            new ControlMessage.Stop { Session = s_session, Epoch = 1 });
+        phases = new Dictionary<ulong, List<ControlPhase>>();
+        for (int index = 0; index < 3; index++)
+        {
+            result = server.Expect<ControlMessage.ControlResult>();
+            if (!phases.TryGetValue(result.CommandId.Value, out List<ControlPhase>? seen))
+            {
+                seen = new List<ControlPhase>();
+                phases.Add(result.CommandId.Value, seen);
+            }
+            seen.Add(result.Phase);
+        }
+        Assert.Equal([ControlPhase.Superseded], phases[10]);
+        Assert.Equal([ControlPhase.Superseded], phases[11]);
+        Assert.Equal([ControlPhase.Superseded], phases[12]);
+        server.ReleaseOutput();
+        Assert.Equal(new WireU64(1), server.Expect<ControlMessage.Stopped>().Epoch);
+
+        server.Disconnect();
+        server.AcceptHello();
+        server.Send(new ControlMessage.Reject { Code = RejectCode.IdentityCollision, Message = "collides" });
+        Assert.Equal(1, server.WaitForExit());
+    }
+
+    /// <summary>
+    /// A fault of the audio stream fails the track and keeps the session: the player reports a non-fatal error and
+    /// the Failed status, answers the Stop or Flush of the failed epoch at the position it failed at, and opens the
+    /// output again for the next epoch
+    /// </summary>
+    [Fact]
+    public void FailedEpochAnswersItsStopAndTheNextEpochPlays()
+    {
+        using FakeServer server = FakeServer.Start("middleware-failure", "--rates", "48000");
+        ControlMessage.Error error;
+        ControlMessage.PlaybackStatus failedStatus;
+        ControlMessage.Stopped stopped;
+
+        server.Handshake();
+
+        // A block out of sequence fails the epoch; its Stop comes after the failure
+        server.PrepareEpoch(1, Pcm(48_000));
+        server.SendAudio(1, 0, 0);
+        server.SendAudio(1, 2, 2 * BlockUnits);
+        error = server.Expect<ControlMessage.Error>();
+        Assert.Equal(new WireU64(1), error.Epoch);
+        Assert.Equal(ErrorCode.DeviceIo, error.Code);
+        Assert.False(error.Fatal);
+        failedStatus = server.ExpectStatus(PlaybackState.Failed);
+        Assert.Equal(new WireU64(1), failedStatus.Epoch);
+        Assert.Equal(PositionQuality.Unavailable, failedStatus.PositionQuality);
+        Assert.Equal(new WireU64(0), failedStatus.BufferedUnits);
+        server.Send(new ControlMessage.Stop { Session = s_session, Epoch = 1 });
+        stopped = server.Expect<ControlMessage.Stopped>();
+        Assert.Equal(new WireU64(1), stopped.Epoch);
+        Assert.Equal(failedStatus.Position, stopped.Position);
+
+        // A failed epoch answers its Flush as well
+        server.PrepareEpoch(2, Pcm(48_000));
+        server.SendAudio(2, 1, BlockUnits);
+        Assert.Equal(new WireU64(2), server.Expect<ControlMessage.Error>().Epoch);
+        server.ExpectStatus(PlaybackState.Failed);
+        server.Send(new ControlMessage.Flush { Session = s_session, Epoch = 2 });
+        Assert.Equal(new WireU64(2), server.Expect<ControlMessage.Flushed>().Epoch);
+
+        // The next epoch plays
+        server.PrepareEpoch(3, Pcm(48_000));
+        server.SetVolume(3, UnityGain);
+        server.SendAudio(3, 0, 0);
+        server.Send(new ControlMessage.EndOfStream { Session = s_session, Epoch = 3, NextSequence = 1, EndPosition = BlockUnits });
+        server.Send(new ControlMessage.Start { Session = s_session, Epoch = 3 });
+        Assert.Equal(new WireU64(BlockUnits), server.ExpectStatus(PlaybackState.Ended).Position);
+        server.Send(new ControlMessage.Stop { Session = s_session, Epoch = 3 });
+        Assert.Equal(new WireU64(BlockUnits), server.Expect<ControlMessage.Stopped>().Position);
+
+        server.Disconnect();
+        server.AcceptHello();
+        server.Send(new ControlMessage.Reject { Code = RejectCode.IdentityCollision, Message = "collides" });
+        Assert.Equal(1, server.WaitForExit());
+    }
+
+    #endregion
+
+    #region Private methods
+
+    /// <summary>
+    /// Stereo 32-bit little-endian PCM at <paramref name="rate"/>
+    /// </summary>
+    /// <param name="rate">The sample rate</param>
+    /// <returns>The format</returns>
+    private static AudioFormat.Pcm Pcm(uint rate)
+    {
+        return new AudioFormat.Pcm
+        {
+            SampleType = PcmSampleType.SignedInteger, ValidBits = 32, SlotBits = 32, Endianness = Endianness.Little,
+            SampleRateHz = rate, Channels = 2,
+        };
+    }
+
+    /// <summary>
+    /// The <c>Prepare</c> of <paramref name="epoch"/> in <paramref name="session"/>
+    /// </summary>
+    /// <param name="session">The session</param>
+    /// <param name="epoch">The epoch</param>
+    /// <param name="format">The format of the epoch</param>
+    /// <returns>The message</returns>
+    private static ControlMessage.Prepare Prepare(SessionId session, ulong epoch, AudioFormat format)
+    {
+        return new ControlMessage.Prepare
+        {
+            Session = session, Epoch = epoch, Format = format, StartPosition = 0, LatencyUnits = 0, Processing = 0,
+        };
+    }
+
+    /// <summary>
+    /// A pause of the epoch 1
+    /// </summary>
+    /// <param name="commandId">The command ID</param>
+    /// <param name="durationMs">How long it lasts</param>
+    /// <returns>The message</returns>
+    private static ControlMessage.PauseFor PauseFor(ulong commandId, uint durationMs)
+    {
+        return new ControlMessage.PauseFor { Session = s_session, Epoch = 1, CommandId = commandId, DurationMs = durationMs };
+    }
+
+    #endregion
+
+    #region Nested types
+
+    /// <summary>
+    /// The server side of the protocol against a player process on the stdout output
+    /// </summary>
+    private sealed class FakeServer : IDisposable
+    {
+        #region Fields
+
+        /// <summary>The listener of the control lane</summary>
+        private readonly TcpListener _controlListener;
+
+        /// <summary>The listener of the audio lane</summary>
+        private readonly TcpListener _audioListener;
+
+        /// <summary>The player</summary>
+        private readonly Process _player;
+
+        /// <summary>What the player wrote to stderr</summary>
+        private readonly StringBuilder _errors = new StringBuilder();
+
+        /// <summary>Encodes the frames sent</summary>
+        private readonly FrameWriter _writer = new FrameWriter();
+
+        /// <summary>Reads what the player writes to stdout, and drops it</summary>
+        private readonly Task _drain;
+
+        /// <summary>Set while the drain reads stdout</summary>
+        private readonly ManualResetEventSlim _draining = new ManualResetEventSlim(true);
+
+        /// <summary>The control lane</summary>
+        private Socket? _control;
+
+        /// <summary>The audio lane</summary>
+        private Socket? _audio;
+
+        /// <summary>Decodes the frames of the control lane</summary>
+        private Lane? _reader;
+
+        /// <summary>The <see cref="Stopwatch"/> timestamp the message expected must come by</summary>
+        private long _deadline;
+
+        #endregion
+
+        #region Constructor
+
+        /// <summary>
+        /// Listens on loopback and starts the player against it
+        /// </summary>
+        /// <param name="playerId">The ID of the player</param>
+        /// <param name="options">The other options of the player</param>
+        private FakeServer(string playerId, string[] options)
+        {
+            ProcessStartInfo start;
+
+            this._controlListener = new TcpListener(IPAddress.Loopback, 0);
+            this._audioListener = new TcpListener(IPAddress.Loopback, 0);
+            this._controlListener.Start();
+            this._audioListener.Start();
+            start = new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, OperatingSystem.IsWindows() ? "luxplayer.exe" : "luxplayer"))
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+            };
+            foreach (string argument in (string[])
+                     ["--middleware", $"127.0.0.1:{((IPEndPoint)this._controlListener.LocalEndpoint).Port}", "--player-id", playerId,
+                      "--output", "-", "--volume", "software"])
+                start.ArgumentList.Add(argument);
+            foreach (string option in options)
+                start.ArgumentList.Add(option);
+            this._player = Process.Start(start)!;
+            this._player.ErrorDataReceived += (_, line) =>
+            {
+                lock (this._errors)
+                    this._errors.AppendLine(line.Data);
+            };
+            this._player.BeginErrorReadLine();
+            this._drain = Task.Run(this.Drain);
+        }
+
+        #endregion
+
+        #region Public methods
+
+        /// <summary>
+        /// Starts a player against a new server
+        /// </summary>
+        /// <param name="playerId">The ID of the player</param>
+        /// <param name="options">The other options of the player</param>
+        /// <returns>The server</returns>
+        public static FakeServer Start(string playerId, params string[] options)
+        {
+            return new FakeServer(playerId, options);
+        }
+
+        /// <summary>
+        /// Accepts the control lane of the player and reads its <c>Hello</c>
+        /// </summary>
+        /// <returns>The <c>Hello</c></returns>
+        public ControlMessage.Hello AcceptHello()
+        {
+            this._deadline = Stopwatch.GetTimestamp() + 10 * Stopwatch.Frequency;
+            this._control = this.AcceptOn(this._controlListener);
+            this._reader = new Lane(this._control);
+            return Assert.IsType<ControlMessage.Hello>(this.Read());
+        }
+
+        /// <summary>
+        /// Opens the session: <c>Hello</c>, <c>Welcome</c>, the audio lane and <c>SessionReady</c>
+        /// </summary>
+        /// <returns>The <c>Hello</c> of the player</returns>
+        public ControlMessage.Hello Handshake()
+        {
+            ControlMessage.Hello hello = this.AcceptHello();
+            ControlMessage.AttachAudio attach;
+
+            this.Send(new ControlMessage.Welcome
+            {
+                Session = s_session, AudioToken = s_token, AudioPort = (ushort)((IPEndPoint)this._audioListener.LocalEndpoint).Port,
+                HeartbeatIntervalMs = 250, TimeoutMs = 30_000, ProtocolVersion = ProtocolVersion.Current,
+            });
+            this._audio = this.AcceptOn(this._audioListener);
+            attach = Assert.IsType<ControlMessage.AttachAudio>(new Lane(this._audio).Read().Control);
+            Assert.Equal(s_session, attach.Session);
+            Assert.Equal(s_token, attach.AudioToken);
+            this.Transmit(this._audio, new ControlMessage.AudioAttached { Session = s_session });
+            this.Send(new ControlMessage.SessionReady { Session = s_session });
+            return hello;
+        }
+
+        /// <summary>
+        /// Prepares <paramref name="epoch"/>: its <c>Prepared</c> comes, then its initial credit
+        /// </summary>
+        /// <param name="epoch">The epoch</param>
+        /// <param name="format">Its format</param>
+        /// <returns>The <c>Prepared</c></returns>
+        public ControlMessage.Prepared PrepareEpoch(ulong epoch, AudioFormat format)
+        {
+            ControlMessage.Prepared prepared;
+            ControlMessage.Credit credit;
+
+            this.Send(Prepare(s_session, epoch, format));
+            prepared = this.Expect<ControlMessage.Prepared>();
+            Assert.Equal(new WireU64(epoch), prepared.Epoch);
+            credit = Assert.IsType<ControlMessage.Credit>(this.ReadAnswered());
+            Assert.Equal(new WireU64(epoch), credit.Epoch);
+            Assert.True(credit.TotalGrantedBytes.Value >= BlockBytes);
+            return prepared;
+        }
+
+        /// <summary>
+        /// Sets the gain of <paramref name="epoch"/> and waits for it to apply
+        /// </summary>
+        /// <param name="epoch">The epoch</param>
+        /// <param name="gain">The gain in 16.16</param>
+        public void SetVolume(ulong epoch, int gain)
+        {
+            ControlMessage.VolumeApplied applied;
+
+            this.Send(new ControlMessage.Volume
+            {
+                Session = s_session, Epoch = epoch, LeftGainQ16_16 = gain, RightGainQ16_16 = gain, NeutralVolume = 100,
+                Fixed = false, Reported = false,
+            });
+            applied = this.Expect<ControlMessage.VolumeApplied>();
+            Assert.Equal(gain, applied.LeftGainQ16_16);
+            Assert.Equal(gain, applied.RightGainQ16_16);
+            Assert.Null(applied.Device);
+            Assert.False(applied.PlayerSilence);
+        }
+
+        /// <summary>
+        /// Sends a block of audio of <paramref name="epoch"/>
+        /// </summary>
+        /// <param name="epoch">The epoch</param>
+        /// <param name="sequence">The sequence of the block</param>
+        /// <param name="position">The content position of the block</param>
+        public void SendAudio(ulong epoch, ulong sequence, ulong position)
+        {
+            ArrayBufferWriter<byte> frame = new ArrayBufferWriter<byte>();
+            byte[] data = new byte[BlockBytes];
+
+            for (int index = 0; index < data.Length; index++)
+                data[index] = (byte)(index * 7 + 1);
+            FrameWriter.WriteAudio(new AudioHeader(s_session, epoch, sequence, position, BlockUnits), data, frame);
+            this._audio!.Send(frame.WrittenSpan);
+        }
+
+        /// <summary>
+        /// Sends <paramref name="message"/> on the control lane
+        /// </summary>
+        /// <param name="message">The message</param>
+        public void Send(ControlMessage message)
+        {
+            this.Transmit(this._control!, message);
+        }
+
+        /// <summary>
+        /// The next message of the control lane that is not a status, a credit or a clock status, which must be a
+        /// <typeparamref name="T"/>. The heartbeats of the player are answered and skipped
+        /// </summary>
+        /// <typeparam name="T">The type of the message</typeparam>
+        /// <returns>The message</returns>
+        public T Expect<T>() where T : ControlMessage
+        {
+            this._deadline = Stopwatch.GetTimestamp() + 10 * Stopwatch.Frequency;
+            while (true)
+            {
+                ControlMessage message = this.ReadAnswered();
+
+                if (message is ControlMessage.PlaybackStatus || message is ControlMessage.Credit || message is ControlMessage.ClockStatus)
+                    continue;
+                return Assert.IsType<T>(message);
+            }
+        }
+
+        /// <summary>
+        /// The echo of the heartbeat <paramref name="nonce"/>, skipping the statuses, the credits, the clock statuses
+        /// and the heartbeats of the player
+        /// </summary>
+        /// <param name="nonce">The nonce of the heartbeat the server sent</param>
+        /// <returns>The echo</returns>
+        public ControlMessage.Heartbeat ExpectEcho(ulong nonce)
+        {
+            this._deadline = Stopwatch.GetTimestamp() + 10 * Stopwatch.Frequency;
+            while (true)
+            {
+                ControlMessage message = this.Read();
+
+                if (message is ControlMessage.PlaybackStatus || message is ControlMessage.Credit || message is ControlMessage.ClockStatus)
+                    continue;
+                if (Assert.IsType<ControlMessage.Heartbeat>(message).Nonce == new WireU64(nonce))
+                    return (ControlMessage.Heartbeat)message;
+            }
+        }
+
+        /// <summary>
+        /// The next message, as <see cref="Expect{T}"/> takes it, which must be the result of
+        /// <paramref name="commandId"/> in <paramref name="phase"/>
+        /// </summary>
+        /// <param name="commandId">The command ID</param>
+        /// <param name="phase">The phase</param>
+        /// <returns>The result</returns>
+        public ControlMessage.ControlResult ExpectResult(ulong commandId, ControlPhase phase)
+        {
+            ControlMessage.ControlResult result = this.Expect<ControlMessage.ControlResult>();
+
+            Assert.Equal(new WireU64(commandId), result.CommandId);
+            Assert.Equal(phase, result.Phase);
+            return result;
+        }
+
+        /// <summary>
+        /// The next status in <paramref name="state"/>, skipping the other statuses, the credits and the clock
+        /// statuses
+        /// </summary>
+        /// <param name="state">The state</param>
+        /// <returns>The status</returns>
+        public ControlMessage.PlaybackStatus ExpectStatus(PlaybackState state)
+        {
+            this._deadline = Stopwatch.GetTimestamp() + 10 * Stopwatch.Frequency;
+            while (true)
+            {
+                ControlMessage message = this.ReadAnswered();
+
+                if (message is ControlMessage.Credit || message is ControlMessage.ClockStatus)
+                    continue;
+                if (Assert.IsType<ControlMessage.PlaybackStatus>(message).State == state)
+                    return (ControlMessage.PlaybackStatus)message;
+            }
+        }
+
+        /// <summary>
+        /// Sends <paramref name="messages"/> on the control lane in one write
+        /// </summary>
+        /// <param name="messages">The messages</param>
+        public void SendTogether(params ControlMessage[] messages)
+        {
+            ArrayBufferWriter<byte> frames = new ArrayBufferWriter<byte>();
+
+            foreach (ControlMessage message in messages)
+                this._writer.WriteControl(message, frames);
+            this._control!.Send(frames.WrittenSpan);
+        }
+
+        /// <summary>
+        /// Stops reading stdout: once its pipe is full, the output writes nothing
+        /// </summary>
+        public void HoldOutput()
+        {
+            this._draining.Reset();
+        }
+
+        /// <summary>
+        /// Reads stdout again
+        /// </summary>
+        public void ReleaseOutput()
+        {
+            this._draining.Set();
+        }
+
+        /// <summary>
+        /// Closes both lanes
+        /// </summary>
+        public void Disconnect()
+        {
+            this._control?.Dispose();
+            this._audio?.Dispose();
+            this._control = null;
+            this._audio = null;
+        }
+
+        /// <summary>
+        /// Waits for the player to exit
+        /// </summary>
+        /// <returns>Its exit code</returns>
+        public int WaitForExit()
+        {
+            Assert.True(this._player.WaitForExit(10_000), "the player did not exit");
+            this._player.WaitForExit();
+            return this._player.ExitCode;
+        }
+
+        /// <summary>
+        /// Stops the player and the listeners
+        /// </summary>
+        public void Dispose()
+        {
+            this.Disconnect();
+            if (!this._player.HasExited)
+            {
+                if (OperatingSystem.IsWindows())
+                {
+                    this._player.Kill();
+                }
+                else
+                {
+                    using Process signal = Process.Start("kill", ["-TERM", this._player.Id.ToString()]);
+
+                    signal.WaitForExit();
+                }
+                if (!this._player.WaitForExit(10_000))
+                    this._player.Kill();
+            }
+            this._draining.Set();
+            this._drain.Wait(10_000);
+            this._draining.Dispose();
+            this._player.Dispose();
+            this._controlListener.Stop();
+            this._audioListener.Stop();
+        }
+
+        #endregion
+
+        #region Private methods
+
+        /// <summary>
+        /// Reads stdout until it closes, while <see cref="_draining"/> is set
+        /// </summary>
+        private void Drain()
+        {
+            byte[] buffer = new byte[64 * 1024];
+            Stream output = this._player.StandardOutput.BaseStream;
+
+            while (true)
+            {
+                this._draining.Wait();
+                if (output.Read(buffer, 0, buffer.Length) == 0)
+                    return;
+            }
+        }
+
+        /// <summary>
+        /// Accepts a connection on <paramref name="listener"/> within 10 s
+        /// </summary>
+        /// <param name="listener">The listener</param>
+        /// <returns>The connection</returns>
+        private Socket AcceptOn(TcpListener listener)
+        {
+            Task<Socket> accepted = listener.AcceptSocketAsync();
+
+            Assert.True(accepted.Wait(10_000), $"the player did not connect: {this.Errors}");
+            accepted.Result.ReceiveTimeout = 10_000;
+            return accepted.Result;
+        }
+
+        /// <summary>
+        /// The next control message of the control lane
+        /// </summary>
+        /// <returns>The message</returns>
+        private ControlMessage Read()
+        {
+            DecodedFrame frame;
+
+            Assert.True(Stopwatch.GetTimestamp() < this._deadline, "the expected message did not come within 10 s");
+            frame = this._reader!.Read();
+
+            Assert.Equal(FrameKind.Control, frame.Kind);
+            return frame.Control!;
+        }
+
+        /// <summary>
+        /// The next control message of the control lane, with the heartbeats of the player answered and skipped
+        /// </summary>
+        /// <returns>The message</returns>
+        private ControlMessage ReadAnswered()
+        {
+            while (true)
+            {
+                ControlMessage message = this.Read();
+
+                if (message is ControlMessage.Heartbeat beat)
+                {
+                    this.Send(beat);
+                    continue;
+                }
+                return message;
+            }
+        }
+
+        /// <summary>
+        /// Writes <paramref name="message"/> on <paramref name="lane"/>
+        /// </summary>
+        /// <param name="lane">The lane</param>
+        /// <param name="message">The message</param>
+        private void Transmit(Socket lane, ControlMessage message)
+        {
+            ArrayBufferWriter<byte> frame = new ArrayBufferWriter<byte>();
+
+            this._writer.WriteControl(message, frame);
+            lane.Send(frame.WrittenSpan);
+        }
+
+        #endregion
+
+        #region Properties
+
+        /// <summary>
+        /// What the player wrote to stderr
+        /// </summary>
+        public string Errors
+        {
+            get
+            {
+                lock (this._errors)
+                    return this._errors.ToString();
+            }
+        }
+
+        #endregion
+    }
+
+
+    /// <summary>
+    /// The frames that arrive on a lane, read with the timeout of its socket
+    /// </summary>
+    private sealed class Lane
+    {
+        #region Fields
+
+        /// <summary>The socket of the lane</summary>
+        private readonly Socket _socket;
+
+        /// <summary>Carries what the socket received to the reader</summary>
+        private readonly Pipe _pipe = new Pipe();
+
+        /// <summary>Decodes the frames out of the pipe</summary>
+        private readonly FrameReader _reader;
+
+        #endregion
+
+        #region Constructor
+
+        /// <summary>
+        /// The reader of <paramref name="socket"/>
+        /// </summary>
+        /// <param name="socket">The connected socket</param>
+        public Lane(Socket socket)
+        {
+            this._socket = socket;
+            this._reader = new FrameReader(this._pipe.Reader);
+        }
+
+        #endregion
+
+        #region Public methods
+
+        /// <summary>
+        /// The next frame, within the receive timeout of the socket
+        /// </summary>
+        /// <returns>The frame</returns>
+        public DecodedFrame Read()
+        {
+            while (true)
+            {
+                int received;
+
+                if (this._reader.TryRead(out DecodedFrame? frame))
+                {
+                    Assert.True(frame.HasValue, "the player closed the lane");
+                    return frame.Value;
+                }
+                received = this._socket.Receive(this._pipe.Writer.GetSpan(64 * 1024));
+                if (received == 0)
+                {
+                    this._pipe.Writer.Complete();
+                    continue;
+                }
+                this._pipe.Writer.Advance(received);
+                this._pipe.Writer.FlushAsync().AsTask().Wait();
+            }
+        }
+
+        #endregion
+    }
+
+    #endregion
+}

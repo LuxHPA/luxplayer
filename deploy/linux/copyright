@@ -1,0 +1,15 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: luxplayer
+Source: https://github.com/LuxHPA/luxplayer
+
+Files: *
+Copyright: LuxHPA
+License: GPL-3.0-or-later
+ On Debian systems, the full text of the GNU General Public License version 3
+ is in /usr/share/common-licenses/GPL-3.
+
+Files: opt/luxplayer/luxplayer
+Copyright: .NET Foundation and Contributors
+License: MIT
+ The .NET runtime inside the executable; its license and third-party notices
+ are in /usr/share/doc/luxplayer/licenses/dotnet.
