@@ -1,4 +1,5 @@
 using LuxHPA.Output;
+using LuxHPA.Player.Configuration;
 using LuxHPA.Player.Domain;
 using LuxHPA.Player.Engine;
 using LuxHPA.Protocol.Messages;
@@ -71,7 +72,7 @@ public sealed class RawStreamTests
         byte[] packet = [0x00, 0x02, 0xF8, 0x00];
         byte[] first = [.. packet, .. packet, .. packet];
         byte[] last = [.. packet, .. packet];
-        ScriptedDecoder decoder = new ScriptedDecoder(sample => (sample % 2 == 0 ? 1 : -1) * (sample / 2) / 1_048_576f);
+        ScriptedDecoder decoder = new ScriptedDecoder(sample => (short)((sample % 2 == 0 ? 1 : -1) * (sample / 2)));
         using OpusRig rig = OpusRig.Create(decoder, 312, out OpusStream stream);
 
         Assert.Equal(1, decoder.Resets);
@@ -89,23 +90,23 @@ public sealed class RawStreamTests
 
         CanonicalPcmFrame[] played = rig.Play();
         Assert.Equal(3880 - 312, played.Length);
-        Assert.Equal(new CanonicalPcmFrame(312 * 2048, -312 * 2048), played[0]);
-        Assert.Equal(new CanonicalPcmFrame(3879 * 2048, -3879 * 2048), played[^1]);
+        Assert.Equal(new CanonicalPcmFrame(312 << 16, -312 << 16), played[0]);
+        Assert.Equal(new CanonicalPcmFrame(3879 << 16, -3879 << 16), played[^1]);
         Assert.Equal((ulong)(first.Length + last.Length), rig.Reclaim(stream));
         Assert.Equal(3880ul, stream.PassedUnits);
         Assert.False(stream.HoldsSlots);
     }
 
     /// <summary>
-    /// A decoded sample at full scale or past it takes the extreme engine word, and one within it its scaled word
+    /// A decoded 16-bit sample fills the top of its engine word, the extremes included
     /// </summary>
     [Fact]
-    public void OpusSamplesPastFullScaleTakeTheExtremeWords()
+    public void OpusSamplesFillTheTopOfTheEngineWords()
     {
         // A CELT packet of 2.5 ms: 120 units
         byte[] packet = [0x00, 0x02, 0xE0, 0x00];
-        float[] script = [1.5f, -1.5f, 1f, -1f, 0.5f, -0.25f];
-        ScriptedDecoder decoder = new ScriptedDecoder(sample => sample < script.Length ? script[sample] : 0f);
+        short[] script = [short.MaxValue, short.MinValue, 1, -1, 0x4000, -0x2000];
+        ScriptedDecoder decoder = new ScriptedDecoder(sample => sample < script.Length ? script[sample] : (short)0);
         using OpusRig rig = OpusRig.Create(decoder, 0, out OpusStream stream);
 
         Assert.Null(stream.Declare(rig.Producer, 120));
@@ -117,8 +118,8 @@ public sealed class RawStreamTests
         Assert.Equal(120, played.Length);
         Assert.Equal(
             [
-                new CanonicalPcmFrame(int.MaxValue, int.MinValue),
-                new CanonicalPcmFrame(int.MaxValue, int.MinValue),
+                new CanonicalPcmFrame(short.MaxValue << 16, int.MinValue),
+                new CanonicalPcmFrame(1 << 16, -(1 << 16)),
                 new CanonicalPcmFrame(1 << 30, -(1 << 29)),
             ],
             played[..3]);
@@ -135,7 +136,7 @@ public sealed class RawStreamTests
         // Twenty CELT packets of 20 ms: 19200 units, of which the pool decodes four blocks of 2048
         byte[] packet = [0x00, 0x02, 0xF8, 0x00];
         byte[] packets = Enumerable.Repeat(packet, 20).SelectMany(bytes => bytes).ToArray();
-        ScriptedDecoder decoder = new ScriptedDecoder(sample => sample / 2 / 1_048_576f);
+        ScriptedDecoder decoder = new ScriptedDecoder(sample => (short)(sample / 2));
         using OpusRig rig = OpusRig.Create(decoder, 0, out OpusStream stream);
 
         Assert.Null(stream.Declare(rig.Producer, 19_200));
@@ -146,7 +147,24 @@ public sealed class RawStreamTests
         Assert.Equal(FinishProgress.Finished, progress);
         CanonicalPcmFrame[] played = rig.Play();
         Assert.Equal(19_200 - 15_000, played.Length);
-        Assert.Equal(15_000 * 2048, played[0].Left);
+        Assert.Equal(15_000 << 16, played[0].Left);
+    }
+
+    /// <summary>
+    /// A packet that decodes to fewer units than its TOC declares fails the stream as a decode error: the positions of
+    /// the epoch count the units of the TOC
+    /// </summary>
+    [Fact]
+    public void OpusPacketShortOfItsTocUnitsIsADecodeError()
+    {
+        // A CELT packet of 20 ms: 960 units, of which the decoder trims 312
+        byte[] packet = [0x00, 0x02, 0xF8, 0x00];
+        ScriptedDecoder decoder = new ScriptedDecoder(sample => 0) { Trimmed = 312 };
+        using OpusRig rig = OpusRig.Create(decoder, 312, out OpusStream stream);
+
+        Assert.Null(stream.Declare(rig.Producer, 960));
+        RawError? error = stream.Push(rig.Producer, packet, out _);
+        Assert.Equal(RawErrorKind.Decode, error?.Kind);
     }
 
     #endregion
@@ -182,7 +200,7 @@ public sealed class RawStreamTests
         /// <summary>
         /// The value of each interleaved sample of the stream, by its index
         /// </summary>
-        private readonly Func<int, float> _script;
+        private readonly Func<int, short> _script;
 
         /// <summary>
         /// The index of the next sample
@@ -197,7 +215,7 @@ public sealed class RawStreamTests
         /// A decoder whose samples follow <paramref name="script"/>
         /// </summary>
         /// <param name="script">The value of each interleaved sample, by its index</param>
-        public ScriptedDecoder(Func<int, float> script)
+        public ScriptedDecoder(Func<int, short> script)
         {
             this._script = script;
         }
@@ -207,14 +225,14 @@ public sealed class RawStreamTests
         #region Public methods
 
         /// <summary>
-        /// Decodes a packet to the units of its TOC
+        /// Decodes a packet to the units of its TOC, less <see cref="Trimmed"/>
         /// </summary>
         /// <param name="packet">The packet</param>
         /// <param name="pcm">Receives the frames</param>
         /// <returns>The frames decoded</returns>
-        public int Decode(ReadOnlySpan<byte> packet, Span<float> pcm)
+        public int Decode(ReadOnlySpan<byte> packet, Span<short> pcm)
         {
-            int frames = (int)AudioFormat.Opus.PacketUnits(packet);
+            int frames = (int)AudioFormat.Opus.PacketUnits(packet) - this.Trimmed;
 
             for (int index = 0; index < 2 * frames; index++)
                 pcm[index] = this._script(this._next++);
@@ -245,6 +263,11 @@ public sealed class RawStreamTests
         /// The resets received
         /// </summary>
         public int Resets { get; private set; }
+
+        /// <summary>
+        /// The frames each packet decodes to short of its TOC units
+        /// </summary>
+        public int Trimmed { get; init; }
 
         #endregion
     }

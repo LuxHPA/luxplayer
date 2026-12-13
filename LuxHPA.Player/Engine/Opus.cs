@@ -1,4 +1,3 @@
-using LuxHPA.Output;
 using LuxHPA.Player.Configuration;
 using LuxHPA.Player.Diagnostics;
 using LuxHPA.Player.Domain;
@@ -11,8 +10,8 @@ namespace LuxHPA.Player.Engine;
 
 /// <summary>
 /// The Opus packets of an epoch in front of the pool producer. Whole blocks wait compressed in a queue of about ten
-/// seconds; the packets are decoded one at a time into stereo PCM at 48 kHz, as the engine's 32-bit words, whenever the
-/// pool has a free slot. The pre-skip at the start of the epoch and the units past the last block are dropped. Every
+/// seconds; the packets are decoded one at a time into 16-bit stereo PCM at 48 kHz, staged as the engine's 32-bit
+/// words, whenever the pool has a free slot. Each packet decodes to the units its TOC declares. The pre-skip at the start of the epoch and the units past the last block are dropped. Every
 /// published block carries the wire bytes of the packets decoded into it, which <see cref="Reclaim"/> gives back as
 /// credit.
 /// </summary>
@@ -51,9 +50,9 @@ internal sealed class OpusStream : IAudioStream
     private readonly byte[] _queue = new byte[QueueBytes + RawStream.BlockBytes];
 
     /// <summary>
-    /// The frames of the last packet decoded, interleaved float
+    /// The frames of the last packet decoded, interleaved
     /// </summary>
-    private readonly float[] _decoded = new float[OpusDecoder.MAX_PACKET_FRAMES * OpusDecoder.CHANNELS];
+    private readonly short[] _decoded = new short[IOpusDecoder.MAX_PACKET_FRAMES * IOpusDecoder.CHANNELS];
 
     /// <summary>
     /// The staging block: decoded frames as the engine's words, published when full or when the renderer needs them
@@ -196,7 +195,7 @@ internal sealed class OpusStream : IAudioStream
         {
             decoder.Reset();
         }
-        catch (OutputException resetError)
+        catch (OpusDecodeException resetError)
         {
             Log.Write(LogComponent.Middleware, LogLevel.Warn, $"Opus decoder reset: {resetError.Message}");
             return RawError.Of(RawErrorKind.Decode);
@@ -363,7 +362,7 @@ internal sealed class OpusStream : IAudioStream
         {
             this._decoder.Reset();
         }
-        catch (OutputException resetError)
+        catch (OpusDecodeException resetError)
         {
             Log.Write(LogComponent.Middleware, LogLevel.Warn, $"Opus decoder reset: {resetError.Message}");
             return RawError.Of(RawErrorKind.Decode);
@@ -429,6 +428,7 @@ internal sealed class OpusStream : IAudioStream
         while (true)
         {
             int length;
+            ReadOnlySpan<byte> packet;
             int frames;
             ulong plays;
             ulong dropped;
@@ -442,16 +442,12 @@ internal sealed class OpusStream : IAudioStream
             if (this._decodedOffset < this._decodedFrames)
             {
                 int count = Math.Min(slotFrames - this._stagedFrames, this._decodedFrames - this._decodedOffset);
-                ReadOnlySpan<float> samples = this._decoded.AsSpan(this._decodedOffset * OpusDecoder.CHANNELS, count * OpusDecoder.CHANNELS);
+                ReadOnlySpan<short> samples = this._decoded.AsSpan(this._decodedOffset * IOpusDecoder.CHANNELS, count * IOpusDecoder.CHANNELS);
                 Span<byte> words = this._staging.AsSpan(this._stagedFrames * FRAME_BYTES, count * FRAME_BYTES);
 
-                // A sample at full scale or past it takes the extreme word: decoded float may exceed ±1
+                // A 16-bit sample fills the top of its word
                 for (int index = 0; index < samples.Length; index++)
-                {
-                    double scaled = Math.Clamp(samples[index], -1.0, 1.0) * 2_147_483_648.0;
-
-                    BinaryPrimitives.WriteInt32LittleEndian(words.Slice(4 * index), scaled >= int.MaxValue ? int.MaxValue : (int)scaled);
-                }
+                    BinaryPrimitives.WriteInt32LittleEndian(words.Slice(4 * index), samples[index] << 16);
                 this._stagedFrames += count;
                 this._decodedOffset += count;
                 continue;
@@ -461,13 +457,21 @@ internal sealed class OpusStream : IAudioStream
             length = BinaryPrimitives.ReadUInt16BigEndian(this._queue.AsSpan(this._queueStart));
             if (this._queueEnd - this._queueStart < 2 + length)
                 return null;
+            packet = this._queue.AsSpan(this._queueStart + 2, length);
             try
             {
-                frames = this._decoder.Decode(this._queue.AsSpan(this._queueStart + 2, length), this._decoded);
+                frames = this._decoder.Decode(packet, this._decoded);
             }
-            catch (OutputException decodeError)
+            catch (OpusDecodeException decodeError)
             {
                 Log.Write(LogComponent.Middleware, LogLevel.Warn, $"Opus packet of {length} bytes: {decodeError.Message}");
+                return RawError.Of(RawErrorKind.Decode);
+            }
+            // The positions of the epoch count the units of the TOC: every packet decodes to the units it declares
+            if ((uint)frames != AudioFormat.Opus.PacketUnits(packet))
+            {
+                Log.Write(LogComponent.Middleware, LogLevel.Warn,
+                    $"Opus packet of {length} bytes: {frames} frames decoded, {AudioFormat.Opus.PacketUnits(packet)} in its TOC");
                 return RawError.Of(RawErrorKind.Decode);
             }
             this._queueStart += 2 + length;

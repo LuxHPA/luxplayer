@@ -156,7 +156,7 @@ public class CapabilitiesTests
         AppConfig config = Config(OutputTarget.CoreAudio, false);
 
         Assert.Empty(OpusFormats(Capabilities(config, selection)));
-        config.DecodesOpus = true;
+        config.OpusDecoders = () => throw new NotSupportedException("the capabilities create no decoder");
         Capabilities capabilities = Capabilities(config, selection);
         Assert.Equal([new AudioFormat.Opus { SampleRateHz = 48_000, Channels = 2 }], OpusFormats(capabilities));
         Assert.Equal([48_000u, 44_100u], PcmRates(capabilities));

@@ -629,7 +629,16 @@ internal sealed class OutputRun
         }
         wire = binding.AsBitstream is { } bitstream ? WireLayout.Dsd(bitstream.Mode, bitstream.Bitrate) : WireLayout.Pcm;
         if (prepare.Format is AudioFormat.Opus)
-            this._opusDecoder ??= this._config.OpusDecoders();
+        {
+            try
+            {
+                this._opusDecoder ??= this._config.OpusDecoders?.Invoke();
+            }
+            catch (OpusDecodeException createError)
+            {
+                throw ClientException.Prepare($"Opus decoder: {createError.Message}");
+            }
+        }
         if (AudioStreams.Prepare(this._model.Controller, this._producer, prepare, wire, this._opusDecoder, out IAudioStream stream)
             is { } streamError)
             throw ClientException.Prepare(streamError.ToString());
