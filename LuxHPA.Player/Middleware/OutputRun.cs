@@ -72,7 +72,10 @@ internal sealed class OutputRun
     private ulong? _processing;
 
     /// <summary>The stream of the epoch playing, until it ends</summary>
-    private RawStream? _stream;
+    private IAudioStream? _stream;
+
+    /// <summary>The Opus decoder of the output, created for its first Opus epoch</summary>
+    private IOpusDecoder? _opusDecoder;
 
     #endregion
 
@@ -117,6 +120,7 @@ internal sealed class OutputRun
             this._coordinator = new OutputCoordinator(ports, parked, selection, binding);
             end = this.Close(this.PlayEpochs(prepare));
         }
+        this._opusDecoder?.Dispose();
         return this.Recover(end);
     }
 
@@ -419,7 +423,7 @@ internal sealed class OutputRun
 
         binding = default;
         declared.Selection = null;
-        if (cached is not null && (RawStream.CanonicalFormat(prepare.Format, out CanonicalAudioFormat format) is not null
+        if (cached is not null && (AudioStreams.CanonicalFormat(prepare.Format, out CanonicalAudioFormat format) is not null
                                    || cached.BindingFor(format, new EndpointEpoch(2)) is null))
             cached = null;
         if (cached is not null)
@@ -510,7 +514,8 @@ internal sealed class OutputRun
         while (true)
         {
             WireU64 epoch = prepare.Epoch;
-            WireU64 startPosition = prepare.StartPosition;
+            // The output's first frame follows the pre-skip of Opus, which the stream drops and counts as played
+            WireU64 startPosition = prepare.StartPosition.Value + (prepare.CodecDelayUnits ?? 0);
             PlaybackEpoch playback = this._model.Controller.PlaybackEpoch;
             ulong underrunsBefore = this._model.OutputUnderruns;
             // The epoch as it closes with the output; the bytes it consumed are read where it closes
@@ -574,7 +579,7 @@ internal sealed class OutputRun
                     return new Closing(null, null, betweenError.Message, null, null);
                 return new Closing(null, null, null, betweenError, null);
             }
-            if (RawStream.CanonicalFormat(following.Format, out CanonicalAudioFormat nextFormat) is not null
+            if (AudioStreams.CanonicalFormat(following.Format, out CanonicalAudioFormat nextFormat) is not null
                 || this._kept.BindingFor(nextFormat, new EndpointEpoch(2)) is null)
                 return new Closing(null, null, null, null, following);
             prepare = following;
@@ -601,7 +606,7 @@ internal sealed class OutputRun
         ulong poolBytes;
         MonotonicTime? startNotBefore;
 
-        if (RawStream.CanonicalFormat(prepare.Format, out CanonicalAudioFormat canonical) is { } canonicalError)
+        if (AudioStreams.CanonicalFormat(prepare.Format, out CanonicalAudioFormat canonical) is { } canonicalError)
             throw ClientException.Prepare(canonicalError.ToString());
         // This epoch's read can miss a format announced at startup
         if (this._kept.BindingFor(canonical, new EndpointEpoch(2)) is not { } binding)
@@ -623,7 +628,10 @@ internal sealed class OutputRun
             }
         }
         wire = binding.AsBitstream is { } bitstream ? WireLayout.Dsd(bitstream.Mode, bitstream.Bitrate) : WireLayout.Pcm;
-        if (RawStream.Prepare(this._model.Controller, this._producer, prepare.Format, wire, out RawStream stream) is { } streamError)
+        if (prepare.Format is AudioFormat.Opus)
+            this._opusDecoder ??= this._config.OpusDecoders();
+        if (AudioStreams.Prepare(this._model.Controller, this._producer, prepare, wire, this._opusDecoder, out IAudioStream stream)
+            is { } streamError)
             throw ClientException.Prepare(streamError.ToString());
         this._stream = stream;
         this.OpenOutput(ClientException.Prepare);
@@ -642,7 +650,6 @@ internal sealed class OutputRun
             throw ClientException.Prepare("output Prepare did not produce a real Opened receipt");
         opened = openedEndpoint;
         openedBinding = openedContext;
-        // The bytes of the pool as they arrive on the wire
         poolBytes = this._slots * (ulong)stream.BlockBytesOfSlot;
         stream.SetDeviceNeed(opened.StartFrames.Count, poolBytes);
         startNotBefore = changeDelay is { } change
@@ -656,8 +663,9 @@ internal sealed class OutputRun
             Session = session, Epoch = prepare.Epoch, Format = prepare.Format, LatencyUnits = prepare.LatencyUnits,
             Output = this.DescribeOutput(opened),
         });
+        // The credit covers the window of the stream and one block more
         if (FlowReceiver.Create(session, prepare.Epoch, prepare.Format, RawStream.BlockBytes,
-                poolBytes + (ulong)stream.BlockBytesOfSlot, prepare.StartPosition, out FlowReceiver? flow) is { } flowError)
+                stream.CreditWindow(poolBytes) + (ulong)stream.BlockBytesOfSlot, prepare.StartPosition, out FlowReceiver? flow) is { } flowError)
             throw ClientException.Playback(flowError.ToString());
         this._link.Control.Send(new ControlMessage.Credit
         {
@@ -1075,7 +1083,7 @@ internal sealed class OutputRun
     /// <param name="stream">The stream of the epoch, null when it has none</param>
     /// <param name="deadline">The <see cref="Stopwatch"/> timestamp the wait for the Hold ends at</param>
     /// <returns>The text of the error, null when the stream ended</returns>
-    private string? EndStream(RawStream? stream, long deadline)
+    private string? EndStream(IAudioStream? stream, long deadline)
     {
         // The output applies the Hold only at the start of a turn, so after the commit of the last written batch.
         // Cancelling earlier would reject a batch already in the device.
@@ -1184,7 +1192,7 @@ internal sealed class OutputRun
     /// An epoch closing with the teardown of its output
     /// </summary>
     /// <param name="Epoch">The epoch of the server</param>
-    /// <param name="StartPosition">The content position the epoch began at</param>
+    /// <param name="StartPosition">The content position of the first frame the output plays</param>
     /// <param name="Playback">The playback epoch of the engine</param>
     /// <param name="ConsumedBytes">The bytes the epoch consumed</param>
     /// <param name="UnderrunsBefore">The output underruns before the epoch</param>

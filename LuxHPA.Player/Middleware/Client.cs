@@ -294,8 +294,9 @@ internal sealed class Client
 
     /// <summary>
     /// The formats the player advertises for <paramref name="selection"/>. Each rate is offered with stereo PCM at the
-    /// depth of the deepest sample the device takes at that rate, and with <c>-D</c> raw stereo DSD in both bit orders
-    /// at the rates the bitstream mode binds
+    /// depth of the deepest sample the device takes at that rate, with <c>-D</c> raw stereo DSD in both bit orders
+    /// at the rates the bitstream mode binds, and with <see cref="AppConfig.DecodesOpus"/> stereo Opus when the device
+    /// plays PCM at 48 kHz
     /// </summary>
     /// <param name="config">The configuration of the player</param>
     /// <param name="selection">The selection of the output</param>
@@ -310,6 +311,8 @@ internal sealed class Client
             return pcmError;
         if (config.DeclaresDsd && AddDsdFormats(config, selection, formats) is { } dsdError)
             return dsdError;
+        if (config.DecodesOpus && AddOpusFormat(selection, formats) is { } opusError)
+            return opusError;
         capabilities = new Capabilities { Formats = [.. formats], MaxAudioPayload = RawStream.BlockBytes };
         return capabilities.Validate()?.ToString();
     }
@@ -976,6 +979,23 @@ internal sealed class Client
             if (selection.BindingFor(canonical, endpoint) is { IsBitstream: false })
                 formats.Add(format);
         }
+        return null;
+    }
+
+    /// <summary>
+    /// Adds stereo Opus at 48 kHz when <paramref name="selection"/> plays PCM at 48 kHz, which the player decodes Opus to
+    /// </summary>
+    /// <param name="selection">The selection of the output</param>
+    /// <param name="formats">The formats advertised</param>
+    /// <returns>The error, null when the formats are valid</returns>
+    private static string? AddOpusFormat(Selection selection, List<AudioFormat> formats)
+    {
+        AudioFormat.Opus format = new AudioFormat.Opus { SampleRateHz = 48_000, Channels = RawStream.StreamChannels };
+
+        if (OpusStream.CanonicalFormat(format, out CanonicalAudioFormat canonical) is { } formatError)
+            return formatError.ToString();
+        if (selection.BindingFor(canonical, new EndpointEpoch(0)) is { IsBitstream: false })
+            formats.Add(format);
         return null;
     }
 

@@ -52,7 +52,7 @@ public sealed class MiddlewareSessionTests
 
     /// <summary>
     /// A session plays an epoch to its end, keeps the output for the next epoch of the same format, reopens it for
-    /// another rate, refuses the epochs it cannot play, answers the log requests between epochs, and when it reconnects
+    /// another rate, refuses the epochs it cannot play, Opus among them since the command line does not decode it, answers the log requests between epochs, and when it reconnects
     /// retries a duplicate player ID, which the server still holds after a broken connection, and ends with any other
     /// refusal
     /// </summary>
@@ -74,6 +74,7 @@ public sealed class MiddlewareSessionTests
         Assert.Equal(ProtocolVersion.Current, hello.ProtocolVersion);
         Assert.Contains(Pcm(48_000), hello.Capabilities.Formats.AsSpan().ToArray());
         Assert.Contains(Pcm(44_100), hello.Capabilities.Formats.AsSpan().ToArray());
+        Assert.DoesNotContain(hello.Capabilities.Formats.AsSpan().ToArray(), format => format is AudioFormat.Opus);
         Assert.Null(hello.Info.Device.Capabilities);
 
         // Between epochs: the log, the level of the log and the heartbeat
@@ -133,6 +134,16 @@ public sealed class MiddlewareSessionTests
         stopped = server.Expect<ControlMessage.Stopped>();
         Assert.Equal(new WireU64(4), stopped.Epoch);
         Assert.Equal(new WireU64(0), stopped.Position);
+
+        // The command line does not decode Opus
+        server.Send(new ControlMessage.Prepare
+        {
+            Session = s_session, Epoch = 5, Format = new AudioFormat.Opus { SampleRateHz = 48_000, Channels = 2 }, StartPosition = 0,
+            LatencyUnits = 0, Processing = 0, CodecDelayUnits = 312,
+        });
+        failed = server.Expect<ControlMessage.PrepareFailed>();
+        Assert.Equal(new WireU64(5), failed.Epoch);
+        Assert.Equal(ErrorCode.UnsupportedFormat, failed.Code);
 
         // A broken connection is reconnected, a duplicate player ID is retried, and another refusal ends the player
         server.Disconnect();

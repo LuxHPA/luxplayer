@@ -544,9 +544,10 @@ internal sealed partial class Renderer : IDisposable
                 this._execution = ExecutionState.Scheduled(action.At);
                 break;
             default:
-                // Count the queued records once, as the skip is applied. This renderer is the only consumer, and
-                // every later ingest step decrements the window.
-                this._skipWindow = new SkipWindow(this._receiver.QueuedRecords.Value, false);
+                // Count the queued records and the promised units not yet received once, as the skip is applied. This
+                // renderer is the only consumer, and every later ingest step decrements the window.
+                ulong promised = this._receiver.UnreceivedPromise;
+                this._skipWindow = new SkipWindow(this._receiver.QueuedRecords.Value, promised, false);
                 this._execution = ExecutionState.Skipping(action.Frames.Count, new ControlFrames(0), action.Frames.Origin);
                 break;
         }
@@ -683,6 +684,8 @@ internal sealed partial class Renderer : IDisposable
                 return null;
             return RenderError.FuturePlaybackEpoch;
         }
+        // The promise of an audio record or End is read before the receipt, which moves or closes it
+        ulong owed = this._skipWindow is null || peek.Kind == RecordKind.Begin ? 0 : this._receiver.Unreceived(peek.Segment);
         ReceiveError? received = this._receiver.ReceivePinned(out ReceivedRecord record);
         if (received == ReceiveError.ReceiptBackpressure)
         {
@@ -692,7 +695,18 @@ internal sealed partial class Renderer : IDisposable
         if (received is not null)
             return RenderError.PoolState;
         if (this._skipWindow is { } window)
-            this._skipWindow = window with { Records = window.Records - 1 };
+        {
+            ulong taken = record.Kind switch
+            {
+                RecordKind.Audio => Math.Min(owed, record.Length.Value),
+                RecordKind.End => owed,
+                _ => 0,
+            };
+            ulong units = window.Units - Math.Min(window.Units, taken);
+            if (record.Kind == RecordKind.Begin)
+                units += this._receiver.Unreceived(record.Segment);
+            this._skipWindow = window with { Records = window.Records - Math.Min(window.Records, 1), Units = units };
+        }
         this._timeline.Insert(record, this._position.Snapshot.Playback, this._receiver.Pool);
         step = Step.Progress;
         return null;
@@ -902,7 +916,7 @@ internal sealed partial class Renderer : IDisposable
     /// Every record queued when the skip was applied has been ingested, or a record of a
     /// future epoch stopped the ingestion
     /// </summary>
-    private bool SkipWindowClosed => this._skipWindow is { } window && (window.Records == 0 || window.FutureBarrier);
+    private bool SkipWindowClosed => this._skipWindow is { } window && ((window.Records == 0 && window.Units == 0) || window.FutureBarrier);
 
     /// <summary>
     /// The last prepare advanced a skip: when it returned <see cref="PrepareOutcome.Deferred"/>, the caller prepares
@@ -968,11 +982,14 @@ internal sealed partial class Renderer : IDisposable
     }
 
     /// <summary>
-    /// Records a skip may consume: the count queued when the skip was applied, decreased
-    /// by each record actually received. A record of a future epoch stops the skip on its
-    /// own.
+    /// What a skip may consume: the records queued when the skip was applied, and the units the producers promised
+    /// then and had not published, each decreased as records are received. A record of a future epoch stops the skip
+    /// on its own.
     /// </summary>
-    private readonly record struct SkipWindow(ulong Records, bool FutureBarrier);
+    /// <param name="Records">The records queued at the skip still to receive</param>
+    /// <param name="Units">The promised units still to receive</param>
+    /// <param name="FutureBarrier">A record of a future epoch was met</param>
+    private readonly record struct SkipWindow(ulong Records, ulong Units, bool FutureBarrier);
 
     #endregion
 }

@@ -212,6 +212,17 @@ public sealed class AppConfig
     public bool DeclaresDsd => this.Dop && this.Volume != VolumeMode.Software;
 
     /// <summary>
+    /// Whether the player decodes Opus, which it then declares to the LuxDSP server when its output plays PCM at
+    /// 48 kHz. An embedding application with the Opus decoder of the native library sets it; the command line does not
+    /// </summary>
+    public bool DecodesOpus { get; set; }
+
+    /// <summary>
+    /// Creates the Opus decoder of an output: the decoder of the native library
+    /// </summary>
+    internal Func<IOpusDecoder> OpusDecoders { get; set; } = () => new OpusDecoder();
+
+    /// <summary>
     /// The output buffer size of <c>-b</c>, in bytes; <see cref="DEFAULT_OUTPUT_KB"/> KB by default
     /// </summary>
     public ulong OutputBytes { get; set; } = DEFAULT_OUTPUT_KB * 1024;

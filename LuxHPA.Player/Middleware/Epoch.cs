@@ -39,9 +39,6 @@ internal sealed class Epoch
     /// <summary>The connection to the server</summary>
     private readonly Link _link;
 
-    /// <summary>The <c>Prepare</c> of the epoch</summary>
-    private readonly ControlMessage.Prepare _prepare;
-
     /// <summary>The playback epoch of the output</summary>
     private readonly PlaybackEpoch _playback;
 
@@ -49,7 +46,7 @@ internal sealed class Epoch
     private readonly FlowReceiver _flow;
 
     /// <summary>The stream the audio fills</summary>
-    private readonly RawStream _stream;
+    private readonly IAudioStream _stream;
 
     /// <summary>The underruns of the output before the epoch</summary>
     private readonly ulong _underrunsBefore;
@@ -63,7 +60,8 @@ internal sealed class Epoch
     /// <summary>The number of the epoch</summary>
     private readonly WireU64 _epoch;
 
-    /// <summary>The content position the epoch starts at</summary>
+    /// <summary>The content position of the first frame the output plays: the start of the epoch past the pre-skip
+    /// of Opus, which the stream drops and counts as played</summary>
     private readonly WireU64 _startPosition;
 
     /// <summary>How the volume applies</summary>
@@ -72,8 +70,8 @@ internal sealed class Epoch
     /// <summary>The DSP latency units the epoch starts with, before the content</summary>
     private readonly ulong _latencyUnits;
 
-    /// <summary>The bytes the output plays per second</summary>
-    private readonly ulong _bytesPerSecond;
+    /// <summary>The units the output plays per second</summary>
+    private readonly ulong _unitsPerSecond;
 
     /// <summary>The bytes of the pool the server may fill</summary>
     private readonly ulong _poolBytes;
@@ -165,12 +163,11 @@ internal sealed class Epoch
     /// <param name="startNotBefore">The earliest time the playback starts at, if any</param>
     public Epoch(
         Client client, OutputRun output, Link link, ControlMessage.Prepare prepare, PlaybackEpoch playback,
-        FlowReceiver flow, RawStream stream, ulong underrunsBefore, MonotonicTime? startNotBefore)
+        FlowReceiver flow, IAudioStream stream, ulong underrunsBefore, MonotonicTime? startNotBefore)
     {
         this._client = client;
         this._output = output;
         this._link = link;
-        this._prepare = prepare;
         this._playback = playback;
         this._flow = flow;
         this._stream = stream;
@@ -178,15 +175,16 @@ internal sealed class Epoch
         this._startNotBefore = startNotBefore;
         this._session = link.Session;
         this._epoch = prepare.Epoch;
-        this._startPosition = prepare.StartPosition;
-        this._reportedPosition = prepare.StartPosition;
+        this._startPosition = prepare.StartPosition.Value + (prepare.CodecDelayUnits ?? 0);
+        this._reportedPosition = this._startPosition;
         this._volumeMode = client.Config.Volume;
         this._latencyUnits = prepare.LatencyUnits.Value;
-        this._bytesPerSecond = prepare.Format switch
+        this._unitsPerSecond = prepare.Format switch
         {
-            AudioFormat.Pcm pcm => (ulong)pcm.SampleRateHz * pcm.Channels * (ulong)(pcm.WireBits() / 8),
-            AudioFormat.Dsd dsd => (ulong)dsd.BitRateHz / 8 * dsd.Channels,
-            _ => 0,
+            AudioFormat.Pcm pcm => pcm.SampleRateHz,
+            AudioFormat.Dsd dsd => dsd.BitRateHz,
+            AudioFormat.Opus opus => opus.SampleRateHz,
+            _ => throw ClientException.Prepare($"unknown audio format {prepare.Format}"),
         };
         this._poolBytes = flow.InitialCredit.TotalGrantedBytes.Value;
         this._creditBatch = Math.Max(this._poolBytes / 8, (ulong)stream.BlockBytesOfSlot);
@@ -250,7 +248,8 @@ internal sealed class Epoch
                 });
                 lastHeartbeat = Stopwatch.GetTimestamp();
             }
-            if (!endedSent && this._flow.IsFinished && this._stream.Finished && this._output.LogicalOutputDrained(this._playback, acceptedUnits)
+            if (!endedSent && this._flow.IsFinished && this._stream.Finished
+                && this._output.LogicalOutputDrained(this._playback, acceptedUnits - Math.Min(acceptedUnits, this._stream.DroppedUnits))
                 && this._output.EnginePositionProjection(this._startPosition, this._playback) is { } projection)
             {
                 this._playbackState = PlaybackState.Ended;
@@ -258,7 +257,7 @@ internal sealed class Epoch
                 endedSent = true;
             }
             this.ReportPlayback(acceptedUnits, null);
-            this.Wait(Math.Min(lastHeartbeat + Link.Ticks(this._link.Heartbeat), lastRx + Link.Ticks(this._link.Timeout)));
+            this.Wait(acceptedUnits, Math.Min(lastHeartbeat + Link.Ticks(this._link.Heartbeat), lastRx + Link.Ticks(this._link.Timeout)));
         }
 
         // The timed controls still open are superseded by the end of the epoch, each once
@@ -333,6 +332,8 @@ internal sealed class Epoch
             }
             if (this._flow.Admit(in header, frame.AudioData, out this._admission) is { } admitError)
                 throw ClientException.Playback(admitError.ToString());
+            if (this._stream.Declare(this._output.Producer, header.Units) is { } declareError)
+                throw ClientException.Playback(declareError.ToString());
             // The block borrows the audio lane until its next read, which waits for the push
             this._pending = frame.AudioData;
             this._pendingUnits = header.Units;
@@ -364,8 +365,9 @@ internal sealed class Epoch
     /// with half the pool or more leaves the audio that arrives on its lane until the next turn, which takes it all at
     /// once: waking for each message of a burst costs far more CPU than the audio
     /// </summary>
+    /// <param name="acceptedUnits">The units of the blocks pushed whole</param>
     /// <param name="deadline">The <see cref="Stopwatch"/> timestamp of the heartbeat or the timeout</param>
-    private void Wait(long deadline)
+    private void Wait(ulong acceptedUnits, long deadline)
     {
         long now = Stopwatch.GetTimestamp();
         bool filled = false;
@@ -380,9 +382,11 @@ internal sealed class Epoch
         {
             TimeSpan rest;
 
-            filled = this._receivedBytes - this.ConsumedBytes >= this._poolBytes / 2 && this._bytesPerSecond != 0;
+            filled = this._receivedBytes - this.ConsumedBytes >= this._poolBytes / 2 && acceptedUnits != 0;
+            // The bytes still to play for the next credit, at the units per byte received in the epoch
             rest = filled
-                ? TimeSpan.FromSeconds((double)(this._creditBatch - Math.Min(this._creditBatch, this._uncredited)) / this._bytesPerSecond)
+                ? TimeSpan.FromSeconds((double)(this._creditBatch - Math.Min(this._creditBatch, this._uncredited)) * acceptedUnits
+                                       / this._receivedBytes / this._unitsPerSecond)
                 : Client.IoWait;
             deadline = Math.Min(deadline, now + Link.Ticks(rest));
         }
@@ -469,33 +473,17 @@ internal sealed class Epoch
     }
 
     /// <summary>
-    /// The units the player still buffers. Bytes the stream holds back until more audio or End do not count, so a
+    /// The units the player still buffers. Units the stream holds back until more audio or End do not count, so a
     /// buffer holding only them reports empty: LuxDSP finishes the stream of a player that reports an empty buffer
     /// twice in a row, and a last track shorter than what its DSP chain holds plays only then
     /// </summary>
     /// <param name="acceptedUnits">The units of the blocks pushed whole</param>
-    /// <returns>The units accepted and not yet consumed, zero once the epoch ended</returns>
+    /// <returns>The units accepted and not yet passed, zero once the epoch ended</returns>
     private ulong BufferedUnits(ulong acceptedUnits)
     {
-        ulong consumed;
-        ulong consumedUnits;
-
         if (this._playbackState == PlaybackState.Ended)
             return 0;
-        consumed = Client.Saturating(this.ConsumedBytes, this._stream.HeldBackBytes);
-        if (this._prepare.Format is AudioFormat.Pcm pcm)
-        {
-            ulong divisor = (ulong)(pcm.WireBits() / 8) * pcm.Channels;
-
-            consumedUnits = divisor == 0 ? 0 : consumed / divisor;
-        }
-        else
-        {
-            ushort channels = ((AudioFormat.Dsd)this._prepare.Format).Channels;
-
-            consumedUnits = consumed > ulong.MaxValue / 8 || channels == 0 ? ulong.MaxValue : consumed * 8 / channels;
-        }
-        return acceptedUnits - Math.Min(acceptedUnits, consumedUnits);
+        return acceptedUnits - Math.Min(acceptedUnits, this._stream.PassedUnits);
     }
 
     /// <summary>

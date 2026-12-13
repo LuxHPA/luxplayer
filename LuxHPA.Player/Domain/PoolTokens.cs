@@ -167,6 +167,12 @@ internal sealed class SegmentCell
     public ulong Retired;
 
     /// <summary>
+    /// Total the producer is to publish, in the segment's native unit: what it published and the audio it holds still
+    /// to publish. Zero for a producer that holds nothing past what it published.
+    /// </summary>
+    public ulong Promised;
+
+    /// <summary>
     /// The packed <see cref="Domain.WireLayout"/>; zero until it is qualified
     /// </summary>
     public ulong WireLayout;

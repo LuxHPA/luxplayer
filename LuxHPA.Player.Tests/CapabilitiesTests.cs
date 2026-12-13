@@ -145,9 +145,36 @@ public class CapabilitiesTests
         AssertEveryAdvertisedFormatBinds(selection, capabilities);
     }
 
+    /// <summary>
+    /// A player that decodes Opus declares it when its device plays PCM at 48 kHz, which Opus decodes to; a player that
+    /// does not decode it, or a device without 48 kHz, declares none
+    /// </summary>
+    [Fact]
+    public void OpusIsDeclaredOnlyByADecoderWithPcmAt48Kilohertz()
+    {
+        Selection selection = MixedSelection();
+        AppConfig config = Config(OutputTarget.CoreAudio, false);
+
+        Assert.Empty(OpusFormats(Capabilities(config, selection)));
+        config.DecodesOpus = true;
+        Capabilities capabilities = Capabilities(config, selection);
+        Assert.Equal([new AudioFormat.Opus { SampleRateHz = 48_000, Channels = 2 }], OpusFormats(capabilities));
+        Assert.Equal([48_000u, 44_100u], PcmRates(capabilities));
+        AssertEveryAdvertisedFormatBinds(selection, capabilities);
+        Assert.Empty(OpusFormats(Capabilities(config, ReadSelection([44_100, 96_000], []))));
+    }
+
     #endregion
 
     #region Private methods
+
+    /// <summary>
+    /// The Opus formats advertised
+    /// </summary>
+    /// <param name="capabilities">The capabilities</param>
+    /// <returns>The Opus formats</returns>
+    private static AudioFormat.Opus[] OpusFormats(Capabilities capabilities) =>
+        capabilities.Formats.AsSpan().ToArray().OfType<AudioFormat.Opus>().ToArray();
 
     /// <summary>
     /// A CoreAudio selection from a device that takes S32 PCM at <paramref name="pcm"/> and DoP over S32 at the
@@ -218,7 +245,7 @@ public class CapabilitiesTests
     {
         foreach (AudioFormat format in capabilities.Formats)
         {
-            Assert.Null(RawStream.CanonicalFormat(format, out CanonicalAudioFormat canonical));
+            Assert.Null(AudioStreams.CanonicalFormat(format, out CanonicalAudioFormat canonical));
             Assert.True(selection.BindingFor(canonical, new EndpointEpoch(0)) is not null,
                 $"advertised format has no binding: {format}");
         }

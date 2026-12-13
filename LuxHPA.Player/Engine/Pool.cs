@@ -263,6 +263,20 @@ internal sealed class PoolProducer
     }
 
     /// <summary>
+    /// Records that the active segment is to publish <paramref name="total"/> units in all: a skip applied while the
+    /// producer holds audio not yet published reaches into it
+    /// </summary>
+    /// <param name="total">The units the segment is to publish, those published included</param>
+    /// <returns>The error, null when the total was recorded</returns>
+    public ProducerError? Promise(ulong total)
+    {
+        if (this._active is null)
+            return ProducerError.NoSegment;
+        Volatile.Write(ref this._active.Handle.Cell.Promised, total);
+        return null;
+    }
+
+    /// <summary>
     /// Leases a free slot for the active segment, after the production-state check
     /// </summary>
     public ProducerError? Acquire(out AudioWriteLease lease)
@@ -854,7 +868,7 @@ internal sealed class PoolReceiver
         {
             case RecordKind.Begin:
                 Debug.Assert(this._segments[handle.Index] is null);
-                this._segments[handle.Index] = new ReceivingSegment(handle, 0, false, false, false, true);
+                this._segments[handle.Index] = new ReceivingSegment(handle, 0, false, false, false, true, 0);
                 this.Emit(LedgerEvent.BeginAcquired(handle));
                 received = ReceivedRecord.Begin(handle);
                 break;
@@ -863,7 +877,10 @@ internal sealed class PoolReceiver
                 Slot slot = record.Slot;
                 Debug.Assert(this._retained[slot.Index] is null);
                 ReceivingSegment state = this._segments[handle.Index] ?? throw new InvalidOperationException("ordered Begin");
-                this._segments[handle.Index] = state with { RetainedBlocks = state.RetainedBlocks + 1, AudioSeen = true };
+                this._segments[handle.Index] = state with
+                {
+                    RetainedBlocks = state.RetainedBlocks + 1, AudioSeen = true, Received = state.Received + record.Used.Value,
+                };
                 this._retained[slot.Index] = new Retained(slot, handle, record.Used, 0);
                 bool pushed = this._descriptorReturns.TryPush(slot);
                 Debug.Assert(pushed);
@@ -1040,6 +1057,20 @@ internal sealed class PoolReceiver
         this._segments[handle.Index] = state with { RetainedBlocks = state.RetainedBlocks - 1 };
         this.RetireIfReady(handle);
         return null;
+    }
+
+    /// <summary>
+    /// The units the producer promised for <paramref name="handle"/> and this receiver has not received yet; zero once
+    /// its End was received
+    /// </summary>
+    /// <param name="handle">The segment</param>
+    /// <returns>The units still to receive</returns>
+    public ulong Unreceived(SegmentHandle handle)
+    {
+        if (this._segments[handle.Index] is not { End: false } state || state.Handle != handle)
+            return 0;
+        ulong promised = Volatile.Read(ref handle.Cell.Promised);
+        return promised > state.Received ? promised - state.Received : 0;
     }
 
     /// <summary>
@@ -1345,6 +1376,24 @@ internal sealed class PoolReceiver
     public bool TimelineAttached { get; private set; }
 
     /// <summary>
+    /// The units the producers promised and this receiver has not received yet, over every segment begun and not ended
+    /// </summary>
+    public ulong UnreceivedPromise
+    {
+        get
+        {
+            ulong total = 0;
+
+            foreach (ReceivingSegment? state in this._segments)
+            {
+                if (state is { End: false } open)
+                    total += this.Unreceived(open.Handle);
+            }
+            return total;
+        }
+    }
+
+    /// <summary>
     /// Records queued right now, from one acquire load of the queue tail. The owner uses
     /// it as a read frontier and pops nothing between taking the count and installing
     /// it.
@@ -1385,8 +1434,9 @@ internal sealed class PoolReceiver
     /// <param name="End">The End record was received</param>
     /// <param name="Boundary">The boundary was resolved</param>
     /// <param name="SequencePin">A timeline still holds the segment</param>
+    /// <param name="Received">The units of the audio records received</param>
     private readonly record struct ReceivingSegment(
-        SegmentHandle Handle, int RetainedBlocks, bool AudioSeen, bool End, bool Boundary, bool SequencePin);
+        SegmentHandle Handle, int RetainedBlocks, bool AudioSeen, bool End, bool Boundary, bool SequencePin, ulong Received);
 
     #endregion
 }

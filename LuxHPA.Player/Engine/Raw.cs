@@ -50,6 +50,10 @@ internal enum RawErrorKind
     /// A counter overflowed
     /// </summary>
     Overflow,
+    /// <summary>
+    /// The Opus decoder refused a packet or its reset
+    /// </summary>
+    Decode,
 }
 
 /// <summary>
@@ -371,7 +375,7 @@ internal sealed class RawPlayback
 }
 
 /// <summary>
-/// Result of <see cref="RawStream.TryFinish"/>: <see cref="Pending"/> when a slot or
+/// Result of <see cref="IAudioStream.TryFinish"/>: <see cref="Pending"/> when a slot or
 /// queue was full and the call must be repeated
 /// </summary>
 internal enum FinishProgress
@@ -391,7 +395,7 @@ internal enum FinishProgress
 /// published when full, and as a shorter block when the renderer is about to run out of audio or
 /// at End.
 /// </summary>
-internal sealed class RawStream
+internal sealed class RawStream : IAudioStream
 {
     #region Constants
 
@@ -468,6 +472,11 @@ internal sealed class RawStream
     private ulong _heldBytes;
 
     /// <summary>
+    /// Bytes reclaimed: the audio the output took back
+    /// </summary>
+    private ulong _reclaimedBytes;
+
+    /// <summary>
     /// Output frames the device takes before it can play without starving, bounded by half
     /// the pool
     /// </summary>
@@ -536,6 +545,14 @@ internal sealed class RawStream
         stream = new RawStream(sampleBytes, reverseBits, flushBytes, blockBytes);
         return null;
     }
+
+    /// <summary>
+    /// A raw block holds exactly the units it declares: its data alone says what it plays
+    /// </summary>
+    /// <param name="producer">The pool producer</param>
+    /// <param name="units">The units the block declares</param>
+    /// <returns>Null</returns>
+    public RawError? Declare(PoolProducer producer, uint units) => null;
 
     /// <summary>
     /// Copies as much of a protocol block as fits into the staging block and returns the
@@ -657,9 +674,17 @@ internal sealed class RawStream
         if ((ulong)length > this._heldBytes)
             return RawError.Of(RawErrorKind.Overflow);
         this._heldBytes -= (ulong)length;
+        this._reclaimedBytes += (ulong)length;
         bytes = (ulong)length;
         return null;
     }
+
+    /// <summary>
+    /// The credit window of a raw stream is its pool: what the sender has outstanding sits in the pool
+    /// </summary>
+    /// <param name="poolBytes">The bytes of the pool</param>
+    /// <returns><paramref name="poolBytes"/></returns>
+    public ulong CreditWindow(ulong poolBytes) => poolBytes;
 
     /// <summary>
     /// Canonical engine format for a wire format, or <see cref="RawErrorKind.Format"/> when
@@ -806,10 +831,24 @@ internal sealed class RawStream
     public bool HoldsSlots => this._publishedSlots > this._reclaimedSlots;
 
     /// <summary>
-    /// Staged bytes shorter than a short block: no flush publishes them, so they play only
-    /// with the audio that follows them or as the tail of the stream at End
+    /// The bytes reclaimed and the staged bytes shorter than a short block, as wire units: no flush publishes those
+    /// bytes, so they play only with the audio that follows them or as the tail of the stream at End
     /// </summary>
-    public ulong HeldBackBytes => this.Finished || this._used >= this._flushBytes ? 0 : (ulong)this._used;
+    public ulong PassedUnits
+    {
+        get
+        {
+            ulong passed = this._reclaimedBytes + (this.Finished || this._used >= this._flushBytes ? 0 : (ulong)this._used);
+
+            // A DSD byte carries 8 units of one channel
+            return this._sampleBytes != 0 ? passed / (ulong)this._flushBytes : passed * 8 / StreamChannels;
+        }
+    }
+
+    /// <summary>
+    /// A raw stream passes every unit to the output
+    /// </summary>
+    public ulong DroppedUnits => 0;
 
     /// <summary>
     /// Whether the received audio covers the device's need, or is the whole stream. The
