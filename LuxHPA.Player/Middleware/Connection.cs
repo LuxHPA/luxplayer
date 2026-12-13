@@ -7,7 +7,7 @@ using System.Buffers;
 using System.Diagnostics;
 using System.IO.Pipelines;
 using System.Net;
-using System.Net.Sockets;
+using System.Net.WebSockets;
 
 namespace LuxHPA.Player.Middleware;
 
@@ -110,9 +110,9 @@ internal sealed class ClientException : Exception
 }
 
 /// <summary>
-/// One lane of the server, control or audio, on a nonblocking socket. What arrives goes through a pipe into a
-/// <see cref="FrameReader"/> on the calling thread; a frame returned borrows the pipe's buffer until the next
-/// <see cref="Next"/>
+/// One lane of the server, control or audio, on a binary WebSocket. A receive loop on the thread pool writes what
+/// arrives into a pipe and wakes the control loop; the pipe goes into a <see cref="FrameReader"/> on the calling thread,
+/// and a frame returned borrows the pipe's buffer until the next <see cref="Next"/>
 /// </summary>
 internal sealed class Connection : IDisposable
 {
@@ -128,17 +128,23 @@ internal sealed class Connection : IDisposable
     /// <summary>How long a blocking read or connect waits before checking for shutdown</summary>
     private static readonly TimeSpan s_stopPoll = TimeSpan.FromMilliseconds(100);
 
-    /// <summary>How long a send waits for room on the socket</summary>
+    /// <summary>How long the cookie and the upgrade of a lane may take</summary>
+    private static readonly TimeSpan s_connectTimeout = TimeSpan.FromSeconds(10);
+
+    /// <summary>How long a send waits for the WebSocket to take it</summary>
     private static readonly TimeSpan s_writeTimeout = TimeSpan.FromSeconds(2);
+
+    /// <summary>How long the close of the WebSocket waits for the server's answer before the lane is dropped</summary>
+    private static readonly TimeSpan s_closeTimeout = TimeSpan.FromSeconds(2);
 
     #endregion
 
     #region Fields
 
-    /// <summary>The socket of the lane</summary>
-    private readonly Socket _socket;
+    /// <summary>The WebSocket of the lane, one message for each write</summary>
+    private readonly WebSocketStream _stream;
 
-    /// <summary>Carries what the socket received to the reader</summary>
+    /// <summary>Carries what the receive loop received to the reader</summary>
     private readonly Pipe _pipe = new Pipe(new PipeOptions(
         readerScheduler: PipeScheduler.Inline, writerScheduler: PipeScheduler.Inline,
         pauseWriterThreshold: 0, useSynchronizationContext: false));
@@ -152,21 +158,31 @@ internal sealed class Connection : IDisposable
     /// <summary>The encoded frame being sent</summary>
     private readonly ArrayBufferWriter<byte> _outgoing = new ArrayBufferWriter<byte>(ProtocolLimits.HeaderLength + ProtocolLimits.MaxControlBody);
 
-    /// <summary>Whether the writing end of the pipe is complete</summary>
-    private bool _ended;
+    /// <summary>The receive loop: it owns the writing end of the pipe and completes it when the lane ends</summary>
+    private readonly Task _receiving;
+
+    /// <summary>Why the receive loop ended, null when the server closed the lane; set before the pipe completes</summary>
+    private string? _error;
+
+    /// <summary>Whether what arrives wakes the control loop</summary>
+    private volatile bool _wakes = true;
+
+    /// <summary>1 when data arrived while <see cref="_wakes"/> was off, until the next <see cref="Wakes"/> on</summary>
+    private int _missed;
 
     #endregion
 
     #region Constructor
 
     /// <summary>
-    /// A lane on the connected <paramref name="socket"/>
+    /// A lane on the connected <paramref name="stream"/>, whose receive loop starts
     /// </summary>
-    /// <param name="socket">The connected socket</param>
-    private Connection(Socket socket)
+    /// <param name="stream">The connected WebSocket</param>
+    private Connection(WebSocketStream stream)
     {
-        this._socket = socket;
+        this._stream = stream;
         this._reader = new FrameReader(this._pipe.Reader);
+        this._receiving = this.ReceiveAsync();
     }
 
     #endregion
@@ -174,55 +190,49 @@ internal sealed class Connection : IDisposable
     #region Public methods
 
     /// <summary>
-    /// Connects to the <paramref name="lane"/> port of the server within 10 s, giving up at once when the player is
-    /// asked to stop
+    /// Upgrades to the WebSocket of <paramref name="address"/> within 10 s, cookie included, giving up at once when the
+    /// player is asked to stop. A 401 or 403 at the upgrade is fatal, as a refusal
     /// </summary>
-    /// <param name="address">The address of the port</param>
+    /// <param name="address">The URL of the lane</param>
     /// <param name="lane">The name of the lane, for the errors</param>
+    /// <param name="cookie">Gives the <c>Cookie</c> header of the upgrade, null for none</param>
     /// <returns>The connected lane</returns>
-    public static Connection Connect(IPEndPoint address, string lane)
+    public static Connection Connect(Uri address, string lane, Func<CancellationToken, ValueTask<string?>>? cookie)
     {
-        // The socket connects and receives synchronously and nonblocking: an asynchronous operation registers it on
-        // the event loop of the runtime, which wakes a thread pool worker for every segment that arrives
-        Socket socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { Blocking = false };
-        long deadline = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 10;
+        ClientWebSocket socket = new ClientWebSocket();
+        long deadline = Stopwatch.GetTimestamp() + (long)(Stopwatch.Frequency * s_connectTimeout.TotalSeconds);
+        using CancellationTokenSource cancel = new CancellationTokenSource();
+        Task opening;
 
+        socket.Options.CollectHttpResponseDetails = true;
+        // The player connects to the server directly
+        socket.Options.Proxy = null;
+        opening = OpenAsync(socket, address, cookie, cancel.Token);
         try
         {
-            try
+            while (!opening.Wait(s_stopPoll))
             {
-                socket.Connect(address);
+                if (!Shutdown.Stopping && Stopwatch.GetTimestamp() < deadline)
+                    continue;
+                // Cancelled before the source is disposed: the attempt still running sees the cancellation
+                cancel.Cancel();
+                socket.Abort();
+                socket.Dispose();
+                if (Shutdown.Stopping)
+                    throw ClientException.Shutdown();
+                throw ConnectFailed(address, lane, "connection timed out");
             }
-            catch (SocketException error)
-            {
-                SocketError status;
+        }
+        catch (AggregateException failed)
+        {
+            HttpStatusCode status = socket.HttpStatusCode;
 
-                if (error.SocketErrorCode != SocketError.WouldBlock && error.SocketErrorCode != SocketError.InProgress)
-                    throw;
-                while (!socket.Poll(s_stopPoll, SelectMode.SelectWrite) && !socket.Poll(0, SelectMode.SelectError))
-                {
-                    if (Shutdown.Stopping)
-                        throw ClientException.Shutdown();
-                    if (Stopwatch.GetTimestamp() >= deadline)
-                        throw ConnectFailed(address, lane, "connection timed out");
-                }
-                status = (SocketError)(int)socket.GetSocketOption(SocketOptionLevel.Socket, SocketOptionName.Error)!;
-                if (status != SocketError.Success)
-                    throw ConnectFailed(address, lane, new SocketException((int)status).Message);
-            }
-            socket.NoDelay = true;
-        }
-        catch (ClientException)
-        {
             socket.Dispose();
-            throw;
+            if (status == HttpStatusCode.Unauthorized || status == HttpStatusCode.Forbidden)
+                throw new ClientException(ClientErrorKind.Rejected, "server requires a session");
+            throw ConnectFailed(address, lane, failed.InnerException?.Message ?? failed.Message);
         }
-        catch (SocketException error)
-        {
-            socket.Dispose();
-            throw ConnectFailed(address, lane, error.Message);
-        }
-        return new Connection(socket);
+        return new Connection(WebSocketStream.Create(socket, WebSocketMessageType.Binary, s_closeTimeout));
     }
 
     /// <summary>
@@ -236,8 +246,6 @@ internal sealed class Connection : IDisposable
         {
             bool complete;
             DecodedFrame? frame;
-            int received;
-            SocketError status;
 
             // Reading releases the frame returned last
             try
@@ -250,46 +258,24 @@ internal sealed class Connection : IDisposable
             }
             if (complete)
             {
+                // The reader ends: cleanly between frames, truncated within one
                 if (frame is not { } decoded)
-                    throw ClientException.Network("middleware connection closed");
+                    throw ClientException.Network(this._error ?? "middleware connection closed");
                 if (decoded.Kind == FrameKind.Audio && decoded.AudioData.Length > RawStream.BlockBytes)
                     throw ClientException.Network("audio exceeds negotiated 16 KiB payload");
                 return decoded;
             }
-            if (wait)
-            {
-                try
-                {
-                    if (!this._socket.Poll(s_stopPoll, SelectMode.SelectRead))
-                        return null;
-                }
-                catch (SocketException error) when (error.SocketErrorCode == SocketError.Interrupted)
-                {
-                    // A signal ends the wait early, with no data, and the caller looks at Shutdown.Stopping
-                    return null;
-                }
-            }
-            received = this._socket.Receive(this._pipe.Writer.GetSpan(ReceiveBytes), SocketFlags.None, out status);
-            if (status == SocketError.WouldBlock || status == SocketError.TimedOut)
+            if (!wait)
                 return null;
-            if (status != SocketError.Success)
-                throw ClientException.Network(status.ToString());
-            if (received == 0)
-            {
-                // The reader ends: cleanly between frames, truncated within one
-                this._ended = true;
-                this._pipe.Writer.Complete();
-                continue;
-            }
-            this._pipe.Writer.Advance(received);
-            // The pipe has no pause threshold, so the flush completes synchronously
-            this._pipe.Writer.FlushAsync().GetAwaiter().GetResult();
+            // The receive loop wakes the wait when data arrives; a signal ends it early, and the caller looks at
+            // Shutdown.Stopping
+            Wakeup.Wait(s_stopPoll);
             wait = false;
         }
     }
 
     /// <summary>
-    /// Sends <paramref name="message"/>, waiting up to 2 s for room on the socket
+    /// Sends <paramref name="message"/>, waiting up to 2 s for the WebSocket to take it
     /// </summary>
     /// <param name="message">The message to send</param>
     public void Send(ControlMessage message)
@@ -327,14 +313,13 @@ internal sealed class Connection : IDisposable
     }
 
     /// <summary>
-    /// Closes the socket
+    /// Closes the WebSocket, waiting up to 2 s for the server to answer the close, and ends the receive loop
     /// </summary>
     public void Dispose()
     {
-        this._socket.Dispose();
-        if (!this._ended)
-            this._pipe.Writer.Complete();
-        this._ended = true;
+        // Disposing the WebSocket ends the receive pending on it, and the loop completes the writing end of the pipe
+        this._stream.Dispose();
+        this._receiving.GetAwaiter().GetResult();
         // The pipe returns its pooled segments once both of its ends are complete
         this._pipe.Reader.Complete();
     }
@@ -344,56 +329,103 @@ internal sealed class Connection : IDisposable
     #region Private methods
 
     /// <summary>
-    /// Writes the encoded frame, waiting up to 2 s for room on the socket
+    /// Sets the <c>Cookie</c> header that <paramref name="cookie"/> gives, then upgrades to the WebSocket of
+    /// <paramref name="address"/>
+    /// </summary>
+    /// <param name="socket">The WebSocket</param>
+    /// <param name="address">The URL of the lane</param>
+    /// <param name="cookie">Gives the <c>Cookie</c> header, null for none</param>
+    /// <param name="cancellationToken">Ends the attempt at shutdown or at its timeout</param>
+    /// <returns>The upgrade</returns>
+    private static async Task OpenAsync(
+        ClientWebSocket socket, Uri address, Func<CancellationToken, ValueTask<string?>>? cookie, CancellationToken cancellationToken)
+    {
+        if (cookie is not null)
+        {
+            string? value = await cookie(cancellationToken).ConfigureAwait(false);
+
+            if (!string.IsNullOrEmpty(value))
+                socket.Options.SetRequestHeader("Cookie", value);
+        }
+        await socket.ConnectAsync(address, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Receives until the lane ends, into the pipe, waking the control loop for what arrives while
+    /// <see cref="Wakes"/> is on. The end, or why the lane broke, completes the pipe and wakes the loop
+    /// </summary>
+    /// <returns>The loop</returns>
+    private async Task ReceiveAsync()
+    {
+        try
+        {
+            while (true)
+            {
+                int received = await this._stream.ReadAsync(this._pipe.Writer.GetMemory(ReceiveBytes)).ConfigureAwait(false);
+
+                if (received == 0)
+                    break;
+                this._pipe.Writer.Advance(received);
+                // The pipe has no pause threshold, so the flush completes synchronously
+                await this._pipe.Writer.FlushAsync().ConfigureAwait(false);
+                if (this._wakes)
+                {
+                    Wakeup.Set();
+                }
+                else
+                {
+                    // Recorded before the flag is read again: a Wakes on in between either sees the record or is seen
+                    Interlocked.Exchange(ref this._missed, 1);
+                    if (this._wakes)
+                        Wakeup.Set();
+                }
+            }
+        }
+        catch (Exception error)
+        {
+            // Every way the WebSocket fails, or ends at the dispose, ends the lane
+            this._error = error.Message;
+        }
+        this._pipe.Writer.Complete();
+        Wakeup.Set();
+    }
+
+    /// <summary>
+    /// Writes the encoded frame as one WebSocket message, waiting up to 2 s for the WebSocket to take it
     /// </summary>
     private void Transmit()
     {
-        ReadOnlySpan<byte> bytes = this._outgoing.WrittenSpan;
-        long deadline = Stopwatch.GetTimestamp() + (long)(Stopwatch.Frequency * s_writeTimeout.TotalSeconds);
+        using CancellationTokenSource timeout = new CancellationTokenSource(s_writeTimeout);
+        ValueTask sending;
 
-        while (!bytes.IsEmpty)
+        try
         {
-            int sent = this._socket.Send(bytes, SocketFlags.None, out SocketError status);
-
-            switch (status)
-            {
-                case SocketError.Success when sent == 0:
-                    throw ClientException.Network("middleware connection closed while writing");
-                case SocketError.Success:
-                    bytes = bytes.Slice(sent);
-                    break;
-                case SocketError.Interrupted:
-                    break;
-                case SocketError.WouldBlock:
-                {
-                    TimeSpan remaining = Stopwatch.GetElapsedTime(Stopwatch.GetTimestamp(), deadline);
-
-                    if (remaining <= TimeSpan.Zero)
-                        throw ClientException.Network("middleware control write timeout");
-                    try
-                    {
-                        this._socket.Poll(remaining, SelectMode.SelectWrite);
-                    }
-                    catch (SocketException error) when (error.SocketErrorCode == SocketError.Interrupted)
-                    {
-                        // A signal ends the wait early; the write tries again until the deadline
-                    }
-                    break;
-                }
-                default:
-                    throw ClientException.Network(status.ToString());
-            }
+            sending = this._stream.WriteAsync(this._outgoing.WrittenMemory, timeout.Token);
+            if (!sending.IsCompletedSuccessfully)
+                sending.AsTask().GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException)
+        {
+            throw ClientException.Network("middleware control write timeout");
+        }
+        catch (WebSocketException error)
+        {
+            throw ClientException.Network($"middleware connection closed while writing: {error.Message}");
+        }
+        catch (IOException error)
+        {
+            throw ClientException.Network($"middleware connection closed while writing: {error.Message}");
         }
     }
 
     /// <summary>
     /// The error of a connection to <paramref name="address"/> that failed
     /// </summary>
-    /// <param name="address">The address of the port</param>
+    /// <param name="address">The URL of the lane</param>
     /// <param name="lane">The name of the lane</param>
     /// <param name="error">Why it failed</param>
     /// <returns>The exception</returns>
-    private static ClientException ConnectFailed(IPEndPoint address, string lane, string error)
+    private static ClientException ConnectFailed(Uri address, string lane, string error)
     {
         return ClientException.Network($"connect middleware {lane} {address}: {error}");
     }
@@ -403,9 +435,17 @@ internal sealed class Connection : IDisposable
     #region Properties
 
     /// <summary>
-    /// The socket, for a wait on its data
+    /// Whether what arrives wakes the control loop. Turned on, it wakes the loop once if data arrived while it was off
     /// </summary>
-    public Socket Socket { get { return this._socket; } }
+    public bool Wakes
+    {
+        set
+        {
+            this._wakes = value;
+            if (value && Interlocked.Exchange(ref this._missed, 0) == 1)
+                Wakeup.Set();
+        }
+    }
 
     #endregion
 }

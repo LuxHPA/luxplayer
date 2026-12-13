@@ -331,7 +331,7 @@ internal sealed class Epoch
                 Log.Write(LogComponent.Middleware, LogLevel.Warn, $"audio of epoch {header.Epoch.Value} before its Prepare dropped");
                 return true;
             }
-            if (this._flow.Admit(in header, (int)frame.AudioData.Length, out this._admission) is { } admitError)
+            if (this._flow.Admit(in header, frame.AudioData, out this._admission) is { } admitError)
                 throw ClientException.Playback(admitError.ToString());
             // The block borrows the audio lane until its next read, which waits for the push
             this._pending = frame.AudioData;
@@ -361,8 +361,8 @@ internal sealed class Epoch
     /// Sleeps until <paramref name="deadline"/> or sooner: until the status is due, a delayed start, or the output
     /// played the rest of a credit batch. A stream that plays with less than half the pool may need its staged bytes
     /// published before the output runs short of them: the wait stays as short as a polling turn. A stream that plays
-    /// with half the pool or more leaves the audio that arrives in the socket until the next turn, which reads it in
-    /// a few large receives: waking for each segment of a burst costs far more CPU in the kernel than the audio
+    /// with half the pool or more leaves the audio that arrives on its lane until the next turn, which takes it all at
+    /// once: waking for each message of a burst costs far more CPU than the audio
     /// </summary>
     /// <param name="deadline">The <see cref="Stopwatch"/> timestamp of the heartbeat or the timeout</param>
     private void Wait(long deadline)

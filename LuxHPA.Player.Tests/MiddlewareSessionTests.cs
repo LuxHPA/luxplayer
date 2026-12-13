@@ -7,6 +7,8 @@ using System.Diagnostics;
 using System.IO.Pipelines;
 using System.Net;
 using System.Net.Sockets;
+using System.Net.WebSockets;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace LuxHPA.Player.Tests;
@@ -156,7 +158,7 @@ public sealed class MiddlewareSessionTests
         server.AcceptHello();
         server.Send(new ControlMessage.Welcome
         {
-            Session = s_session, AudioToken = s_token, AudioPort = 1, HeartbeatIntervalMs = 250, TimeoutMs = 30_000,
+            Session = s_session, AudioToken = s_token, HeartbeatIntervalMs = 250, TimeoutMs = 30_000,
             ProtocolVersion = ProtocolVersion.Current + 1,
         });
         Assert.Equal(1, server.WaitForExit());
@@ -179,6 +181,69 @@ public sealed class MiddlewareSessionTests
         server.Send(new ControlMessage.Reject { Code = RejectCode.ProtocolVersionMismatch, Message = reason });
         Assert.Equal(1, server.WaitForExit());
         Assert.Contains($"middleware rejected player (ProtocolVersionMismatch): {reason}", server.Errors);
+    }
+
+    /// <summary>
+    /// A 401 at the upgrade of the control lane, or a 403 at the upgrade of the audio lane, ends the player: the server
+    /// requires a session the player does not have
+    /// </summary>
+    [Fact]
+    public void UpgradeRefusedForASessionEndsThePlayer()
+    {
+        using (FakeServer server = FakeServer.Start("middleware-unauthorized"))
+        {
+            server.Refuse(PlayerPaths.Control, HttpStatusCode.Unauthorized);
+            Assert.Equal(1, server.WaitForExit());
+            Assert.Contains("server requires a session", server.Errors);
+        }
+        using (FakeServer server = FakeServer.Start("middleware-forbidden"))
+        {
+            server.AcceptHello();
+            server.Send(new ControlMessage.Welcome
+            {
+                Session = s_session, AudioToken = s_token, HeartbeatIntervalMs = 250, TimeoutMs = 30_000,
+                ProtocolVersion = ProtocolVersion.Current,
+            });
+            server.Refuse(PlayerPaths.Audio, HttpStatusCode.Forbidden);
+            Assert.Equal(1, server.WaitForExit());
+            Assert.Contains("server requires a session", server.Errors);
+        }
+    }
+
+    /// <summary>
+    /// The cookie of the embedder goes with the upgrade, asked once for the connection
+    /// </summary>
+    [Fact]
+    public async Task CookieOfTheEmbedderGoesWithTheUpgrade()
+    {
+        TcpListener listener = new TcpListener(IPAddress.Loopback, 0);
+        int calls = 0;
+
+        listener.Start();
+        try
+        {
+            Uri address = new Uri($"ws://127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port}{PlayerPaths.Control}");
+            Task<Connection> connecting = Task.Run(() => Connection.Connect(address, "control", _ =>
+            {
+                Interlocked.Increment(ref calls);
+                return ValueTask.FromResult<string?>("luxhpa_session=abc");
+            }));
+            Socket socket = Lane.AcceptSocket(listener, () => string.Empty);
+            Dictionary<string, string> headers = Lane.ReadUpgrade(socket, out string path);
+            Lane lane;
+
+            Assert.Equal(PlayerPaths.Control, path);
+            Assert.Equal("luxhpa_session=abc", headers["cookie"]);
+            lane = Lane.Upgrade(socket, headers);
+            Assert.Same(connecting, await Task.WhenAny(connecting, Task.Delay(10_000)));
+            lane.Dispose();
+            (await connecting).Dispose();
+            Assert.Equal(1, calls);
+        }
+        finally
+        {
+            listener.Stop();
+        }
     }
 
     /// <summary>
@@ -368,11 +433,8 @@ public sealed class MiddlewareSessionTests
     {
         #region Fields
 
-        /// <summary>The listener of the control lane</summary>
-        private readonly TcpListener _controlListener;
-
-        /// <summary>The listener of the audio lane</summary>
-        private readonly TcpListener _audioListener;
+        /// <summary>The listener of both lanes, as the HTTP port of the server</summary>
+        private readonly TcpListener _listener;
 
         /// <summary>The player</summary>
         private readonly Process _player;
@@ -390,13 +452,10 @@ public sealed class MiddlewareSessionTests
         private readonly ManualResetEventSlim _draining = new ManualResetEventSlim(true);
 
         /// <summary>The control lane</summary>
-        private Socket? _control;
+        private Lane? _control;
 
         /// <summary>The audio lane</summary>
-        private Socket? _audio;
-
-        /// <summary>Decodes the frames of the control lane</summary>
-        private Lane? _reader;
+        private Lane? _audio;
 
         /// <summary>The <see cref="Stopwatch"/> timestamp the message expected must come by</summary>
         private long _deadline;
@@ -414,10 +473,8 @@ public sealed class MiddlewareSessionTests
         {
             ProcessStartInfo start;
 
-            this._controlListener = new TcpListener(IPAddress.Loopback, 0);
-            this._audioListener = new TcpListener(IPAddress.Loopback, 0);
-            this._controlListener.Start();
-            this._audioListener.Start();
+            this._listener = new TcpListener(IPAddress.Loopback, 0);
+            this._listener.Start();
             start = new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, OperatingSystem.IsWindows() ? "luxplayer.exe" : "luxplayer"))
             {
                 RedirectStandardOutput = true,
@@ -425,7 +482,7 @@ public sealed class MiddlewareSessionTests
                 UseShellExecute = false,
             };
             foreach (string argument in (string[])
-                     ["--middleware", $"127.0.0.1:{((IPEndPoint)this._controlListener.LocalEndpoint).Port}", "--player-id", playerId,
+                     ["--middleware", $"127.0.0.1:{((IPEndPoint)this._listener.LocalEndpoint).Port}", "--player-id", playerId,
                       "--output", "-", "--volume", "software"])
                 start.ArgumentList.Add(argument);
             foreach (string option in options)
@@ -462,8 +519,7 @@ public sealed class MiddlewareSessionTests
         public ControlMessage.Hello AcceptHello()
         {
             this._deadline = Stopwatch.GetTimestamp() + 10 * Stopwatch.Frequency;
-            this._control = this.AcceptOn(this._controlListener);
-            this._reader = new Lane(this._control);
+            this._control = this.Accept(PlayerPaths.Control);
             return Assert.IsType<ControlMessage.Hello>(this.Read());
         }
 
@@ -478,16 +534,29 @@ public sealed class MiddlewareSessionTests
 
             this.Send(new ControlMessage.Welcome
             {
-                Session = s_session, AudioToken = s_token, AudioPort = (ushort)((IPEndPoint)this._audioListener.LocalEndpoint).Port,
-                HeartbeatIntervalMs = 250, TimeoutMs = 30_000, ProtocolVersion = ProtocolVersion.Current,
+                Session = s_session, AudioToken = s_token, HeartbeatIntervalMs = 250, TimeoutMs = 30_000, ProtocolVersion = ProtocolVersion.Current,
             });
-            this._audio = this.AcceptOn(this._audioListener);
-            attach = Assert.IsType<ControlMessage.AttachAudio>(new Lane(this._audio).Read().Control);
+            this._audio = this.Accept(PlayerPaths.Audio);
+            attach = Assert.IsType<ControlMessage.AttachAudio>(this._audio.Read().Control);
             Assert.Equal(s_session, attach.Session);
             Assert.Equal(s_token, attach.AudioToken);
             this.Transmit(this._audio, new ControlMessage.AudioAttached { Session = s_session });
             this.Send(new ControlMessage.SessionReady { Session = s_session });
             return hello;
+        }
+
+        /// <summary>
+        /// Answers the next upgrade, which must be for <paramref name="path"/>, with <paramref name="status"/>
+        /// </summary>
+        /// <param name="path">The path of the lane</param>
+        /// <param name="status">The answer</param>
+        public void Refuse(string path, HttpStatusCode status)
+        {
+            using Socket socket = Lane.AcceptSocket(this._listener, () => this.Errors);
+
+            Lane.ReadUpgrade(socket, out string requested);
+            Assert.Equal(path, requested);
+            socket.Send(Encoding.ASCII.GetBytes($"HTTP/1.1 {(int)status} {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
         }
 
         /// <summary>
@@ -708,8 +777,7 @@ public sealed class MiddlewareSessionTests
             this._drain.Wait(10_000);
             this._draining.Dispose();
             this._player.Dispose();
-            this._controlListener.Stop();
-            this._audioListener.Stop();
+            this._listener.Stop();
         }
 
         #endregion
@@ -733,17 +801,18 @@ public sealed class MiddlewareSessionTests
         }
 
         /// <summary>
-        /// Accepts a connection on <paramref name="listener"/> within 10 s
+        /// Accepts the upgrade of a lane within 10 s, which must be for <paramref name="path"/>
         /// </summary>
-        /// <param name="listener">The listener</param>
-        /// <returns>The connection</returns>
-        private Socket AcceptOn(TcpListener listener)
+        /// <param name="path">The path of the lane</param>
+        /// <returns>The lane</returns>
+        private Lane Accept(string path)
         {
-            Task<Socket> accepted = listener.AcceptSocketAsync();
+            Socket socket = Lane.AcceptSocket(this._listener, () => this.Errors);
+            Dictionary<string, string> headers = Lane.ReadUpgrade(socket, out string requested);
 
-            Assert.True(accepted.Wait(10_000), $"the player did not connect: {this.Errors}");
-            accepted.Result.ReceiveTimeout = 10_000;
-            return accepted.Result;
+            Assert.Equal(path, requested);
+            Assert.False(headers.ContainsKey("cookie"));
+            return Lane.Upgrade(socket, headers);
         }
 
         /// <summary>
@@ -755,7 +824,7 @@ public sealed class MiddlewareSessionTests
             DecodedFrame frame;
 
             Assert.True(Stopwatch.GetTimestamp() < this._deadline, "the expected message did not come within 10 s");
-            frame = this._reader!.Read();
+            frame = this._control!.Read();
 
             Assert.Equal(FrameKind.Control, frame.Kind);
             return frame.Control!;
@@ -785,7 +854,7 @@ public sealed class MiddlewareSessionTests
         /// </summary>
         /// <param name="lane">The lane</param>
         /// <param name="message">The message</param>
-        private void Transmit(Socket lane, ControlMessage message)
+        private void Transmit(Lane lane, ControlMessage message)
         {
             ArrayBufferWriter<byte> frame = new ArrayBufferWriter<byte>();
 
@@ -814,16 +883,26 @@ public sealed class MiddlewareSessionTests
 
 
     /// <summary>
-    /// The frames that arrive on a lane, read with the timeout of its socket
+    /// The server side of a lane: a WebSocket on a connection accepted on loopback, whose frames are read within 10 s
     /// </summary>
-    private sealed class Lane
+    private sealed class Lane : IDisposable
     {
+        #region Constants
+
+        /// <summary>The GUID the server appends to the key of an upgrade to answer it</summary>
+        private const string WebSocketGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+        #endregion
+
         #region Fields
 
-        /// <summary>The socket of the lane</summary>
+        /// <summary>The connection of the lane</summary>
         private readonly Socket _socket;
 
-        /// <summary>Carries what the socket received to the reader</summary>
+        /// <summary>The WebSocket of the lane, one message for each write</summary>
+        private readonly WebSocketStream _stream;
+
+        /// <summary>Carries what the WebSocket received to the reader</summary>
         private readonly Pipe _pipe = new Pipe();
 
         /// <summary>Decodes the frames out of the pipe</summary>
@@ -834,12 +913,16 @@ public sealed class MiddlewareSessionTests
         #region Constructor
 
         /// <summary>
-        /// The reader of <paramref name="socket"/>
+        /// The lane on <paramref name="socket"/>, upgraded
         /// </summary>
-        /// <param name="socket">The connected socket</param>
-        public Lane(Socket socket)
+        /// <param name="socket">The connection</param>
+        private Lane(Socket socket)
         {
+            WebSocket webSocket = WebSocket.CreateFromStream(new NetworkStream(socket),
+                new WebSocketCreationOptions { IsServer = true, KeepAliveInterval = TimeSpan.Zero });
+
             this._socket = socket;
+            this._stream = WebSocketStream.Create(webSocket, WebSocketMessageType.Binary, ownsWebSocket: true);
             this._reader = new FrameReader(this._pipe.Reader);
         }
 
@@ -848,29 +931,109 @@ public sealed class MiddlewareSessionTests
         #region Public methods
 
         /// <summary>
-        /// The next frame, within the receive timeout of the socket
+        /// Accepts a connection on <paramref name="listener"/> within 10 s
+        /// </summary>
+        /// <param name="listener">The listener</param>
+        /// <param name="errors">What the player wrote to stderr, for a connection that does not come</param>
+        /// <returns>The connection</returns>
+        public static Socket AcceptSocket(TcpListener listener, Func<string> errors)
+        {
+            Task<Socket> accepted = listener.AcceptSocketAsync();
+
+            Assert.True(accepted.Wait(10_000), $"the player did not connect: {errors()}");
+            accepted.Result.ReceiveTimeout = 10_000;
+            return accepted.Result;
+        }
+
+        /// <summary>
+        /// Reads the upgrade request of <paramref name="socket"/>
+        /// </summary>
+        /// <param name="socket">The connection</param>
+        /// <param name="path">The path requested</param>
+        /// <returns>The headers, by lowercase name</returns>
+        public static Dictionary<string, string> ReadUpgrade(Socket socket, out string path)
+        {
+            byte[] buffer = new byte[16 * 1024];
+            int length = 0;
+            string[] lines;
+            Dictionary<string, string> headers = new Dictionary<string, string>();
+
+            // The client sends nothing after the request until the answer
+            while (!Encoding.ASCII.GetString(buffer, 0, length).Contains("\r\n\r\n"))
+            {
+                int received = socket.Receive(buffer, length, buffer.Length - length, SocketFlags.None);
+
+                Assert.True(received > 0, "the player closed the connection during the upgrade");
+                length += received;
+            }
+            lines = Encoding.ASCII.GetString(buffer, 0, length).Split("\r\n");
+            path = lines[0].Split(' ')[1];
+            foreach (string line in lines.Skip(1).TakeWhile(line => line.Length > 0))
+            {
+                int colon = line.IndexOf(':');
+
+                headers[line.Substring(0, colon).Trim().ToLowerInvariant()] = line.Substring(colon + 1).Trim();
+            }
+            return headers;
+        }
+
+        /// <summary>
+        /// Accepts the upgrade whose <paramref name="headers"/> were read on <paramref name="socket"/>
+        /// </summary>
+        /// <param name="socket">The connection</param>
+        /// <param name="headers">The headers of the upgrade</param>
+        /// <returns>The lane</returns>
+        public static Lane Upgrade(Socket socket, Dictionary<string, string> headers)
+        {
+            string accept = Convert.ToBase64String(SHA1.HashData(Encoding.ASCII.GetBytes(headers["sec-websocket-key"] + WebSocketGuid)));
+
+            socket.Send(Encoding.ASCII.GetBytes(
+                $"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"));
+            return new Lane(socket);
+        }
+
+        /// <summary>
+        /// The next frame, within 10 s
         /// </summary>
         /// <returns>The frame</returns>
         public DecodedFrame Read()
         {
             while (true)
             {
-                int received;
+                Task<int> receiving;
 
                 if (this._reader.TryRead(out DecodedFrame? frame))
                 {
                     Assert.True(frame.HasValue, "the player closed the lane");
                     return frame.Value;
                 }
-                received = this._socket.Receive(this._pipe.Writer.GetSpan(64 * 1024));
-                if (received == 0)
+                receiving = this._stream.ReadAsync(this._pipe.Writer.GetMemory(64 * 1024)).AsTask();
+                Assert.True(receiving.Wait(10_000), "nothing arrived on the lane within 10 s");
+                if (receiving.Result == 0)
                 {
                     this._pipe.Writer.Complete();
                     continue;
                 }
-                this._pipe.Writer.Advance(received);
+                this._pipe.Writer.Advance(receiving.Result);
                 this._pipe.Writer.FlushAsync().AsTask().Wait();
             }
+        }
+
+        /// <summary>
+        /// Sends <paramref name="bytes"/> as one message
+        /// </summary>
+        /// <param name="bytes">The frames</param>
+        public void Send(ReadOnlySpan<byte> bytes)
+        {
+            this._stream.Write(bytes);
+        }
+
+        /// <summary>
+        /// Drops the connection without a close, as a connection that breaks
+        /// </summary>
+        public void Dispose()
+        {
+            this._socket.Dispose();
         }
 
         #endregion

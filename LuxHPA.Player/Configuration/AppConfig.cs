@@ -227,9 +227,15 @@ public sealed class AppConfig
     public string? Name { get; set; }
 
     /// <summary>
-    /// <c>-w</c>: address of the LuxDSP server
+    /// <c>-w</c>: address of the LuxDSP server, as <c>host[:port]</c> or a <c>ws://</c> or <c>wss://</c> URL
     /// </summary>
     public string? Middleware { get; set; }
+
+    /// <summary>
+    /// Gives the <c>Cookie</c> header of an embedding application for the WebSocket upgrade of each lane, at every
+    /// connection attempt; null or empty sends none. The command line sets no hook
+    /// </summary>
+    public Func<CancellationToken, ValueTask<string?>>? Cookie { get; set; }
 
     /// <summary>
     /// <c>-I</c>: stable player ID

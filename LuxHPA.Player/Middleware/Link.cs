@@ -4,7 +4,6 @@ using LuxHPA.Player.Platform;
 using LuxHPA.Protocol;
 using LuxHPA.Protocol.Messages;
 using System.Diagnostics;
-using System.Net.Sockets;
 using LogLevel = LuxHPA.Output.LogLevel;
 
 namespace LuxHPA.Player.Middleware;
@@ -33,9 +32,6 @@ internal sealed class Link
 
     /// <summary>How long the server may stay silent</summary>
     private readonly TimeSpan _timeout;
-
-    /// <summary>The sockets of a wait, and those readable after it</summary>
-    private readonly List<Socket> _ready = new List<Socket>(3);
 
     /// <summary>The failed epoch, answered at its Stop or Flush</summary>
     private FailedEpoch? _failed;
@@ -146,18 +142,15 @@ internal sealed class Link
     }
 
     /// <summary>
-    /// Waits until <paramref name="deadline"/> for data on the control lane, on the audio lane with
-    /// <paramref name="withAudio"/>, or a wake
+    /// Waits until <paramref name="deadline"/> for a wake: data on the control lane, on the audio lane with
+    /// <paramref name="withAudio"/>, or another thread
     /// </summary>
     /// <param name="withAudio">Whether data on the audio lane ends the wait</param>
     /// <param name="deadline">The <see cref="Stopwatch"/> timestamp the wait ends at</param>
     public void Wait(bool withAudio, long deadline)
     {
-        this._ready.Clear();
-        this._ready.Add(this._control.Socket);
-        if (withAudio)
-            this._ready.Add(this._audio.Socket);
-        Wakeup.Wait(this._ready, deadline);
+        this._audio.Wakes = withAudio;
+        Wakeup.Wait(deadline);
     }
 
     /// <summary>

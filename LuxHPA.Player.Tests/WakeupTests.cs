@@ -1,6 +1,5 @@
 using LuxHPA.Player.Platform;
 using System.Diagnostics;
-using System.Net.Sockets;
 
 namespace LuxHPA.Player.Tests;
 
@@ -18,19 +17,17 @@ public class WakeupTests
     public void WakeEndsTheWaitAndCoalesces()
     {
         Stopwatch watch;
-        List<Socket> sockets = new List<Socket>();
 
         Wakeup.Open();
         Wakeup.Set();
         Wakeup.Set();
         watch = Stopwatch.StartNew();
-        Wakeup.Wait(sockets, Stopwatch.GetTimestamp() + Stopwatch.Frequency * 5);
+        Wakeup.Wait(Stopwatch.GetTimestamp() + Stopwatch.Frequency * 5);
         Assert.True(watch.Elapsed < TimeSpan.FromSeconds(1));
-        Assert.Empty(sockets);
 
         // The second wake was taken with the first: this wait runs to its deadline
         watch.Restart();
-        Wakeup.Wait(sockets, Stopwatch.GetTimestamp() + Stopwatch.Frequency / 20);
+        Wakeup.Wait(Stopwatch.GetTimestamp() + Stopwatch.Frequency / 20);
         Assert.True(watch.Elapsed >= TimeSpan.FromMilliseconds(45));
 
         // A wake after the wait took the last one wakes the next wait

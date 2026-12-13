@@ -5,9 +5,9 @@ using System.Net.Sockets;
 namespace LuxHPA.Player.Platform;
 
 /// <summary>
-/// Wakes the control loop of the player from the other threads: the output owner, the embedding application and the
-/// termination signals. A wake is one datagram on a loopback UDP socket connected to itself, so the loop waits on it
-/// together with the sockets of the LuxDSP server; wakes that arrive before the loop takes the first one cost no further
+/// Wakes the control loop of the player from the other threads: the lanes of the LuxDSP server, the output owner, the
+/// embedding application and the termination signals. A wake is one datagram on a loopback UDP socket connected to
+/// itself, the only thing the loop waits on; wakes that arrive before the loop takes the first one cost no further
 /// datagram. The socket is opened once per process, as the player is
 /// </summary>
 internal static class Wakeup
@@ -103,29 +103,27 @@ internal static class Wakeup
     }
 
     /// <summary>
-    /// Waits until <paramref name="deadline"/> for one of <paramref name="sockets"/> or a wake to be readable, and
-    /// takes the wakes received. The list holds the sockets that are readable on return; a signal that interrupts
-    /// the wait ends it early with none
+    /// Waits until <paramref name="deadline"/> for a wake, and takes the wakes received. The output owner's events and
+    /// positions wake it as <see cref="FollowOutput"/> set them; a signal that interrupts the wait ends it early
     /// </summary>
-    /// <param name="sockets">The sockets to wait on, without the socket of the wakes</param>
     /// <param name="deadline">The <see cref="Stopwatch"/> timestamp the wait ends at</param>
-    public static void Wait(List<Socket> sockets, long deadline)
+    public static void Wait(long deadline)
     {
         Socket socket = s_socket!;
-        TimeSpan remaining = Stopwatch.GetElapsedTime(Stopwatch.GetTimestamp(), deadline);
+        bool readable;
 
-        sockets.Add(socket);
         try
         {
-            Socket.Select(sockets, null, null, Microseconds(remaining));
+            readable = socket.Poll(Microseconds(Stopwatch.GetElapsedTime(Stopwatch.GetTimestamp(), deadline)), SelectMode.SelectRead);
         }
-        catch (SocketException error) when (error.SocketErrorCode == SocketError.Interrupted)
+        catch (SocketException error)
         {
+            if (error.SocketErrorCode != SocketError.Interrupted)
+                throw;
             // The termination signals arrive this way; the caller looks at Shutdown.Stopping
-            sockets.Clear();
             return;
         }
-        if (sockets.Remove(socket))
+        if (readable)
             Reset();
     }
 

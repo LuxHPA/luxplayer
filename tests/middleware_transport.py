@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Acceptance test of middleware mode over loopback, on the stdout output.
 
-Run after publishing the player, for example:
+Run after publishing the player, with a Python that has the websockets package,
+for example:
 
     python3 tests/middleware_transport.py publish/luxplayer
 
 The script plays the server side of the LuxHPA wire protocol against the player
-process: stale epochs, a slow consumer, a burst before Start, finite controls,
+process, on one WebSocket port with the control and audio paths: stale epochs, a slow consumer, a burst before Start, finite controls,
 zero command IDs and durations, Stop and Flush with deferred controls, and DSD in
 both bit orders.  It needs no audio device.
 """
@@ -16,10 +17,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import queue
 import re
-import select
 import signal
-import socket
 import struct
 import subprocess
 import sys
@@ -27,12 +27,17 @@ import threading
 import time
 from pathlib import Path
 
+from websockets.exceptions import ConnectionClosed
+from websockets.sync.server import Server, ServerConnection, serve
+
 
 MAGIC = b"LUXH"
 HEADER = struct.Struct(">4sHI")
 CONTROL = 1
 AUDIO = 2
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
+CONTROL_PATH = "/player/control"
+AUDIO_PATH = "/player/audio"
 UNITS = 1024
 UNITY = 65_536
 BLOCK_BYTES = UNITS * 8
@@ -50,7 +55,90 @@ PCM = {
 }
 
 
-def read_exact(sock: socket.socket, size: int) -> bytes:
+class Lane:
+    """The server side of one lane: a binary WebSocket read as one byte stream, where a
+    message may hold several frames and a frame may span several messages."""
+
+    def __init__(self, connection: ServerConnection) -> None:
+        self.connection = connection
+        self.path = connection.request.path if connection.request is not None else ""
+        self.closed = threading.Event()
+        self._buffer = bytearray()
+        self._timeout: float | None = None
+
+    def settimeout(self, timeout: float | None) -> None:
+        self._timeout = timeout
+
+    def recv(self, size: int) -> bytes:
+        """Up to `size` bytes; empty once the player closed the lane. Raises TimeoutError
+        after the timeout of the lane."""
+        if not self._buffer and not self._receive(self._timeout):
+            return b""
+        chunk = bytes(self._buffer[:size])
+        del self._buffer[:size]
+        return chunk
+
+    def readable(self, timeout: float) -> bool:
+        """Whether bytes are there to read within `timeout` seconds."""
+        if self._buffer:
+            return True
+        try:
+            return self._receive(timeout)
+        except TimeoutError:
+            return False
+
+    def sendall(self, data: bytes) -> None:
+        self.connection.send(data)
+
+    def close(self) -> None:
+        self.connection.close()
+        self.closed.set()
+
+    def _receive(self, timeout: float | None) -> bool:
+        """Appends the next message to the buffer; False once the player closed the lane."""
+        try:
+            message = self.connection.recv(timeout=timeout)
+        except ConnectionClosed:
+            return False
+        assert isinstance(message, bytes), "text message on a lane"
+        self._buffer.extend(message)
+        return True
+
+
+class Listener:
+    """The HTTP port of the server: one WebSocket server whose upgrades the test takes as
+    lanes, in the order the player opens them."""
+
+    def __init__(self) -> None:
+        self._lanes: queue.Queue[Lane] = queue.Queue()
+        self._server: Server = serve(
+            self._serve, "127.0.0.1", 0, compression=None, max_size=None, ping_interval=None
+        )
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        self.port: int = self._server.socket.getsockname()[1]
+
+    def accept(self, path: str) -> Lane:
+        """The next lane, which must be the upgrade of `path`, within 10 s."""
+        try:
+            lane = self._lanes.get(timeout=10)
+        except queue.Empty:
+            raise AssertionError(f"the player did not open {path}") from None
+        assert lane.path == path, (lane.path, path)
+        return lane
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._thread.join(timeout=5)
+
+    def _serve(self, connection: ServerConnection) -> None:
+        """Hands the lane to the test and holds it open until the test closes it."""
+        lane = Lane(connection)
+        self._lanes.put(lane)
+        lane.closed.wait()
+
+
+def read_exact(sock: Lane, size: int) -> bytes:
     result = bytearray()
     while len(result) < size:
         chunk = sock.recv(size - len(result))
@@ -60,7 +148,7 @@ def read_exact(sock: socket.socket, size: int) -> bytes:
     return bytes(result)
 
 
-def read_frame(sock: socket.socket) -> tuple[int, bytes]:
+def read_frame(sock: Lane) -> tuple[int, bytes]:
     magic, kind, length = HEADER.unpack(read_exact(sock, HEADER.size))
     assert magic == MAGIC, magic
     return kind, read_exact(sock, length)
@@ -84,7 +172,7 @@ def scaled_pair(left: int, right: int, gain: int) -> bytes:
     return struct.pack("<ii", (left * gain) >> 16, (right * gain) >> 16)
 
 
-def read_control(sock: socket.socket, expected: str | None = None) -> dict[str, object]:
+def read_control(sock: Lane, expected: str | None = None) -> dict[str, object]:
     while True:
         kind, body = read_frame(sock)
         assert kind == CONTROL, kind
@@ -97,14 +185,14 @@ def read_control(sock: socket.socket, expected: str | None = None) -> dict[str, 
         return message
 
 
-def read_control_no_echo(sock: socket.socket) -> dict[str, object]:
+def read_control_no_echo(sock: Lane) -> dict[str, object]:
     kind, body = read_frame(sock)
     assert kind == CONTROL, kind
     return json.loads(body.decode())
 
 
 def send_audio(
-    sock: socket.socket,
+    sock: Lane,
     session: str,
     sequence: int,
     position: int,
@@ -207,7 +295,7 @@ def wait_for_unique_payload(output: OutputCapture, expected: bytes, alignment: i
     )
 
 
-def wait_message(sock: socket.socket, expected: str) -> dict[str, object]:
+def wait_message(sock: Lane, expected: str) -> dict[str, object]:
     while True:
         message = read_control(sock)
         if message["type"] == expected:
@@ -219,7 +307,7 @@ def wait_message(sock: socket.socket, expected: str) -> dict[str, object]:
         raise AssertionError(f"unexpected player message before {expected}: {message!r}")
 
 
-def wait_status(sock: socket.socket, expected_state: str) -> dict[str, object]:
+def wait_status(sock: Lane, expected_state: str) -> dict[str, object]:
     while True:
         message = read_control(sock)
         if message["type"] == "playback_status":
@@ -273,25 +361,14 @@ def drain_process_stdout(player: subprocess.Popen[bytes], output: OutputCapture)
     return thread
 
 
-def listener_pair() -> tuple[socket.socket, socket.socket]:
-    control_listener = socket.socket()
-    audio_listener = socket.socket()
-    control_listener.bind(("127.0.0.1", 0))
-    audio_listener.bind(("127.0.0.1", 0))
-    control_listener.listen(1)
-    audio_listener.listen(1)
-    return control_listener, audio_listener
-
-
 def handshake(
-    control_listener: socket.socket,
-    audio_listener: socket.socket,
+    listener: Listener,
     *,
     session: str,
     token: str,
     expected_format: dict[str, object] | None = None,
-) -> tuple[socket.socket, socket.socket, dict[str, object]]:
-    control_socket, _ = control_listener.accept()
+) -> tuple[Lane, Lane, dict[str, object]]:
+    control_socket = listener.accept(CONTROL_PATH)
     control_socket.settimeout(5)
     hello = read_control(control_socket, "hello")
     capabilities = hello["capabilities"]
@@ -304,14 +381,13 @@ def handshake(
                 "type": "welcome",
                 "session": session,
                 "audio_token": token,
-                "audio_port": audio_listener.getsockname()[1],
                 "heartbeat_interval_ms": 250,
                 "timeout_ms": 30_000,
                 "protocol_version": PROTOCOL_VERSION,
             }
         )
     )
-    audio_socket, _ = audio_listener.accept()
+    audio_socket = listener.accept(AUDIO_PATH)
     audio_socket.settimeout(5)
     attach = read_control(audio_socket, "attach_audio")
     assert attach["session"] == session and attach["audio_token"] == token
@@ -321,7 +397,7 @@ def handshake(
 
 
 def prepare_start(
-    control_socket: socket.socket,
+    control_socket: Lane,
     session: str,
     epoch: int,
     format_description: dict[str, object],
@@ -388,7 +464,7 @@ def assert_stdout_output(prepared: dict[str, object], format_description: dict[s
         assert device["bit_rate_hz"] == format_description["bit_rate_hz"], output
 
 
-def stop_epoch(control_socket: socket.socket, session: str, epoch: int) -> dict[str, object]:
+def stop_epoch(control_socket: Lane, session: str, epoch: int) -> dict[str, object]:
     control_socket.sendall(control({"type": "stop", "session": session, "epoch": str(epoch)}))
     stopped = wait_message(control_socket, "stopped")
     assert stopped["epoch"] == str(epoch), stopped
@@ -396,7 +472,7 @@ def stop_epoch(control_socket: socket.socket, session: str, epoch: int) -> dict[
 
 
 def wait_control_result(
-    control_socket: socket.socket,
+    control_socket: Lane,
     command_id: int,
     phase: str | None = None,
     timeout: float = 5,
@@ -415,7 +491,7 @@ def wait_control_result(
     raise AssertionError(f"control result timeout id={command_id} phase={phase}")
 
 
-def wait_clock_jiffies(control_socket: socket.socket, timeout: float = 5) -> int:
+def wait_clock_jiffies(control_socket: Lane, timeout: float = 5) -> int:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         message = read_control(control_socket)
@@ -429,7 +505,7 @@ def wait_clock_jiffies(control_socket: socket.socket, timeout: float = 5) -> int
 
 
 def wait_volume_applied(
-    control_socket: socket.socket, timeout: float = 5
+    control_socket: Lane, timeout: float = 5
 ) -> tuple[dict[str, object], list[dict[str, object]]]:
     deadline = time.monotonic() + timeout
     results: list[dict[str, object]] = []
@@ -451,7 +527,7 @@ def wait_volume_applied(
 def close_process_case(
     player: subprocess.Popen[bytes],
     stdout_thread: threading.Thread | None,
-    sockets: tuple[socket.socket | None, ...],
+    sockets: tuple[Lane | Listener | None, ...],
 ) -> None:
     for sock in sockets:
         if sock is not None:
@@ -471,17 +547,17 @@ def close_process_case(
 
 
 def run_stale_epoch_case(binary: Path) -> None:
-    control_listener, audio_listener = listener_pair()
+    listener = Listener()
     session = "0123456789abcdef0123456789abcdef"
     token = "abcdefabcdefabcdefabcdefabcdefab"
-    player = spawn_player(binary, control_listener.getsockname()[1], "middleware-stale-test")
+    player = spawn_player(binary, listener.port, "middleware-stale-test")
     output = OutputCapture()
     stdout_thread = drain_process_stdout(player, output)
-    control_socket: socket.socket | None = None
-    audio_socket: socket.socket | None = None
+    control_socket: Lane | None = None
+    audio_socket: Lane | None = None
     try:
         control_socket, audio_socket, _ = handshake(
-            control_listener, audio_listener, session=session, token=token
+            listener, session=session, token=token
         )
         prepare_start(control_socket, session, 1, PCM, gain_q16_16=UNITY)
         first = bytes(2 * BLOCK_BYTES)
@@ -523,45 +599,40 @@ def run_stale_epoch_case(binary: Path) -> None:
         close_process_case(
             player,
             stdout_thread,
-            (control_socket, audio_socket, control_listener, audio_listener),
+            (control_socket, audio_socket, listener),
         )
 
 
 def run_slow_consumer_case(binary: Path) -> None:
-    control_listener, audio_listener = listener_pair()
+    listener = Listener()
     session = "0123456789abcdef0123456789abcdef"
     token = "abcdefabcdefabcdefabcdefabcdefab"
     player = spawn_player(
         binary,
-        control_listener.getsockname()[1],
+        listener.port,
         "middleware-slow-test",
         output_buffer_kib=128,
     )
-    control_socket: socket.socket | None = None
-    audio_socket: socket.socket | None = None
+    control_socket: Lane | None = None
+    audio_socket: Lane | None = None
     try:
         control_socket, audio_socket, _ = handshake(
-            control_listener, audio_listener, session=session, token=token
+            listener, session=session, token=token
         )
 
         granted = prepare_start(control_socket, session, 1, PCM)
         initial_credit = granted
         sent = 0
         block = bytes(BLOCK_BYTES)
-        audio_socket.settimeout(0.5)
         while sent + BLOCK_BYTES <= initial_credit:
-            try:
-                send_audio(audio_socket, session, sent // BLOCK_BYTES, sent // 8, block, epoch=1)
-            except TimeoutError:
-                break
+            send_audio(audio_socket, session, sent // BLOCK_BYTES, sent // 8, block, epoch=1)
             sent += BLOCK_BYTES
         assert sent >= BLOCK_BYTES, "slow-consumer fixture could not submit one granted block"
         observed_credit = initial_credit
         deadline = time.monotonic() + 0.75
         control_socket.settimeout(5)
         while time.monotonic() < deadline:
-            readable, _, _ = select.select([control_socket], [], [], 0.05)
-            if not readable:
+            if not control_socket.readable(0.05):
                 continue
             message = read_control_no_echo(control_socket)
             if message["type"] == "credit":
@@ -587,22 +658,22 @@ def run_slow_consumer_case(binary: Path) -> None:
         close_process_case(
             player,
             None,
-            (control_socket, audio_socket, control_listener, audio_listener),
+            (control_socket, audio_socket, listener),
         )
 
 
 def run_prestart_burst_case(binary: Path) -> None:
-    control_listener, audio_listener = listener_pair()
+    listener = Listener()
     session = "0123456789abcdef0123456789abcdef"
     token = "abcdefabcdefabcdefabcdefabcdefab"
-    player = spawn_player(binary, control_listener.getsockname()[1], "middleware-prestart-test")
+    player = spawn_player(binary, listener.port, "middleware-prestart-test")
     output = OutputCapture()
     stdout_thread = drain_process_stdout(player, output)
-    control_socket: socket.socket | None = None
-    audio_socket: socket.socket | None = None
+    control_socket: Lane | None = None
+    audio_socket: Lane | None = None
     try:
         control_socket, audio_socket, _ = handshake(
-            control_listener, audio_listener, session=session, token=token
+            listener, session=session, token=token
         )
         control_socket.settimeout(1)
         prepare_start(control_socket, session, 1, PCM, start=False)
@@ -623,8 +694,7 @@ def run_prestart_burst_case(binary: Path) -> None:
         saw_prestart_volume = False
         deadline = time.monotonic() + 0.5
         while time.monotonic() < deadline:
-            readable, _, _ = select.select([control_socket], [], [], 0.05)
-            if not readable:
+            if not control_socket.readable(0.05):
                 continue
             message = read_control_no_echo(control_socket)
             if message["type"] == "volume_applied":
@@ -672,7 +742,7 @@ def run_prestart_burst_case(binary: Path) -> None:
         close_process_case(
             player,
             stdout_thread,
-            (control_socket, audio_socket, control_listener, audio_listener),
+            (control_socket, audio_socket, listener),
         )
 
 
@@ -681,19 +751,19 @@ def reverse_bits8(value: int) -> int:
 
 
 def run_dsd_case(binary: Path, *, bit_order: str = "msb_first") -> None:
-    control_listener, audio_listener = listener_pair()
+    listener = Listener()
     session = "0123456789abcdef0123456789abcdef"
     token = "abcdefabcdefabcdefabcdefabcdefab"
     player = spawn_player(
         binary,
-        control_listener.getsockname()[1],
+        listener.port,
         "middleware-dsd-test",
         dsd=True,
     )
     output = OutputCapture()
     stdout_thread = drain_process_stdout(player, output)
-    control_socket: socket.socket | None = None
-    audio_socket: socket.socket | None = None
+    control_socket: Lane | None = None
+    audio_socket: Lane | None = None
     dsd = {
         "format": "dsd",
         "packing": "raw",
@@ -704,8 +774,7 @@ def run_dsd_case(binary: Path, *, bit_order: str = "msb_first") -> None:
     }
     try:
         control_socket, audio_socket, _ = handshake(
-            control_listener,
-            audio_listener,
+            listener,
             session=session,
             token=token,
             expected_format=dsd,
@@ -742,22 +811,22 @@ def run_dsd_case(binary: Path, *, bit_order: str = "msb_first") -> None:
         close_process_case(
             player,
             stdout_thread,
-            (control_socket, audio_socket, control_listener, audio_listener),
+            (control_socket, audio_socket, listener),
         )
 
 
 def run_finite_controls_case(binary: Path) -> None:
-    control_listener, audio_listener = listener_pair()
+    listener = Listener()
     session = "0123456789abcdef0123456789abcdef"
     token = "abcdefabcdefabcdefabcdefabcdefab"
-    player = spawn_player(binary, control_listener.getsockname()[1], "middleware-finite-controls")
+    player = spawn_player(binary, listener.port, "middleware-finite-controls")
     output = OutputCapture()
     stdout_thread = drain_process_stdout(player, output)
-    control_socket: socket.socket | None = None
-    audio_socket: socket.socket | None = None
+    control_socket: Lane | None = None
+    audio_socket: Lane | None = None
     try:
         control_socket, audio_socket, _ = handshake(
-            control_listener, audio_listener, session=session, token=token
+            listener, session=session, token=token
         )
         prepare_start(control_socket, session, 1, PCM)
         payload = struct.pack("<ii", 0x10000000, -0x10000000) * UNITS
@@ -893,22 +962,22 @@ def run_finite_controls_case(binary: Path) -> None:
         close_process_case(
             player,
             stdout_thread,
-            (control_socket, audio_socket, control_listener, audio_listener),
+            (control_socket, audio_socket, listener),
         )
 
 
 def run_zero_command_case(binary: Path) -> None:
     """A command_id of zero is rejected as a protocol violation."""
-    control_listener, audio_listener = listener_pair()
+    listener = Listener()
     session = "fedcba9876543210fedcba9876543210"
     token = "1234567890abcdef1234567890abcdef"
-    player = spawn_player(binary, control_listener.getsockname()[1], "middleware-zero-command")
+    player = spawn_player(binary, listener.port, "middleware-zero-command")
     stdout_thread = drain_process_stdout(player, OutputCapture())
-    control_socket: socket.socket | None = None
-    audio_socket: socket.socket | None = None
+    control_socket: Lane | None = None
+    audio_socket: Lane | None = None
     try:
         control_socket, audio_socket, _ = handshake(
-            control_listener, audio_listener, session=session, token=token
+            listener, session=session, token=token
         )
         control_socket.sendall(
             control(
@@ -941,21 +1010,21 @@ def run_zero_command_case(binary: Path) -> None:
         close_process_case(
             player,
             stdout_thread,
-            (control_socket, audio_socket, control_listener, audio_listener),
+            (control_socket, audio_socket, listener),
         )
 
 
 def run_zero_duration_case(binary: Path) -> None:
-    control_listener, audio_listener = listener_pair()
+    listener = Listener()
     session = "00112233445566778899aabbccddeeff"
     token = "ffeeddccbbaa99887766554433221100"
-    player = spawn_player(binary, control_listener.getsockname()[1], "middleware-zero-duration")
+    player = spawn_player(binary, listener.port, "middleware-zero-duration")
     stdout_thread = drain_process_stdout(player, OutputCapture())
-    control_socket: socket.socket | None = None
-    audio_socket: socket.socket | None = None
+    control_socket: Lane | None = None
+    audio_socket: Lane | None = None
     try:
         control_socket, audio_socket, _ = handshake(
-            control_listener, audio_listener, session=session, token=token
+            listener, session=session, token=token
         )
         prepare_start(control_socket, session, 1, PCM)
         control_socket.sendall(
@@ -979,21 +1048,21 @@ def run_zero_duration_case(binary: Path) -> None:
         close_process_case(
             player,
             stdout_thread,
-            (control_socket, audio_socket, control_listener, audio_listener),
+            (control_socket, audio_socket, listener),
         )
 
 
 def run_deferred_terminal_case(binary: Path, terminal: str) -> None:
-    control_listener, audio_listener = listener_pair()
+    listener = Listener()
     session = "abcdef0123456789abcdef0123456789"
     token = "fedcba9876543210fedcba9876543210"
-    player = spawn_player(binary, control_listener.getsockname()[1], f"middleware-{terminal}-deferred")
+    player = spawn_player(binary, listener.port, f"middleware-{terminal}-deferred")
     stdout_thread = drain_process_stdout(player, OutputCapture())
-    control_socket: socket.socket | None = None
-    audio_socket: socket.socket | None = None
+    control_socket: Lane | None = None
+    audio_socket: Lane | None = None
     try:
         control_socket, audio_socket, _ = handshake(
-            control_listener, audio_listener, session=session, token=token
+            listener, session=session, token=token
         )
         prepare_start(control_socket, session, 1, PCM)
         send_audio(audio_socket, session, 0, 0, bytes(BLOCK_BYTES), epoch=1, units=UNITS)
@@ -1073,24 +1142,24 @@ def run_deferred_terminal_case(binary: Path, terminal: str) -> None:
         close_process_case(
             player,
             stdout_thread,
-            (control_socket, audio_socket, control_listener, audio_listener),
+            (control_socket, audio_socket, listener),
         )
 
 
 def run_sigterm_case(binary: Path) -> None:
     """SIGTERM stops a connected player in order: it exits with 0."""
-    control_listener, audio_listener = listener_pair()
+    listener = Listener()
     session = "0123456789abcdef0123456789abcdef"
     token = "abcdef0123456789abcdef0123456789"
-    player = spawn_player(binary, control_listener.getsockname()[1], "middleware-sigterm")
+    player = spawn_player(binary, listener.port, "middleware-sigterm")
     stdout_thread = drain_process_stdout(player, OutputCapture())
-    control_socket: socket.socket | None = None
-    audio_socket: socket.socket | None = None
+    control_socket: Lane | None = None
+    audio_socket: Lane | None = None
     try:
         control_socket, audio_socket, _ = handshake(
-            control_listener, audio_listener, session=session, token=token
+            listener, session=session, token=token
         )
-        # The player waits between epochs, on the sockets of the server, when the signal arrives
+        # The player waits between epochs, on its lanes, when the signal arrives
         wait_clock_jiffies(control_socket)
         time.sleep(2)
         player.send_signal(signal.SIGTERM)
@@ -1102,7 +1171,7 @@ def run_sigterm_case(binary: Path) -> None:
         close_process_case(
             player,
             stdout_thread,
-            (control_socket, audio_socket, control_listener, audio_listener),
+            (control_socket, audio_socket, listener),
         )
 
 
@@ -1148,19 +1217,14 @@ def main() -> None:
     if args.case == "dsd-lsb":
         run_dsd_case(args.binary, bit_order="lsb_first")
         return
-    control_listener = socket.socket()
-    audio_listener = socket.socket()
-    control_listener.bind(("127.0.0.1", 0))
-    audio_listener.bind(("127.0.0.1", 0))
-    control_listener.listen(1)
-    audio_listener.listen(1)
+    listener = Listener()
     session = "0123456789abcdef0123456789abcdef"
     token = "abcdefabcdefabcdefabcdefabcdefab"
     player = subprocess.Popen(
         [
             str(args.binary),
             "--middleware",
-            f"127.0.0.1:{control_listener.getsockname()[1]}",
+            f"127.0.0.1:{listener.port}",
             "--player-id",
             "middleware-transport-test",
             "--output",
@@ -1176,34 +1240,12 @@ def main() -> None:
     output = OutputCapture()
 
     stdout_thread = drain_process_stdout(player, output)
-    control_socket: socket.socket | None = None
-    audio_socket: socket.socket | None = None
+    control_socket: Lane | None = None
+    audio_socket: Lane | None = None
     try:
-        control_socket, _ = control_listener.accept()
-        control_socket.settimeout(5)
-        hello = read_control(control_socket, "hello")
-        capabilities = hello["capabilities"]
-        assert isinstance(capabilities, dict)
-        assert PCM in capabilities["formats"], capabilities
-        control_socket.sendall(
-            control(
-                {
-                    "type": "welcome",
-                    "session": session,
-                    "audio_token": token,
-                    "audio_port": audio_listener.getsockname()[1],
-                    "heartbeat_interval_ms": 250,
-                    "timeout_ms": 30_000,
-                    "protocol_version": PROTOCOL_VERSION,
-                }
-            )
+        control_socket, audio_socket, _ = handshake(
+            listener, session=session, token=token, expected_format=PCM
         )
-        audio_socket, _ = audio_listener.accept()
-        audio_socket.settimeout(5)
-        attach = read_control(audio_socket, "attach_audio")
-        assert attach["session"] == session and attach["audio_token"] == token
-        audio_socket.sendall(control({"type": "audio_attached", "session": session}))
-        control_socket.sendall(control({"type": "session_ready", "session": session}))
         control_socket.sendall(
             control(
                 {
@@ -1278,7 +1320,7 @@ def main() -> None:
         assert stopped["position"] == str(2 * UNITS), stopped
         print("PASS middleware stdout PCM32/pause-resume/volume/EOS/stop")
     finally:
-        for sock in (control_socket, audio_socket, control_listener, audio_listener):
+        for sock in (control_socket, audio_socket, listener):
             if sock is not None:
                 try:
                     sock.close()

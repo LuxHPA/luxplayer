@@ -43,8 +43,13 @@ alone or with
 lists only the options of the platform it runs on.
 .SH OPTIONS
 .TP
-\fB\-w\fR, \fB\-\-middleware\fR \fIhost\fR[:\fIport\fR]
-The LuxDSP server, by name or address; port 8791 by default.
+\fB\-w\fR, \fB\-\-middleware\fR \fIhost\fR[:\fIport\fR] | \fIurl\fR
+The LuxDSP server, by name or address; port 8790 by default.
+A
+.B ws://
+or
+.B wss://
+URL, such as the address of a reverse proxy, gives the scheme, host and port of the server.
 Required, with
 .BR \-I .
 .TP

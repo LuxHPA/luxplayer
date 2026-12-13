@@ -9,7 +9,6 @@ using LuxHPA.Protocol;
 using LuxHPA.Protocol.Messages;
 using System.Diagnostics;
 using System.Net;
-using System.Net.Sockets;
 using LogLevel = LuxHPA.Output.LogLevel;
 
 namespace LuxHPA.Player.Middleware;
@@ -98,8 +97,8 @@ internal sealed class Client
 {
     #region Constants
 
-    /// <summary>The port of the server when <c>-w</c> gives none</summary>
-    private const int ControlPort = 8791;
+    /// <summary>The HTTP port of the server when <c>-w</c> gives none</summary>
+    private const int ServerPort = 8790;
 
     #endregion
 
@@ -240,7 +239,7 @@ internal sealed class Client
         try
         {
             Client client = Start(config, clock, journal);
-            IPEndPoint address = ResolveAddress(config.Middleware!);
+            Uri address = ControlAddress(config.Middleware!);
 
             LogDevice(client.Declared.Info.Device);
             client.Serve(address);
@@ -595,6 +594,58 @@ internal sealed class Client
         }
     }
 
+    /// <summary>
+    /// The control lane of the server at <c>-w</c>: <c>ws://host:port/player/control</c> for an address or a host name
+    /// with or without a port, on port 8790 when none is given, or a <c>ws://</c> or <c>wss://</c> URL, whose scheme,
+    /// host and port the lanes take
+    /// </summary>
+    /// <param name="value">The value of <c>-w</c></param>
+    /// <returns>The URL of the control lane</returns>
+    public static Uri ControlAddress(string value)
+    {
+        string host;
+        int port = ServerPort;
+        Uri? address;
+
+        if (value.StartsWith("ws://", StringComparison.OrdinalIgnoreCase) || value.StartsWith("wss://", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!Uri.TryCreate(value, UriKind.Absolute, out Uri? url) || string.IsNullOrEmpty(url.Host))
+                throw new PlayerException($"-w {value}: not a valid URL");
+            return new Uri(url, PlayerPaths.Control);
+        }
+        if (IPEndPoint.TryParse(value, out IPEndPoint? endpoint) && endpoint.Port != 0)
+        {
+            host = endpoint.Address.ToString();
+            port = endpoint.Port;
+        }
+        else if (IPAddress.TryParse(value, out IPAddress? bare))
+        {
+            host = bare.ToString();
+        }
+        else
+        {
+            int colon = value.LastIndexOf(':');
+
+            if (colon > 0 && ushort.TryParse(value.AsSpan(colon + 1), out ushort named) && named != 0)
+            {
+                host = value.Substring(0, colon);
+                port = named;
+            }
+            else
+            {
+                host = value;
+            }
+            if (Uri.CheckHostName(host) != UriHostNameType.Dns)
+                throw new PlayerException($"-w {value}: not an address or a host name");
+        }
+        // An IPv6 address goes in brackets in the URL
+        if (host.Contains(':'))
+            host = $"[{host}]";
+        if (!Uri.TryCreate($"ws://{host}:{port}{PlayerPaths.Control}", UriKind.Absolute, out address))
+            throw new PlayerException($"-w {value}: not an address or a host name");
+        return address;
+    }
+
     #endregion
 
     #region Private methods
@@ -693,40 +744,6 @@ internal sealed class Client
     }
 
     /// <summary>
-    /// The server at <c>-w</c>: an address with or without a port, or a host name, on port 8791 when none is given
-    /// </summary>
-    /// <param name="value">The value of <c>-w</c></param>
-    /// <returns>The address of the control port</returns>
-    private static IPEndPoint ResolveAddress(string value)
-    {
-        if (IPEndPoint.TryParse(value, out IPEndPoint? endpoint) && endpoint.Port != 0)
-            return endpoint;
-        if (IPAddress.TryParse(value, out IPAddress? bare))
-            return new IPEndPoint(bare, ControlPort);
-        try
-        {
-            int colon = value.LastIndexOf(':');
-            IPAddress[] resolved;
-
-            if (colon > 0 && ushort.TryParse(value.AsSpan(colon + 1), out ushort port))
-            {
-                IPAddress[] named = Dns.GetHostAddresses(value.Substring(0, colon));
-
-                if (named.Length > 0)
-                    return new IPEndPoint(named[0], port);
-            }
-            resolved = Dns.GetHostAddresses(value);
-            if (resolved.Length > 0)
-                return new IPEndPoint(resolved[0], ControlPort);
-        }
-        catch (SocketException unresolved)
-        {
-            throw new PlayerException($"-w {value}: {unresolved.Message}");
-        }
-        throw new PlayerException($"-w {value}: the address does not resolve");
-    }
-
-    /// <summary>
     /// Logs what the read of the device found, or why it failed
     /// </summary>
     /// <param name="device">The device as its read found it</param>
@@ -756,8 +773,8 @@ internal sealed class Client
     /// <see cref="RejectCode.DuplicatePlayerId"/>: the server still holds the session of a connection that broke, and
     /// ends it after its timeout, so the player retries with the backoff
     /// </summary>
-    /// <param name="address">The address of the control port</param>
-    private void Serve(IPEndPoint address)
+    /// <param name="address">The URL of the control lane</param>
+    private void Serve(Uri address)
     {
         string playerId = this.Config.PlayerId!;
         string name = string.IsNullOrEmpty(this.Config.Name) ? playerId : this.Config.Name;
@@ -794,15 +811,15 @@ internal sealed class Client
     /// One session: the handshake on both lanes, then the epochs the server prepares, until the session ends with a
     /// <see cref="ClientException"/>
     /// </summary>
-    /// <param name="address">The address of the control port</param>
+    /// <param name="address">The URL of the control lane</param>
     /// <param name="playerId">The ID of the player</param>
     /// <param name="name">The name of the player</param>
-    private void RunSession(IPEndPoint address, string playerId, string name)
+    private void RunSession(Uri address, string playerId, string name)
     {
-        using Connection control = Connection.Connect(address, "control");
+        using Connection control = Connection.Connect(address, "control", this.Config.Cookie);
         ControlMessage.Welcome welcome = this.Greet(control, playerId, name);
         SessionId session = welcome.Session;
-        using Connection audio = Connection.Connect(new IPEndPoint(address.Address, welcome.AudioPort), "audio");
+        using Connection audio = Connection.Connect(new Uri(address, PlayerPaths.Audio), "audio", this.Config.Cookie);
         ControlMessage attached;
         Link link;
         ControlMessage.Prepare? next = null;

@@ -132,8 +132,8 @@ public static class Usage
                 "(implies -g hardware)");
         AppendOption(usage, "-g, --volume software|hardware|fixed",
             "Volume mode: software (default, on the samples), hardware (the device control) or fixed (unity gain)");
-        AppendOption(usage, "-w, --middleware <host>[:<port>]",
-            "Connect to the LuxDSP server (control port 8791 by default); required, with -I");
+        AppendOption(usage, "-w, --middleware <host>[:<port>]|<url>",
+            "Connect to the LuxDSP server (port 8790 by default), or to a ws:// or wss:// URL; required, with -I");
         AppendOption(usage, "-I, --player-id <id>", "Stable player ID, 1-128 characters from [A-Za-z0-9._-]");
         AppendOption(usage, "-t, --version", "Print the version");
         AppendOption(usage, "-?, -h, --help", "Display this help text");

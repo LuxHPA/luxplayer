@@ -2,6 +2,8 @@ using LuxHPA.Output;
 using LuxHPA.Player.Cli;
 using LuxHPA.Player.Configuration;
 using LuxHPA.Player.Diagnostics;
+using LuxHPA.Player.Middleware;
+using LuxHPA.Protocol;
 using System.Diagnostics;
 
 namespace LuxHPA.Player.Tests;
@@ -64,6 +66,30 @@ public sealed class CliTests
         AssertParseError("-w and -I are required: the player plays from the LuxDSP server", "-w", "127.0.0.1");
         AssertParseError("-w and -I are required: the player plays from the LuxDSP server", "-I", "room");
         AssertParseError("-w and -I are required: the player plays from the LuxDSP server");
+    }
+
+    /// <summary>
+    /// <c>-w</c> gives the URL of the control lane: an address or a host name with or without a port, on the HTTP
+    /// port 8790 by default, or a <c>ws://</c> or <c>wss://</c> URL whose path is the path of the lane
+    /// </summary>
+    [Fact]
+    public void MiddlewareAddressBecomesTheControlLaneUrl()
+    {
+        Assert.Contains("(port 8790 by default)", Run("-h").Stdout);
+        Assert.Equal(new Uri("ws://127.0.0.1:8790/player/control"), Client.ControlAddress("127.0.0.1"));
+        Assert.Equal(new Uri("ws://127.0.0.1:9000/player/control"), Client.ControlAddress("127.0.0.1:9000"));
+        Assert.Equal(new Uri("ws://[::1]:8790/player/control"), Client.ControlAddress("::1"));
+        Assert.Equal(new Uri("ws://[fe80::1]:9000/player/control"), Client.ControlAddress("[fe80::1]:9000"));
+        // The scope of a link-local address stays in the host the WebSocket connects to
+        Assert.Equal("fe80::1%3", Client.ControlAddress("fe80::1%3").IdnHost);
+        Assert.Equal("fe80::1%3", new Uri(Client.ControlAddress("fe80::1%3"), PlayerPaths.Audio).IdnHost);
+        Assert.Equal(new Uri("ws://luxdsp.local:8790/player/control"), Client.ControlAddress("luxdsp.local"));
+        Assert.Equal(new Uri("ws://luxdsp.local:9000/player/control"), Client.ControlAddress("luxdsp.local:9000"));
+        Assert.Equal(new Uri("wss://luxdsp.example.org/player/control"), Client.ControlAddress("wss://luxdsp.example.org"));
+        Assert.Equal(new Uri("ws://luxdsp.local:9000/player/control"), Client.ControlAddress("WS://luxdsp.local:9000/other"));
+        Assert.Equal("-w luxdsp:port: not an address or a host name",
+            Assert.Throws<PlayerException>(() => Client.ControlAddress("luxdsp:port")).Message);
+        Assert.Equal("-w wss://: not a valid URL", Assert.Throws<PlayerException>(() => Client.ControlAddress("wss://")).Message);
     }
 
     /// <summary>
