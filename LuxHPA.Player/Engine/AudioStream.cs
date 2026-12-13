@@ -1,4 +1,4 @@
-using LuxHPA.Output;
+using LuxHPA.Player.Configuration;
 using LuxHPA.Player.Domain;
 using LuxHPA.Player.Session;
 using LuxHPA.Protocol.Messages;
@@ -137,7 +137,7 @@ internal static class AudioStreams
     /// <param name="producer">The pool producer</param>
     /// <param name="prepare">The <c>Prepare</c> of the epoch</param>
     /// <param name="layout">The wire layout of the output binding</param>
-    /// <param name="opus">The Opus decoder of the output, for an Opus epoch</param>
+    /// <param name="opus">The Opus decoder of the output, for an Opus epoch; null when the player decodes no Opus</param>
     /// <param name="stream">The stream, null on an error</param>
     /// <returns>The error, null when the stream is admitted</returns>
     public static RawError? Prepare(
@@ -148,7 +148,13 @@ internal static class AudioStreams
 
         if (prepare.Format is AudioFormat.Opus format)
         {
-            error = OpusStream.Prepare(controller, producer, format, prepare.CodecDelayUnits ?? 0, opus!, out OpusStream opusStream);
+            // Only a player with a decoder declares Opus
+            if (opus is null)
+            {
+                stream = null!;
+                return RawError.Of(RawErrorKind.Format);
+            }
+            error = OpusStream.Prepare(controller, producer, format, prepare.CodecDelayUnits ?? 0, opus, out OpusStream opusStream);
             stream = opusStream;
         }
         else

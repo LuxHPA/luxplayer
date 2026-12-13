@@ -213,14 +213,15 @@ public sealed class AppConfig
 
     /// <summary>
     /// Whether the player decodes Opus, which it then declares to the LuxDSP server when its output plays PCM at
-    /// 48 kHz. An embedding application with the Opus decoder of the native library sets it; the command line does not
+    /// 48 kHz: an embedding application gives <see cref="OpusDecoders"/>, the command line does not
     /// </summary>
-    public bool DecodesOpus { get; set; }
+    public bool DecodesOpus => this.OpusDecoders is not null;
 
     /// <summary>
-    /// Creates the Opus decoder of an output: the decoder of the native library
+    /// Creates the Opus decoder of an output, at the start of a stream, or throws <see cref="OpusDecodeException"/>;
+    /// null when the player does not decode Opus
     /// </summary>
-    internal Func<IOpusDecoder> OpusDecoders { get; set; } = () => new OpusDecoder();
+    public Func<IOpusDecoder>? OpusDecoders { get; set; }
 
     /// <summary>
     /// The output buffer size of <c>-b</c>, in bytes; <see cref="DEFAULT_OUTPUT_KB"/> KB by default
