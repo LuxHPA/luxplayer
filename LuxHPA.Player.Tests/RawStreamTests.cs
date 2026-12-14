@@ -62,6 +62,119 @@ public sealed class RawStreamTests
     }
 
     /// <summary>
+    /// Wire PCM passes the frames the output took back: the staged bytes short of a frame are less than a unit, and
+    /// the published frames count only once reclaimed
+    /// </summary>
+    [Fact]
+    public void PcmPassedUnitsAreTheFramesTakenBack()
+    {
+        PoolLayout layout = new PoolLayout(
+            new SlotCount(2), new StorageBytes(16), new SegmentCount(2), new RecordCount(2), new RecordCount(6),
+            new FactCount(2), new FactCount(2));
+        Assert.Null(layout.Validate(out ValidatedPoolLayout validated));
+        PoolParts parts = new PoolStorage(validated).Split();
+        Assert.Null(RenderStorage.Create(
+            validated, new RenderLimits(new PcmFrames(2), new RecordCount(2), new DsdBits(32)), out RenderStorage? renderStorage));
+        Assert.Null(Renderer.AttachHeld(
+            renderStorage, parts.Receiver, new PlaybackEpoch(1), new EndpointEpoch(1), VolumeMode.Fixed, out Renderer? renderer));
+        using Rig rig = Rig.Create(renderer);
+        Assert.Null(EngineController.WithOutput(parts.Ledger, new PlaybackEpoch(1), new CommandSeq(0), rig.Owner, out EngineController? controller));
+        AudioFormat.Pcm format = new AudioFormat.Pcm
+        {
+            SampleType = PcmSampleType.SignedInteger, ValidBits = 16, SlotBits = 16,
+            Endianness = Endianness.Little, SampleRateHz = 48_000, Channels = RawStream.StreamChannels,
+        };
+        Assert.Null(RawStream.Prepare(controller, parts.Producer, format, WireLayout.Pcm, out RawStream? stream));
+
+        // Two frames of 16-bit stereo and half a frame
+        Assert.Null(stream.Push(parts.Producer, new byte[10], out int copied));
+        Assert.Equal(10, copied);
+        Assert.Equal(0ul, stream.PassedUnits);
+        Assert.Null(stream.TryFlush(parts.Producer));
+        Assert.Equal(0ul, stream.PassedUnits);
+
+        Assert.Null(SampleRate.Create(48_000, out SampleRate rate));
+        OutputBinding binding = OutputBinding.Pcm(new PcmBinding(new EndpointEpoch(1), rate));
+        Assert.Null(rig.BindEndpoint(binding));
+        Assert.Null(rig.Prepare(new PrepareRequest(binding, PrepareMode.Content, binding.Frames(2)), out PrepareResult result));
+        Assert.Equal(PrepareOutcome.Batch, result.Outcome);
+        Assert.Null(rig.Commit(result.Batch.Pcm.Plan.Id, binding, OutputFrames.Pcm(new PcmFrames(2)), out _));
+        ulong reclaimed = 0;
+        for (int turn = 0; turn < 64 && reclaimed == 0; turn++)
+        {
+            Assert.Null(rig.Service(out _));
+            Assert.Null(stream.Reclaim(parts.Producer, out reclaimed));
+        }
+        Assert.Equal(8ul, reclaimed);
+        Assert.Equal(2ul, stream.PassedUnits);
+    }
+
+    /// <summary>
+    /// Wire DSD passes four units of each channel for every byte: the staged bytes short of an output frame count as
+    /// passed until more audio makes a whole frame of them, or End publishes them
+    /// </summary>
+    [Fact]
+    public void DsdPassedUnitsCountTheBytesHeldBack()
+    {
+        PoolLayout layout = new PoolLayout(
+            new SlotCount(2), new StorageBytes(16 * 1024), new SegmentCount(2), new RecordCount(2), new RecordCount(6),
+            new FactCount(2), new FactCount(2));
+        Assert.Null(layout.Validate(out ValidatedPoolLayout validated));
+        PoolParts parts = new PoolStorage(validated).Split();
+        Assert.Null(RenderStorage.Create(
+            validated, new RenderLimits(new PcmFrames(1), new RecordCount(2), new DsdBits(32)), out RenderStorage? renderStorage));
+        Assert.Null(Renderer.AttachHeld(
+            renderStorage, parts.Receiver, new PlaybackEpoch(1), new EndpointEpoch(1), VolumeMode.Fixed, out Renderer? renderer));
+        using Rig rig = Rig.Create(renderer);
+        Assert.Null(EngineController.WithOutput(parts.Ledger, new PlaybackEpoch(1), new CommandSeq(0), rig.Owner, out EngineController? controller));
+        Assert.Null(DsdBitRate.Create(2_822_400, out DsdBitRate bitrate));
+        AudioFormat.Dsd format = new AudioFormat.Dsd
+        {
+            Packing = DsdPacking.Raw, Layout = DsdLayout.Interleaved, BitRateHz = bitrate.Value,
+            Channels = RawStream.StreamChannels, BitOrder = DsdBitOrder.MsbFirst,
+        };
+        // A native 32-bit output frame is four bytes of each channel
+        Assert.Null(RawStream.Prepare(
+            controller, parts.Producer, format, WireLayout.Dsd(BitstreamMode.Native32, bitrate), out RawStream? stream));
+
+        Assert.Null(stream.Push(parts.Producer, new byte[6], out _));
+        Assert.Equal(24ul, stream.PassedUnits);
+        Assert.Null(stream.Push(parts.Producer, new byte[2], out _));
+        Assert.Equal(0ul, stream.PassedUnits);
+        Assert.Null(stream.TryFlush(parts.Producer));
+        Assert.Equal(0ul, stream.PassedUnits);
+        Assert.Null(stream.Push(parts.Producer, new byte[2], out _));
+        Assert.Equal(8ul, stream.PassedUnits);
+        Assert.Null(stream.TryFinish(parts.Producer, out FinishProgress progress));
+        Assert.Equal(FinishProgress.Finished, progress);
+        Assert.Equal(0ul, stream.PassedUnits);
+    }
+
+    /// <summary>
+    /// A stream whose packets all decode to pre-skip publishes no block, and gives back their wire bytes at the first
+    /// reclaim after it finished, with no slot out
+    /// </summary>
+    [Fact]
+    public void OpusGivesBackTheBytesOfDroppedPacketsWithoutABlock()
+    {
+        // A CELT packet of 20 ms: 960 units, all of them pre-skip
+        byte[] packet = [0x00, 0x02, 0xF8, 0x00];
+        ScriptedDecoder decoder = new ScriptedDecoder(sample => 0);
+        using OpusRig rig = OpusRig.Create(decoder, 960, out OpusStream stream);
+
+        Assert.Null(stream.Declare(rig.Producer, 960));
+        Assert.Null(stream.Push(rig.Producer, packet, out _));
+        Assert.Null(stream.TryFinish(rig.Producer, out FinishProgress progress));
+        Assert.Equal(FinishProgress.Finished, progress);
+        Assert.False(stream.HoldsSlots);
+        Assert.Equal(960ul, stream.PassedUnits);
+        Assert.Null(stream.Reclaim(rig.Producer, out ulong bytes));
+        Assert.Equal((ulong)packet.Length, bytes);
+        Assert.Null(stream.Reclaim(rig.Producer, out bytes));
+        Assert.Equal(0ul, bytes);
+    }
+
+    /// <summary>
     /// An Opus stream plays the declared units past the pre-skip: it drops the pre-skip and the padding of the last
     /// block, counts the pre-skip as played, and gives back as credit every wire byte it received
     /// </summary>
@@ -91,7 +204,7 @@ public sealed class RawStreamTests
         CanonicalPcmFrame[] played = rig.Play();
         Assert.Equal(3880 - 312, played.Length);
         Assert.Equal(new CanonicalPcmFrame(312 << 16, -312 << 16), played[0]);
-        Assert.Equal(new CanonicalPcmFrame(3879 << 16, -3879 << 16), played[^1]);
+        Assert.Equal(new CanonicalPcmFrame(3879 << 16, -3879 << 16), played[played.Length - 1]);
         Assert.Equal((ulong)(first.Length + last.Length), rig.Reclaim(stream));
         Assert.Equal(3880ul, stream.PassedUnits);
         Assert.False(stream.HoldsSlots);
@@ -122,7 +235,7 @@ public sealed class RawStreamTests
                 new CanonicalPcmFrame(1 << 16, -(1 << 16)),
                 new CanonicalPcmFrame(1 << 30, -(1 << 29)),
             ],
-            played[..3]);
+            played.AsSpan(0, 3).ToArray());
         Assert.Equal(4ul, rig.Reclaim(stream));
     }
 

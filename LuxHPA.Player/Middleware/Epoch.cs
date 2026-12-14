@@ -179,13 +179,7 @@ internal sealed class Epoch
         this._reportedPosition = this._startPosition;
         this._volumeMode = client.Config.Volume;
         this._latencyUnits = prepare.LatencyUnits.Value;
-        this._unitsPerSecond = prepare.Format switch
-        {
-            AudioFormat.Pcm pcm => pcm.SampleRateHz,
-            AudioFormat.Dsd dsd => dsd.BitRateHz,
-            AudioFormat.Opus opus => opus.SampleRateHz,
-            _ => throw ClientException.Prepare($"unknown audio format {prepare.Format}"),
-        };
+        this._unitsPerSecond = UnitsPerSecond(prepare.Format);
         this._poolBytes = flow.InitialCredit.TotalGrantedBytes.Value;
         this._creditBatch = Math.Max(this._poolBytes / 8, (ulong)stream.BlockBytesOfSlot);
     }
@@ -279,6 +273,34 @@ internal sealed class Epoch
         }
         return this._flushed;
     }
+
+    /// <summary>
+    /// The units the output plays per second in <paramref name="format"/>: the frames of PCM and of the PCM that Opus
+    /// decodes to, the bits per channel of DSD
+    /// </summary>
+    /// <param name="format">The wire format of the epoch</param>
+    /// <returns>The units per second</returns>
+    public static ulong UnitsPerSecond(AudioFormat format) => format switch
+    {
+        AudioFormat.Pcm pcm => pcm.SampleRateHz,
+        AudioFormat.Dsd dsd => dsd.BitRateHz,
+        AudioFormat.Opus opus => opus.SampleRateHz,
+        _ => throw ClientException.Prepare($"unknown audio format {format}"),
+    };
+
+    /// <summary>
+    /// How long the output takes to play the bytes still due for the next credit, at the units per byte received in
+    /// the epoch: wire bytes for PCM and DSD, compressed bytes for Opus
+    /// </summary>
+    /// <param name="creditBatch">The bytes played that make a credit go</param>
+    /// <param name="uncredited">The bytes played since the last credit</param>
+    /// <param name="acceptedUnits">The units of the blocks pushed whole</param>
+    /// <param name="receivedBytes">The audio bytes pushed into the stream, nonzero</param>
+    /// <param name="unitsPerSecond">The units the output plays per second</param>
+    /// <returns>The time to the next credit</returns>
+    public static TimeSpan CreditWait(
+        ulong creditBatch, ulong uncredited, ulong acceptedUnits, ulong receivedBytes, ulong unitsPerSecond) =>
+        TimeSpan.FromSeconds((double)(creditBatch - Math.Min(creditBatch, uncredited)) * acceptedUnits / receivedBytes / unitsPerSecond);
 
     #endregion
 
@@ -383,10 +405,8 @@ internal sealed class Epoch
             TimeSpan rest;
 
             filled = this._receivedBytes - this.ConsumedBytes >= this._poolBytes / 2 && acceptedUnits != 0;
-            // The bytes still to play for the next credit, at the units per byte received in the epoch
             rest = filled
-                ? TimeSpan.FromSeconds((double)(this._creditBatch - Math.Min(this._creditBatch, this._uncredited)) * acceptedUnits
-                                       / this._receivedBytes / this._unitsPerSecond)
+                ? CreditWait(this._creditBatch, this._uncredited, acceptedUnits, this._receivedBytes, this._unitsPerSecond)
                 : Client.IoWait;
             deadline = Math.Min(deadline, now + Link.Ticks(rest));
         }

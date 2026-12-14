@@ -300,6 +300,78 @@ public sealed class ExecutionTests
         Assert.True(parts.Recover().Complete);
     }
 
+    /// <summary>
+    /// A PCM skip after an Opus epoch on the same pool cell ends at the audio queued when it applied: the promise of
+    /// the Opus producer, which its epoch ended short of, does not carry over to the PCM segment reusing the cell
+    /// </summary>
+    [Fact]
+    public void PcmSkipAfterAnOpusEpochOnTheSameCellEndsAtTheQueuedAudio()
+    {
+        Assert.Null(OrdinaryLayout().Validate(out ValidatedPoolLayout validated));
+        PoolParts parts = new PoolStorage(validated).Split();
+        AdmissionLedger ledger = parts.Ledger;
+        PoolProducer producer = parts.Producer;
+        PoolReceiver receiver = parts.Receiver;
+        PrepareResult result;
+        bool released = false;
+        SkipResult? completedSkip = null;
+
+        // The Opus epoch promises the units its blocks declare and ends after two of them
+        Assert.Null(ledger.TryAdmit(Descriptor(1, 1), out AdmissionTicket? opus));
+        SegmentHandle opusHandle = opus.Handle;
+        Assert.Null(producer.Begin(opus));
+        Assert.Null(producer.Promise(960));
+        Publish(producer, [new CanonicalPcmFrame(1, 1), new CanonicalPcmFrame(2, 2)]);
+        Finish(producer, ProductionOutcome.Complete);
+        Assert.Null(RenderStorage.Create(
+            validated, new RenderLimits(new PcmFrames(2), new RecordCount(8), new DsdBits(32)), out RenderStorage? storage));
+        Assert.Null(Renderer.AttachHeld(
+            storage, receiver, new PlaybackEpoch(1), new EndpointEpoch(1), VolumeMode.Fixed, out Renderer? attached));
+        Rig renderer = Rig.Create(attached);
+        Bind(renderer, 1);
+        Assert.Null(renderer.Prepare(Request(1, PrepareMode.Content, 2), out result));
+        Assert.True(result.Outcome == PrepareOutcome.Batch && !result.Batch.IsDsd, "expected the Opus audio");
+        Assert.Null(renderer.Commit(result.Batch.Pcm.Plan.Id, Binding(1), OutputFrames.Pcm(new PcmFrames(2)), out _));
+        Assert.Null(renderer.InvalidatePlayback(new PlaybackEpoch(2)));
+        for (int turn = 0; turn < 64 && !released; turn++)
+        {
+            Assert.Null(renderer.Service(out _));
+            released = ledger.PollOne().Released == opusHandle;
+        }
+        Assert.True(released, "the Opus segment must be released");
+
+        // The PCM epoch takes the same cell, and a skip past its queued audio applies
+        Assert.Null(ledger.TryAdmit(Descriptor(2, 2), out AdmissionTicket? pcm));
+        Assert.Equal(opusHandle.Index, pcm.Handle.Index);
+        Assert.Null(producer.Begin(pcm));
+        Publish(producer, [new CanonicalPcmFrame(3, 3), new CanonicalPcmFrame(4, 4)]);
+        Assert.Null(renderer.SubmitExecution(new ExecutionCommand(new PlaybackEpoch(2), new CommandSeq(10), ExecutionAction.Resume)));
+        Assert.Null(renderer.SubmitExecution(
+            new ExecutionCommand(new PlaybackEpoch(2), new CommandSeq(11), ExecutionAction.Skip(Control(1, 99)))));
+        for (int turn = 0; turn < 128 && completedSkip is null; turn++)
+        {
+            Assert.Null(renderer.Service(out _));
+            Assert.Null(renderer.Prepare(Request(1, PrepareMode.Content, 2), out result));
+            completedSkip = renderer.ExecutionSnapshot().LastSkip;
+        }
+        Assert.True(completedSkip.HasValue, "the skip must end at the audio queued when it applied");
+        Assert.Equal(new ControlFrames(2), completedSkip.Value.Advanced);
+
+        // Audio that arrives after the skip ended plays
+        Publish(producer, [new CanonicalPcmFrame(5, 5), new CanonicalPcmFrame(6, 6)]);
+        Finish(producer, ProductionOutcome.Complete);
+        CanonicalPcmFrame[]? samples = null;
+        for (int turn = 0; turn < 64 && samples is null; turn++)
+        {
+            Assert.Null(renderer.Service(out _));
+            Assert.Null(renderer.Prepare(Request(1, PrepareMode.Content, 2), out result));
+            if (result.Outcome == PrepareOutcome.Batch && !result.Batch.IsDsd && result.Batch.Pcm.Plan.Content is not null)
+                samples = result.Batch.Pcm.Samples.ToArray();
+        }
+        Assert.Equal(new CanonicalPcmFrame[] { new CanonicalPcmFrame(5, 5), new CanonicalPcmFrame(6, 6) }, samples);
+        renderer.Dispose();
+    }
+
     #endregion
 
     #region Private methods

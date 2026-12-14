@@ -27,5 +27,12 @@ public sealed class PlayerException : Exception
     /// </summary>
     public RejectCode? Rejection { get; init; }
 
+    /// <summary>
+    /// The server answered the WebSocket upgrade with 401 or 403: the session it requires is missing or no longer
+    /// valid, so the <c>Cookie</c> of <see cref="Configuration.AppConfig.Cookie"/> needs a new session before the
+    /// player starts again
+    /// </summary>
+    public bool SessionRefused { get; init; }
+
     #endregion
 }

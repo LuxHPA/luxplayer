@@ -11,9 +11,9 @@ namespace LuxHPA.Player.Engine;
 /// <summary>
 /// The Opus packets of an epoch in front of the pool producer. Whole blocks wait compressed in a queue of about ten
 /// seconds; the packets are decoded one at a time into 16-bit stereo PCM at 48 kHz, staged as the engine's 32-bit
-/// words, whenever the pool has a free slot. Each packet decodes to the units its TOC declares. The pre-skip at the start of the epoch and the units past the last block are dropped. Every
-/// published block carries the wire bytes of the packets decoded into it, which <see cref="Reclaim"/> gives back as
-/// credit.
+/// words, whenever the pool has a free slot. Each packet decodes to the units its TOC declares. The pre-skip at the
+/// start of the epoch and the units past the last block are dropped. Every published block carries the wire bytes of
+/// the packets decoded into it, which <see cref="Reclaim"/> gives back as credit.
 /// </summary>
 internal sealed class OpusStream : IAudioStream
 {
@@ -22,7 +22,7 @@ internal sealed class OpusStream : IAudioStream
     /// <summary>
     /// The compressed audio the stream queues: ten seconds at the highest bit rate LuxDSP encodes, 320 kbps
     /// </summary>
-    public const ulong QueueBytes = 10 * 320_000 / 8;
+    public const ulong QUEUE_BYTES = 10 * 320_000 / 8;
 
     /// <summary>
     /// The decoded PCM rate
@@ -47,7 +47,7 @@ internal sealed class OpusStream : IAudioStream
     /// The compressed packets received and not yet decoded, each with its 16-bit big-endian length, from
     /// <see cref="_queueStart"/> to <see cref="_queueEnd"/>
     /// </summary>
-    private readonly byte[] _queue = new byte[QueueBytes + RawStream.BlockBytes];
+    private readonly byte[] _queue = new byte[QUEUE_BYTES + RawStream.BlockBytes];
 
     /// <summary>
     /// The frames of the last packet decoded, interleaved
@@ -63,6 +63,11 @@ internal sealed class OpusStream : IAudioStream
     /// Every published block not yet reclaimed, oldest first
     /// </summary>
     private readonly Queue<PublishedBlock> _published = new Queue<PublishedBlock>();
+
+    /// <summary>
+    /// The pre-skip of the epoch
+    /// </summary>
+    private readonly ulong _codecDelay;
 
     /// <summary>
     /// The start of the queued packets
@@ -88,11 +93,6 @@ internal sealed class OpusStream : IAudioStream
     /// The frames staged
     /// </summary>
     private int _stagedFrames;
-
-    /// <summary>
-    /// The pre-skip of the epoch
-    /// </summary>
-    private readonly ulong _codecDelay;
 
     /// <summary>
     /// The pre-skip units still to drop
@@ -346,8 +346,8 @@ internal sealed class OpusStream : IAudioStream
     }
 
     /// <summary>
-    /// Ends production as failed, dropping the queued packets and the staged frames, and returns the decoder to the
-    /// start of a stream. Does nothing once the stream finished.
+    /// Ends production as failed: the stream decodes and publishes nothing more, and the next <see cref="Prepare"/>
+    /// returns the decoder to the start of a stream. Does nothing once the stream finished.
     /// </summary>
     /// <param name="producer">The pool producer</param>
     /// <returns>The error, null when production ended</returns>
@@ -358,15 +358,6 @@ internal sealed class OpusStream : IAudioStream
         if (producer.Finish(ProductionOutcome.Failed) is { } error)
             return RawError.FromProducer(error);
         this.Finished = true;
-        try
-        {
-            this._decoder.Reset();
-        }
-        catch (OpusDecodeException resetError)
-        {
-            Log.Write(LogComponent.Middleware, LogLevel.Warn, $"Opus decoder reset: {resetError.Message}");
-            return RawError.Of(RawErrorKind.Decode);
-        }
         return null;
     }
 
@@ -408,8 +399,8 @@ internal sealed class OpusStream : IAudioStream
     /// The credit window of an Opus stream is its queue: the packets in the pool were decoded out of it
     /// </summary>
     /// <param name="poolBytes">The bytes of the pool</param>
-    /// <returns><see cref="QueueBytes"/></returns>
-    public ulong CreditWindow(ulong poolBytes) => QueueBytes;
+    /// <returns><see cref="QUEUE_BYTES"/></returns>
+    public ulong CreditWindow(ulong poolBytes) => QUEUE_BYTES;
 
     #endregion
 

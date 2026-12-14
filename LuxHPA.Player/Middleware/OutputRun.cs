@@ -108,19 +108,25 @@ internal sealed class OutputRun
     {
         RunEnd end;
 
-        this.CreateOutput(out EndpointPorts ports, out Parked parked);
-        if (this.SetUp(prepare, ports, parked, out Selection selection, out PcmBinding binding) is { } setupFailure)
+        try
         {
-            this.Abort(ports, parked);
-            end = new RunEnd(prepare.Epoch, setupFailure, null, null);
+            this.CreateOutput(out EndpointPorts ports, out Parked parked);
+            if (this.SetUp(prepare, ports, parked, out Selection selection, out PcmBinding binding) is { } setupFailure)
+            {
+                this.Abort(ports, parked);
+                end = new RunEnd(prepare.Epoch, setupFailure, null, null);
+            }
+            else
+            {
+                this._kept = selection;
+                this._coordinator = new OutputCoordinator(ports, parked, selection, binding);
+                end = this.Close(this.PlayEpochs(prepare));
+            }
         }
-        else
+        finally
         {
-            this._kept = selection;
-            this._coordinator = new OutputCoordinator(ports, parked, selection, binding);
-            end = this.Close(this.PlayEpochs(prepare));
+            this._opusDecoder?.Dispose();
         }
-        this._opusDecoder?.Dispose();
         return this.Recover(end);
     }
 

@@ -59,6 +59,12 @@ public sealed class EmbeddedPlayer : IDisposable
     private RejectCode? _rejection;
 
     /// <summary>
+    /// The server answered the upgrade with 401 or 403, which ended the run; written by the player thread before it
+    /// ends
+    /// </summary>
+    private bool _sessionRefused;
+
+    /// <summary>
     /// The player thread has been joined
     /// </summary>
     private bool _joined;
@@ -157,6 +163,7 @@ public sealed class EmbeddedPlayer : IDisposable
         {
             this._failure = error is PlayerException || error is OutputException ? error.Message : "the player panicked";
             this._rejection = (error as PlayerException)?.Rejection;
+            this._sessionRefused = (error as PlayerException)?.SessionRefused == true;
         }
     }
 
@@ -180,6 +187,13 @@ public sealed class EmbeddedPlayer : IDisposable
     /// Why the server refused the player, when its refusal ended the run; read after <see cref="Stop"/>
     /// </summary>
     public RejectCode? Rejection => this._rejection;
+
+    /// <summary>
+    /// The server answered the WebSocket upgrade with 401 or 403, which ended the run: the session the
+    /// <c>Cookie</c> of <see cref="AppConfig.Cookie"/> gives is missing or no longer valid. Read after
+    /// <see cref="Stop"/>
+    /// </summary>
+    public bool SessionRefused => this._sessionRefused;
 
     /// <summary>
     /// Whether the player has ended on its own; <see cref="Stop"/> then returns why

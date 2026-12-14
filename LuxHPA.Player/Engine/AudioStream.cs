@@ -110,8 +110,8 @@ internal interface IAudioStream
     bool StartReady { get; }
 
     /// <summary>
-    /// The wire units the output took back, the units the stream dropped, and the units it holds back until more
-    /// audio or End: the received units that no longer count as buffered
+    /// The wire units the output took back and the units the stream dropped: the received units that no longer count
+    /// as buffered
     /// </summary>
     ulong PassedUnits { get; }
 

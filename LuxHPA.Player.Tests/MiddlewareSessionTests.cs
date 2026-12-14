@@ -33,6 +33,12 @@ public sealed class MiddlewareSessionTests
     /// <summary>A pause that cannot elapse during a test</summary>
     private const uint HourMs = 3_600_000;
 
+    /// <summary>The messages of a flood of audio: with <see cref="FloodFrames"/>, 64 MiB of frames</summary>
+    private const int FloodMessages = 512;
+
+    /// <summary>The audio frames of each message of a flood</summary>
+    private const int FloodFrames = 16;
+
     #endregion
 
     #region Static fields
@@ -222,6 +228,108 @@ public sealed class MiddlewareSessionTests
     }
 
     /// <summary>
+    /// A 401 or 403 at the upgrade is a refusal of the session, which no other failure of the upgrade is
+    /// </summary>
+    /// <param name="status">The answer to the upgrade</param>
+    /// <param name="refused">Whether the answer refuses the session</param>
+    [Theory]
+    [InlineData(HttpStatusCode.Unauthorized, true)]
+    [InlineData(HttpStatusCode.Forbidden, true)]
+    [InlineData(HttpStatusCode.InternalServerError, false)]
+    public async Task UpgradeRefusalIsTheRefusalOfTheSession(HttpStatusCode status, bool refused)
+    {
+        TcpListener listener = new TcpListener(IPAddress.Loopback, 0);
+
+        listener.Start();
+        try
+        {
+            Uri address = new Uri($"ws://127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port}{PlayerPaths.Control}");
+            Task<Connection> connecting = Task.Run(() => Connection.Connect(address, "control", 0, null));
+            using (Socket socket = Lane.AcceptSocket(listener, () => string.Empty))
+            {
+                Lane.ReadUpgrade(socket, out _);
+                socket.Send(Encoding.ASCII.GetBytes($"HTTP/1.1 {(int)status} {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+            }
+            Assert.Same(connecting, await Task.WhenAny(connecting, Task.Delay(10_000)));
+            ClientException ended = await Assert.ThrowsAsync<ClientException>(() => connecting);
+            Assert.Equal(refused ? ClientErrorKind.Rejected : ClientErrorKind.Network, ended.Kind);
+            Assert.Equal(refused, ended.SessionRefused);
+            Assert.Null(ended.Rejection);
+        }
+        finally
+        {
+            listener.Stop();
+        }
+    }
+
+    /// <summary>
+    /// A lane stops receiving while its reader leaves it full, which holds the server back, and receives again as the
+    /// reader takes the frames: every frame arrives, in order. The dispose ends a receive waiting for the reader
+    /// </summary>
+    [Fact]
+    public async Task LaneHoldsTheServerBackWhileItsReaderLeavesItFull()
+    {
+        TcpListener listener = new TcpListener(IPAddress.Loopback, 0);
+
+        listener.Start();
+        try
+        {
+            Uri address = new Uri($"ws://127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port}{PlayerPaths.Audio}");
+            Task<Connection> connecting = Task.Run(() => Connection.Connect(address, "audio", 0, null));
+            Socket socket = Lane.AcceptSocket(listener, () => string.Empty);
+            Lane lane = Lane.Upgrade(socket, Lane.ReadUpgrade(socket, out _));
+            Connection connection;
+            Task sending;
+            Task sendingAgain;
+            Task disposing;
+            long deadline;
+            ulong expected = 0;
+
+            Assert.Same(connecting, await Task.WhenAny(connecting, Task.Delay(10_000)));
+            connection = await connecting;
+            // 64 MiB of audio frames: far past the pause threshold of the lane and the buffers of the sockets
+            sending = Task.Run(() =>
+            {
+                for (int message = 0; message < FloodMessages; message++)
+                    lane.Send(AudioMessage((ulong)message * FloodFrames, FloodFrames));
+            });
+            Assert.NotSame(sending, await Task.WhenAny(sending, Task.Delay(1000)));
+
+            deadline = Stopwatch.GetTimestamp() + 30 * Stopwatch.Frequency;
+            while (expected < FloodMessages * FloodFrames)
+            {
+                if (connection.Next(false) is not { } frame)
+                {
+                    Assert.True(Stopwatch.GetTimestamp() < deadline, "the frames stopped coming");
+                    await Task.Delay(1);
+                    continue;
+                }
+                Assert.Equal(FrameKind.Audio, frame.Kind);
+                Assert.Equal(new WireU64(expected), frame.AudioHeader.Sequence);
+                expected++;
+            }
+            Assert.Same(sending, await Task.WhenAny(sending, Task.Delay(10_000)));
+            await sending;
+
+            sendingAgain = Task.Run(() =>
+            {
+                for (int message = 0; message < FloodMessages; message++)
+                    lane.Send(AudioMessage((ulong)message * FloodFrames, FloodFrames));
+            });
+            Assert.NotSame(sendingAgain, await Task.WhenAny(sendingAgain, Task.Delay(1000)));
+            disposing = Task.Run(connection.Dispose);
+            Assert.Same(disposing, await Task.WhenAny(disposing, Task.Delay(10_000)));
+            lane.Dispose();
+            // The close of the lane drains what the server still sends, or breaks its send
+            Assert.Same(sendingAgain, await Task.WhenAny(sendingAgain, Task.Delay(10_000)));
+        }
+        finally
+        {
+            listener.Stop();
+        }
+    }
+
+    /// <summary>
     /// The cookie of the embedder goes with the upgrade, asked once for the connection
     /// </summary>
     [Fact]
@@ -234,7 +342,7 @@ public sealed class MiddlewareSessionTests
         try
         {
             Uri address = new Uri($"ws://127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port}{PlayerPaths.Control}");
-            Task<Connection> connecting = Task.Run(() => Connection.Connect(address, "control", _ =>
+            Task<Connection> connecting = Task.Run(() => Connection.Connect(address, "control", 0, _ =>
             {
                 Interlocked.Increment(ref calls);
                 return ValueTask.FromResult<string?>("luxhpa_session=abc");
@@ -431,6 +539,27 @@ public sealed class MiddlewareSessionTests
     private static ControlMessage.PauseFor PauseFor(ulong commandId, uint durationMs)
     {
         return new ControlMessage.PauseFor { Session = s_session, Epoch = 1, CommandId = commandId, DurationMs = durationMs };
+    }
+
+    /// <summary>
+    /// One message of <paramref name="frames"/> audio frames of the epoch 1, numbered from
+    /// <paramref name="firstSequence"/>
+    /// </summary>
+    /// <param name="firstSequence">The sequence of the first frame</param>
+    /// <param name="frames">The frames of the message</param>
+    /// <returns>The message</returns>
+    private static byte[] AudioMessage(ulong firstSequence, int frames)
+    {
+        ArrayBufferWriter<byte> message = new ArrayBufferWriter<byte>();
+        byte[] data = new byte[BlockBytes];
+
+        for (int index = 0; index < frames; index++)
+        {
+            ulong sequence = firstSequence + (ulong)index;
+
+            FrameWriter.WriteAudio(new AudioHeader(s_session, 1, sequence, sequence * BlockUnits, BlockUnits), data, message);
+        }
+        return message.WrittenSpan.ToArray();
     }
 
     #endregion

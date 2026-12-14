@@ -224,6 +224,7 @@ internal sealed class SegmentCell
     {
         Volatile.Write(ref this.Published, 0);
         Volatile.Write(ref this.Retired, 0);
+        Volatile.Write(ref this.Promised, 0);
         Volatile.Write(ref this.WireLayout, 0);
         Volatile.Write(ref this._productionState, (int)ProductionState.Active);
     }

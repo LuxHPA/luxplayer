@@ -106,6 +106,11 @@ internal sealed class ClientException : Exception
     /// </summary>
     public RejectCode? Rejection { get; init; }
 
+    /// <summary>
+    /// The server answered the upgrade with 401 or 403, for <see cref="ClientErrorKind.Rejected"/>
+    /// </summary>
+    public bool SessionRefused { get; init; }
+
     #endregion
 }
 
@@ -120,6 +125,9 @@ internal sealed class Connection : IDisposable
 
     /// <summary>The most bytes one receive takes: a burst of audio after a credit arrives in few calls</summary>
     private const int ReceiveBytes = 64 * 1024;
+
+    /// <summary>The largest frame the reader waits for: a header and the largest audio body</summary>
+    private const int MaxFrameBytes = ProtocolLimits.HeaderLength + ProtocolLimits.MaxAudioBody;
 
     #endregion
 
@@ -144,10 +152,12 @@ internal sealed class Connection : IDisposable
     /// <summary>The WebSocket of the lane, one message for each write</summary>
     private readonly WebSocketStream _stream;
 
-    /// <summary>Carries what the receive loop received to the reader</summary>
-    private readonly Pipe _pipe = new Pipe(new PipeOptions(
-        readerScheduler: PipeScheduler.Inline, writerScheduler: PipeScheduler.Inline,
-        pauseWriterThreshold: 0, useSynchronizationContext: false));
+    /// <summary>
+    /// Carries what the receive loop received to the reader. The loop stops receiving while the reader leaves the
+    /// window and two whole frames unread, and receives again once less than the window and one frame is left: a
+    /// frame left partial is always below that. Its flushes resume on the thread pool, not inside the reader's read.
+    /// </summary>
+    private readonly Pipe _pipe;
 
     /// <summary>Decodes the frames out of the pipe</summary>
     private readonly FrameReader _reader;
@@ -178,9 +188,14 @@ internal sealed class Connection : IDisposable
     /// A lane on the connected <paramref name="stream"/>, whose receive loop starts
     /// </summary>
     /// <param name="stream">The connected WebSocket</param>
-    private Connection(WebSocketStream stream)
+    /// <param name="window">The bytes the lane takes unread before it stops receiving, short of two whole frames</param>
+    private Connection(WebSocketStream stream, ulong window)
     {
         this._stream = stream;
+        this._pipe = new Pipe(new PipeOptions(
+            readerScheduler: PipeScheduler.Inline, writerScheduler: PipeScheduler.ThreadPool,
+            pauseWriterThreshold: (long)window + 2 * MaxFrameBytes, resumeWriterThreshold: (long)window + MaxFrameBytes,
+            useSynchronizationContext: false));
         this._reader = new FrameReader(this._pipe.Reader);
         this._receiving = this.ReceiveAsync();
     }
@@ -195,9 +210,14 @@ internal sealed class Connection : IDisposable
     /// </summary>
     /// <param name="address">The URL of the lane</param>
     /// <param name="lane">The name of the lane, for the errors</param>
+    /// <param name="window">
+    /// The bytes the lane takes unread before it stops receiving, short of two whole frames: at least the largest
+    /// credit window of an epoch, so a server that keeps to its credit is held back only by the framing of its blocks
+    /// </param>
     /// <param name="cookie">Gives the <c>Cookie</c> header of the upgrade, null for none</param>
     /// <returns>The connected lane</returns>
-    public static Connection Connect(Uri address, string lane, Func<CancellationToken, ValueTask<string?>>? cookie)
+    public static Connection Connect(
+        Uri address, string lane, ulong window, Func<CancellationToken, ValueTask<string?>>? cookie)
     {
         ClientWebSocket socket = new ClientWebSocket();
         long deadline = Stopwatch.GetTimestamp() + (long)(Stopwatch.Frequency * s_connectTimeout.TotalSeconds);
@@ -229,10 +249,10 @@ internal sealed class Connection : IDisposable
 
             socket.Dispose();
             if (status == HttpStatusCode.Unauthorized || status == HttpStatusCode.Forbidden)
-                throw new ClientException(ClientErrorKind.Rejected, "server requires a session");
+                throw new ClientException(ClientErrorKind.Rejected, "server requires a session") { SessionRefused = true };
             throw ConnectFailed(address, lane, failed.InnerException?.Message ?? failed.Message);
         }
-        return new Connection(WebSocketStream.Create(socket, WebSocketMessageType.Binary, s_closeTimeout));
+        return new Connection(WebSocketStream.Create(socket, WebSocketMessageType.Binary, s_closeTimeout), window);
     }
 
     /// <summary>
@@ -317,11 +337,12 @@ internal sealed class Connection : IDisposable
     /// </summary>
     public void Dispose()
     {
-        // Disposing the WebSocket ends the receive pending on it, and the loop completes the writing end of the pipe
+        // Disposing the WebSocket ends the receive pending on it, completing the reading end ends a flush waiting for
+        // the reader, and the loop then completes the writing end. The pipe returns its pooled segments once both of
+        // its ends are complete
         this._stream.Dispose();
-        this._receiving.GetAwaiter().GetResult();
-        // The pipe returns its pooled segments once both of its ends are complete
         this._pipe.Reader.Complete();
+        this._receiving.GetAwaiter().GetResult();
     }
 
     #endregion
@@ -352,7 +373,8 @@ internal sealed class Connection : IDisposable
 
     /// <summary>
     /// Receives until the lane ends, into the pipe, waking the control loop for what arrives while
-    /// <see cref="Wakes"/> is on. The end, or why the lane broke, completes the pipe and wakes the loop
+    /// <see cref="Wakes"/> is on, and waiting while the reader leaves the pipe full. The end, or why the lane broke,
+    /// completes the pipe and wakes the loop
     /// </summary>
     /// <returns>The loop</returns>
     private async Task ReceiveAsync()
@@ -362,12 +384,14 @@ internal sealed class Connection : IDisposable
             while (true)
             {
                 int received = await this._stream.ReadAsync(this._pipe.Writer.GetMemory(ReceiveBytes)).ConfigureAwait(false);
+                ValueTask<FlushResult> flushing;
 
                 if (received == 0)
                     break;
                 this._pipe.Writer.Advance(received);
-                // The pipe has no pause threshold, so the flush completes synchronously
-                await this._pipe.Writer.FlushAsync().ConfigureAwait(false);
+                // The flush hands the data to the reader at once, and completes only when the reader leaves the pipe
+                // below its pause threshold: the wake goes before the wait, so the reader takes what filled the pipe
+                flushing = this._pipe.Writer.FlushAsync();
                 if (this._wakes)
                 {
                     Wakeup.Set();
@@ -379,6 +403,9 @@ internal sealed class Connection : IDisposable
                     if (this._wakes)
                         Wakeup.Set();
                 }
+                // The reader completes at the dispose
+                if ((await flushing.ConfigureAwait(false)).IsCompleted)
+                    break;
             }
         }
         catch (Exception error)

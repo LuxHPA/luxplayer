@@ -26,8 +26,10 @@ public sealed class ProductionStateTests
         Assert.Equal(ProductionState.Cancelled, cell.PromoteProductionState(ProductionState.Superseded));
         Assert.Equal(ProductionState.Cancelled, cell.ProductionState);
 
+        cell.Promised = 960;
         cell.ResetProductionStateQuiescent();
         Assert.Equal(ProductionState.Active, cell.ProductionState);
+        Assert.Equal(0UL, cell.Promised);
     }
 
     /// <summary>

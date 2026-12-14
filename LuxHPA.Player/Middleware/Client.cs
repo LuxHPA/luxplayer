@@ -796,7 +796,7 @@ internal sealed class Client
                 if (ended.Kind == ClientErrorKind.Shutdown)
                     return;
                 if (ended.Kind == ClientErrorKind.Rejected && ended.Rejection != RejectCode.DuplicatePlayerId)
-                    throw new PlayerException(ended.Message) { Rejection = ended.Rejection };
+                    throw new PlayerException(ended.Message) { Rejection = ended.Rejection, SessionRefused = ended.SessionRefused };
                 this.Config.EmbedderRemote?.Reset(false);
                 Log.Write(LogComponent.Middleware, LogLevel.Warn,
                     $"middleware session ended: {ended.Message}; reconnecting in {(long)this._backoff.TotalMilliseconds} ms");
@@ -819,10 +819,12 @@ internal sealed class Client
     /// <param name="name">The name of the player</param>
     private void RunSession(Uri address, string playerId, string name)
     {
-        using Connection control = Connection.Connect(address, "control", this.Config.Cookie);
+        // The credit window of an epoch, the pool or the Opus queue with one block more, bounded by the output budget
+        ulong window = Math.Max(this.Config.OutputBytes, OpusStream.QUEUE_BYTES) + RawStream.BlockBytes;
+        using Connection control = Connection.Connect(address, "control", window, this.Config.Cookie);
         ControlMessage.Welcome welcome = this.Greet(control, playerId, name);
         SessionId session = welcome.Session;
-        using Connection audio = Connection.Connect(new Uri(address, PlayerPaths.Audio), "audio", this.Config.Cookie);
+        using Connection audio = Connection.Connect(new Uri(address, PlayerPaths.Audio), "audio", window, this.Config.Cookie);
         ControlMessage attached;
         Link link;
         ControlMessage.Prepare? next = null;

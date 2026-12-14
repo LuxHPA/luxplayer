@@ -1,3 +1,6 @@
+using LuxHPA.Player.Engine;
+using LuxHPA.Protocol.Messages;
+
 namespace LuxHPA.Player.Configuration;
 
 /// <summary>
@@ -10,14 +13,14 @@ public interface IOpusDecoder : IDisposable
     #region Constants
 
     /// <summary>
-    /// The channels of the decoded frames
+    /// The channels of the decoded frames: those of the render pipeline
     /// </summary>
-    public const int CHANNELS = 2;
+    public const int CHANNELS = RawStream.StreamChannels;
 
     /// <summary>
     /// The frames of the longest Opus packet, 120 ms at 48 kHz
     /// </summary>
-    public const int MAX_PACKET_FRAMES = 5760;
+    public const int MAX_PACKET_FRAMES = AudioFormat.Opus.MaxPacketUnits;
 
     #endregion
 

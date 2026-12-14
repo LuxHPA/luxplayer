@@ -832,7 +832,8 @@ internal sealed class RawStream : IAudioStream
 
     /// <summary>
     /// The bytes reclaimed and the staged bytes shorter than a short block, as wire units: no flush publishes those
-    /// bytes, so they play only with the audio that follows them or as the tail of the stream at End
+    /// bytes, so the stream holds them back until the audio that follows them or End, and they no longer count as
+    /// buffered
     /// </summary>
     public ulong PassedUnits
     {
