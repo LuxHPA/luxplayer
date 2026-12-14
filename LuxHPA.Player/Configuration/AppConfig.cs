@@ -250,6 +250,12 @@ public sealed class AppConfig
     public Func<CancellationToken, ValueTask<string?>>? Cookie { get; set; }
 
     /// <summary>
+    /// Checks the certificate of a <c>wss://</c> server for an embedding application, in place of the checks of the
+    /// system; null keeps those. The command line sets no hook
+    /// </summary>
+    public System.Net.Security.RemoteCertificateValidationCallback? CertificateCheck { get; set; }
+
+    /// <summary>
     /// <c>-I</c>: stable player ID
     /// </summary>
     public string? PlayerId { get; set; }

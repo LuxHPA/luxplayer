@@ -215,9 +215,12 @@ internal sealed class Connection : IDisposable
     /// credit window of an epoch, so a server that keeps to its credit is held back only by the framing of its blocks
     /// </param>
     /// <param name="cookie">Gives the <c>Cookie</c> header of the upgrade, null for none</param>
+    /// <param name="certificate">Checks the certificate of a <c>wss://</c> server; null keeps the checks of the
+    /// system</param>
     /// <returns>The connected lane</returns>
     public static Connection Connect(
-        Uri address, string lane, ulong window, Func<CancellationToken, ValueTask<string?>>? cookie)
+        Uri address, string lane, ulong window, Func<CancellationToken, ValueTask<string?>>? cookie,
+        System.Net.Security.RemoteCertificateValidationCallback? certificate = null)
     {
         ClientWebSocket socket = new ClientWebSocket();
         long deadline = Stopwatch.GetTimestamp() + (long)(Stopwatch.Frequency * s_connectTimeout.TotalSeconds);
@@ -227,6 +230,7 @@ internal sealed class Connection : IDisposable
         socket.Options.CollectHttpResponseDetails = true;
         // The player connects to the server directly
         socket.Options.Proxy = null;
+        socket.Options.RemoteCertificateValidationCallback = certificate;
         opening = OpenAsync(socket, address, cookie, cancel.Token);
         try
         {

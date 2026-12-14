@@ -821,10 +821,10 @@ internal sealed class Client
     {
         // The credit window of an epoch, the pool or the Opus queue with one block more, bounded by the output budget
         ulong window = Math.Max(this.Config.OutputBytes, OpusStream.QUEUE_BYTES) + RawStream.BlockBytes;
-        using Connection control = Connection.Connect(address, "control", window, this.Config.Cookie);
+        using Connection control = Connection.Connect(address, "control", window, this.Config.Cookie, this.Config.CertificateCheck);
         ControlMessage.Welcome welcome = this.Greet(control, playerId, name);
         SessionId session = welcome.Session;
-        using Connection audio = Connection.Connect(new Uri(address, PlayerPaths.Audio), "audio", window, this.Config.Cookie);
+        using Connection audio = Connection.Connect(new Uri(address, PlayerPaths.Audio), "audio", window, this.Config.Cookie, this.Config.CertificateCheck);
         ControlMessage attached;
         Link link;
         ControlMessage.Prepare? next = null;
