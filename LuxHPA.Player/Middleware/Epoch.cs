@@ -526,8 +526,10 @@ internal sealed class Epoch
         // start, and a written position the output has not presented is not played
         started = !this._trackStarted && projection is { } first
                   && first.Position != this._startPosition && first.Quality != PositionQuality.Unavailable;
-        // An emptied buffer is also reported at the event
-        reportEvent = stateChange || started || this._restated || (buffered == 0 && this._reportedBuffered is { } before && before != 0);
+        // An emptied buffer is also reported at the event, unless the refill reports it with its change to buffering:
+        // LuxDSP takes two empty statuses in a row as a player waiting on the end of the stream
+        reportEvent = stateChange || started || this._restated
+                      || (buffered == 0 && !this._refilling && this._reportedBuffered is { } before && before != 0);
         if (terminal is null && !reportEvent && Stopwatch.GetElapsedTime(this._reportedAt) < this._link.Heartbeat)
             return;
 
