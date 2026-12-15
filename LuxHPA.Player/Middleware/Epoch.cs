@@ -455,6 +455,8 @@ internal sealed class Epoch
         if (this._receivedBytes - this.ConsumedBytes < this._poolBytes / 2 && !this._flow.IsFinished)
             return;
         Log.Write(LogComponent.Middleware, LogLevel.Info, $"epoch {this._epoch.Value} refilled: resuming the output");
+        // The output held for the refill may have closed for the idle time
+        this.Wake();
         if (this._output.Model.QueueExecution(this._output.Owner, ExecutionAction.Resume, out sequence) is { } resumeError)
             throw ClientException.Playback(resumeError.ToString());
         this._action = new PendingAction(

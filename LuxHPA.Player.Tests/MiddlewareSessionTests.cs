@@ -226,12 +226,15 @@ public sealed class MiddlewareSessionTests
 
     /// <summary>
     /// A pool that runs empty while the epoch plays holds the output and reports buffering at a still position; the
-    /// output plays again only once half the pool is filled, and the epoch then plays every block once
+    /// output plays again only once half the pool is filled, also after it closed for the idle time, and the epoch
+    /// then plays every block once. An output that opens again may play before it reports the resume
     /// </summary>
-    [Fact]
-    public void AnEmptiedPoolRefillsToHalfBeforePlaying()
+    [Theory]
+    [InlineData("0", 600, true)]
+    [InlineData("1", 1_600, false)]
+    public void AnEmptiedPoolRefillsToHalfBeforePlaying(string idleSeconds, int heldMs, bool resumesAtTheHold)
     {
-        using FakeServer server = FakeServer.Start("middleware-refill", "--rates", "48000", "-b", ":256");
+        using FakeServer server = FakeServer.Start("middleware-refill", "--rates", "48000", "-b", ":256", "--idle-seconds", idleSeconds);
         ulong window;
         ulong half;
         ulong sent = 4;
@@ -252,11 +255,14 @@ public sealed class MiddlewareSessionTests
 
         for (; sent < 4 + half - 1; sent++)
             server.SendAudio(2, sent, sent * BlockUnits);
-        Assert.DoesNotContain(PlaybackState.Playing, server.StatesDuring(TimeSpan.FromMilliseconds(600)));
+        Assert.DoesNotContain(PlaybackState.Playing, server.StatesDuring(TimeSpan.FromMilliseconds(heldMs)));
         server.SendAudio(2, sent, sent * BlockUnits);
         sent++;
         playing = server.ExpectStatus(PlaybackState.Playing);
-        Assert.Equal(held.Position, playing.Position);
+        if (resumesAtTheHold)
+            Assert.Equal(held.Position, playing.Position);
+        else
+            Assert.True(playing.Position.Value >= held.Position.Value);
         server.Send(new ControlMessage.EndOfStream
         {
             Session = s_session, Epoch = 2, NextSequence = sent, EndPosition = sent * BlockUnits,
