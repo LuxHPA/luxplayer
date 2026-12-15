@@ -136,6 +136,21 @@ internal sealed class Epoch
     /// <summary>An audio block admitted waits for room in the stream</summary>
     private bool _parked;
 
+    /// <summary>What the player declared for the epoch, sent again after a resume</summary>
+    private readonly ControlMessage.Prepared _prepared;
+
+    /// <summary>The resumes of the link the epoch has declared itself again after</summary>
+    private int _generation;
+
+    /// <summary>Whether a resume asks for the status at once</summary>
+    private bool _restated;
+
+    /// <summary>
+    /// Whether the output is held because the pool ran empty while the epoch played: it resumes once half the pool is
+    /// filled again. A start or resume of the server leaves it held
+    /// </summary>
+    private bool _refilling;
+
     /// <summary>The audio of a later epoch that comes before its Prepare</summary>
     private readonly EarlyFrames _early = new EarlyFrames();
 
@@ -159,18 +174,21 @@ internal sealed class Epoch
     /// <param name="output">The output the epoch plays on</param>
     /// <param name="link">The connection to the server</param>
     /// <param name="prepare">The <c>Prepare</c> of the epoch</param>
+    /// <param name="prepared">The <c>Prepared</c> the player declared the epoch with</param>
     /// <param name="playback">The playback epoch of the output</param>
     /// <param name="flow">The flow control of the audio lane</param>
     /// <param name="stream">The stream the audio fills</param>
     /// <param name="underrunsBefore">The underruns of the output before the epoch</param>
     /// <param name="startNotBefore">The earliest time the playback starts at, if any</param>
     public Epoch(
-        Client client, OutputRun output, Link link, ControlMessage.Prepare prepare, PlaybackEpoch playback,
+        Client client, OutputRun output, Link link, ControlMessage.Prepare prepare, ControlMessage.Prepared prepared, PlaybackEpoch playback,
         FlowReceiver flow, IAudioStream stream, ulong underrunsBefore, MonotonicTime? startNotBefore)
     {
         this._client = client;
         this._output = output;
         this._link = link;
+        this._prepared = prepared;
+        this._generation = link.Generation;
         this._playback = playback;
         this._flow = flow;
         this._stream = stream;
@@ -205,18 +223,28 @@ internal sealed class Epoch
     public bool Run()
     {
         IClockPort clock = this._client.Clock;
-        long lastRx = Stopwatch.GetTimestamp();
         long lastHeartbeat = Stopwatch.GetTimestamp();
         ulong acceptedUnits = 0;
         bool endedSent = false;
         List<TimedControl> superseded;
 
+        this._link.Open(this);
         try
         {
             while (!this._stopping)
             {
                 if (Shutdown.Stopping)
                     throw ClientException.Shutdown();
+                this._link.Turn();
+                // A resumed session may have lost what the epoch declared: it goes again, and the status at once
+                if (this._generation != this._link.Generation)
+                {
+                    this._generation = this._link.Generation;
+                    this._link.Send(this._prepared);
+                    this._link.SendCredit(this._epoch, this._flow.TotalGranted);
+                    this._uncredited = 0;
+                    this._restated = true;
+                }
                 // Followed from before the turn: an event of the output during it ends the wait at once
                 Wakeup.FollowOutput(true);
                 this._output.DriveEpoch();
@@ -226,22 +254,18 @@ internal sealed class Epoch
                 if (this._stream.TryFlush(this._output.Producer) is { } flushError)
                     throw ClientException.Playback(flushError.ToString());
                 this.TryFinishStream();
-                while (!this._stopping && this._link.Control.Next(false) is { } frame)
-                {
-                    lastRx = Stopwatch.GetTimestamp();
+                while (!this._stopping && this._link.NextControl() is { } frame)
                     this.Receive(frame, clock.Now());
-                }
-                while (!this._stopping && this.PushAudio(ref acceptedUnits, ref lastRx))
+                while (!this._stopping && this.PushAudio(ref acceptedUnits))
                 {
                 }
                 if (this._stopping)
                     break;
+                this.FollowRefill();
 
-                if (Stopwatch.GetElapsedTime(lastRx) >= this._link.Timeout)
-                    throw ClientException.Network("middleware heartbeat timeout");
                 if (Stopwatch.GetElapsedTime(lastHeartbeat) >= this._link.Heartbeat)
                 {
-                    this._link.Control.Send(new ControlMessage.Heartbeat
+                    this._link.Send(new ControlMessage.Heartbeat
                     {
                         Session = this._session, Nonce = (ulong)Stopwatch.GetElapsedTime(lastHeartbeat).Ticks * 100,
                     });
@@ -256,12 +280,13 @@ internal sealed class Epoch
                     endedSent = true;
                 }
                 this.ReportPlayback(acceptedUnits, null);
-                this._client.Journal.Send(this._link.Control, this._session);
-                this.Wait(acceptedUnits, Math.Min(lastHeartbeat + Link.Ticks(this._link.Heartbeat), lastRx + Link.Ticks(this._link.Timeout)));
+                this._client.Journal.Send(this._link);
+                this.Wait(acceptedUnits, Math.Min(lastHeartbeat + Link.Ticks(this._link.Heartbeat), this._link.Deadline));
             }
         }
         finally
         {
+            this._link.Open(null);
             // The frames of a later epoch dropped so far are counted once, however the epoch ends
             this._early.Report();
         }
@@ -284,6 +309,20 @@ internal sealed class Epoch
                 this.SendCommandResult(commandId, ControlPhase.Superseded, null);
         }
         return this._flushed;
+    }
+
+    /// <summary>
+    /// What the player holds of the epoch, for the <c>Hello</c> that resumes its session: the next block it takes and
+    /// the credit it granted
+    /// </summary>
+    /// <param name="token">The token of the session</param>
+    /// <returns>The figures of the resume</returns>
+    public SessionResume Figures(ResumeToken token)
+    {
+        return new SessionResume
+        {
+            Token = token, Epoch = this._epoch, NextSequence = this._flow.NextSequence, TotalGrantedBytes = this._flow.TotalGranted,
+        };
     }
 
     /// <summary>
@@ -330,7 +369,7 @@ internal sealed class Epoch
             return;
         if (this._client.Journal.Reply(frame.Control!, this._session) is { } reply)
         {
-            this._link.Control.Send(reply);
+            this._link.Send(reply);
             return;
         }
         this.ReduceControl(this._client.ApplyMusicServerVolume(frame.Control!), sampledAt, false);
@@ -340,17 +379,15 @@ internal sealed class Epoch
     /// Pushes the next audio block into the stream, the one waiting for room first
     /// </summary>
     /// <param name="acceptedUnits">The units of the blocks pushed whole, increased by this one</param>
-    /// <param name="lastRx">Becomes the time of a frame read, as a <see cref="Stopwatch"/> timestamp</param>
     /// <returns>False when the audio lane holds no block or the stream has no room for it, which then waits</returns>
-    private bool PushAudio(ref ulong acceptedUnits, ref long lastRx)
+    private bool PushAudio(ref ulong acceptedUnits)
     {
         if (!this._parked)
         {
             AudioHeader header;
 
-            if (this._link.Audio.Next(false) is not { } frame)
+            if (this._link.NextAudio() is not { } frame)
                 return false;
-            lastRx = Stopwatch.GetTimestamp();
             if (frame.Kind == FrameKind.Control)
             {
                 this.Receive(frame, this._client.Clock.Now());
@@ -390,6 +427,38 @@ internal sealed class Epoch
         acceptedUnits += this._pendingUnits;
         this.TryFinishStream();
         return true;
+    }
+
+    /// <summary>
+    /// Holds the output when the pool runs empty while the epoch plays, so it does not play silence, and resumes it
+    /// once half the pool is filled again or every block up to the end of the stream has come. The epoch reports
+    /// buffering meanwhile, at the position where the audio ran out
+    /// </summary>
+    private void FollowRefill()
+    {
+        CommandSeq sequence;
+
+        if (this._action is not null || this._activeTimed is not null)
+            return;
+        if (!this._refilling)
+        {
+            if (this._playbackState != PlaybackState.Playing || this._flow.IsFinished || this._receivedBytes != this.ConsumedBytes)
+                return;
+            Log.Write(LogComponent.Middleware, LogLevel.Info, $"epoch {this._epoch.Value} ran out of audio: holding the output until half the pool is filled");
+            if (this._output.Model.QueueExecution(this._output.Owner, ExecutionAction.Hold, out sequence) is { } holdError)
+                throw ClientException.Playback(holdError.ToString());
+            this._action = new PendingAction(sequence, PlaybackState.Buffering, null, null, Stopwatch.GetTimestamp());
+            this._refilling = true;
+            return;
+        }
+        if (this._receivedBytes - this.ConsumedBytes < this._poolBytes / 2 && !this._flow.IsFinished)
+            return;
+        Log.Write(LogComponent.Middleware, LogLevel.Info, $"epoch {this._epoch.Value} refilled: resuming the output");
+        if (this._output.Model.QueueExecution(this._output.Owner, ExecutionAction.Resume, out sequence) is { } resumeError)
+            throw ClientException.Playback(resumeError.ToString());
+        this._action = new PendingAction(
+            sequence, this._flow.IsFinished ? PlaybackState.Draining : PlaybackState.Playing, null, null, Stopwatch.GetTimestamp());
+        this._refilling = false;
     }
 
     /// <summary>
@@ -457,7 +526,7 @@ internal sealed class Epoch
         started = !this._trackStarted && projection is { } first
                   && first.Position != this._startPosition && first.Quality != PositionQuality.Unavailable;
         // An emptied buffer is also reported at the event
-        reportEvent = stateChange || started || (buffered == 0 && this._reportedBuffered is { } before && before != 0);
+        reportEvent = stateChange || started || this._restated || (buffered == 0 && this._reportedBuffered is { } before && before != 0);
         if (terminal is null && !reportEvent && Stopwatch.GetElapsedTime(this._reportedAt) < this._link.Heartbeat)
             return;
 
@@ -479,7 +548,7 @@ internal sealed class Epoch
         {
             // The server measures the buffer by the credit it holds against the bytes consumed
             this.SendCredit();
-            this._link.Control.Send(new ControlMessage.PlaybackStatus
+            this._link.Send(new ControlMessage.PlaybackStatus
             {
                 Session = this._session,
                 Epoch = this._epoch,
@@ -494,12 +563,13 @@ internal sealed class Epoch
             });
             this._reportedState = this._playbackState;
             this._reportedPosition = report.Position;
+            this._restated = false;
             this._trackStarted |= report.Position != this._startPosition && report.Quality != PositionQuality.Unavailable;
             this._reportedBuffered = buffered;
         }
         else
         {
-            this._link.Control.Send(new ControlMessage.ClockStatus { Session = this._session, PlayerJiffies = clock.Now().WireJiffies().Value });
+            this._link.Send(new ControlMessage.ClockStatus { Session = this._session, PlayerJiffies = clock.Now().WireJiffies().Value });
         }
         this._reportedAt = Stopwatch.GetTimestamp();
     }
@@ -616,7 +686,7 @@ internal sealed class Epoch
             playerSilence = execution?.PlayerSilence ?? false;
             Log.Write(LogComponent.Middleware, LogLevel.Debug,
                 $"volume applied: gain {new FixedGain(pendingVolume.Left).DecibelsText()}/{new FixedGain(pendingVolume.Right).DecibelsText()} dB, {this._volumeMode}, device {(device is null ? "None" : $"Some({device})")}, player silence {(playerSilence ? "true" : "false")}");
-            this._link.Control.Send(new ControlMessage.VolumeApplied
+            this._link.Send(new ControlMessage.VolumeApplied
             {
                 Session = this._session, Epoch = this._epoch, LeftGainQ16_16 = pendingVolume.Left,
                 RightGainQ16_16 = pendingVolume.Right, Device = device, PlayerSilence = playerSilence,
@@ -645,19 +715,22 @@ internal sealed class Epoch
     {
         StereoGain? gains;
 
+        // While the link is down the levels and the buttons wait for it
+        if (!this._link.Up)
+            return;
         // A gain of the application, or one the hardware control took outside the player, goes the way of one of the
         // music server and reaches the server in VolumeApplied. The server takes a level of the hardware control, or
         // one the application reported, as the volume of the player at once.
         if (this._link.VolumeReturns && this._client.Config.ReportedVolume() is { } reported)
-            Client.SendDeviceVolume(this._link.Control, this._session, reported);
-        this._client.SendPresses(this._link.Control, this._session);
+            Client.SendDeviceVolume(this._link, reported);
+        this._client.SendPresses(this._link);
         gains = this._client.Config.EmbedderVolume?.Take();
         // A level of the hardware control is taken when it applies at once, so that a newer change replaces one that
         // waits
         if (gains is null && this._action is null && this._volume is null && this._client.FollowedVolume() is { } followed)
         {
             if (this._link.VolumeReturns)
-                Client.SendDeviceVolume(this._link.Control, this._session, followed);
+                Client.SendDeviceVolume(this._link, followed);
             gains = new StereoGain(followed.LeftGain, followed.RightGain);
         }
         if (gains is { } gain)
@@ -707,6 +780,7 @@ internal sealed class Epoch
                 this.Wake();
                 this._client.Config.EmbedderRemote?.SetPlayback(RemotePlayback.Paused);
                 this._startPending = false;
+                this._refilling = false;
                 if (this._output.Model.QueueExecution(this._output.Owner, ExecutionAction.Hold, out CommandSeq sequence) is { } holdError)
                     throw ClientException.Playback(holdError.ToString());
                 this._action = new PendingAction(sequence, PlaybackState.Paused, null, this._activeTimed, Stopwatch.GetTimestamp());
@@ -716,25 +790,30 @@ internal sealed class Epoch
                 Log.Write(LogComponent.Middleware, LogLevel.Debug,
                     $"pause of epoch {this._epoch.Value} for {timed.DurationMs} ms, command {timed.CommandId.Value}");
                 this.Wake();
+                this._refilling = false;
                 this.QueueTimed(timed.CommandId, timed.DurationMs, TimedKind.PauseFor);
                 break;
             case ControlMessage.Skip timed when timed.Session == this._session:
                 Log.Write(LogComponent.Middleware, LogLevel.Debug,
                     $"skip of {timed.DurationMs} ms in epoch {this._epoch.Value}, command {timed.CommandId.Value}");
                 this.Wake();
+                this._refilling = false;
                 this.QueueTimed(timed.CommandId, timed.DurationMs, TimedKind.Skip);
                 break;
             case ControlMessage.ResumeAt timed when timed.Session == this._session:
                 Log.Write(LogComponent.Middleware, LogLevel.Debug,
                     $"resume of epoch {this._epoch.Value} at jiffies {timed.DeadlineJiffies}, command {timed.CommandId.Value}");
                 this.Wake();
+                this._refilling = false;
                 this.ScheduleResume(timed, sampledAt);
                 break;
             case ControlMessage.EndOfStream end when end.Session == this._session:
                 if (this._flow.End(end.NextSequence, end.EndPosition) is { } endError)
                     throw ClientException.Playback(endError.ToString());
                 this.TryFinishStream();
-                this._playbackState = PlaybackState.Draining;
+                // A resumed session states the end again; a held refill drains once it resumes
+                if (this._playbackState != PlaybackState.Ended && !this._refilling)
+                    this._playbackState = PlaybackState.Draining;
                 break;
             case ControlMessage.Volume level when level.Session == this._session:
                 this.QueueVolume(level);
@@ -750,7 +829,7 @@ internal sealed class Epoch
                 this._flushed = true;
                 break;
             case ControlMessage.Heartbeat beat when beat.Session == this._session:
-                this._link.Control.Send(new ControlMessage.Heartbeat { Session = this._session, Nonce = beat.Nonce });
+                this._link.Send(new ControlMessage.Heartbeat { Session = this._session, Nonce = beat.Nonce });
                 break;
             case ControlMessage.MusicServerVolume musicServer when musicServer.Session == this._session:
                 this._link.VolumeReturns = musicServer.Returns;
@@ -824,7 +903,7 @@ internal sealed class Epoch
             return;
         }
         Log.Limited($"{message.GetType().Name} dropped: the control queue is full", LogComponent.Middleware, LogLevel.Warn, $"{message} dropped: the control queue is full");
-        this._link.Control.Send(new ControlMessage.Error
+        this._link.Send(new ControlMessage.Error
         {
             Session = this._session, Epoch = this._epoch, Code = ErrorCode.BufferOverflow,
             Message = $"{message} dropped: the control queue is full", Fatal = false,
@@ -838,6 +917,9 @@ internal sealed class Epoch
     {
         CommandSeq sequence;
 
+        // The output held for a refill already plays for the server
+        if (this._refilling)
+            return;
         if (this._playbackState == PlaybackState.Buffering)
         {
             this._client.Config.EmbedderRemote?.SetPlayback(RemotePlayback.Playing);
@@ -904,7 +986,7 @@ internal sealed class Epoch
             this._client.Gains.Right = level.RightGainQ16_16;
             Log.Write(LogComponent.Middleware, LogLevel.Debug,
                 $"volume set: gain {new FixedGain(level.LeftGainQ16_16).DecibelsText()}/{new FixedGain(level.RightGainQ16_16).DecibelsText()} dB, output closed");
-            this._link.Control.Send(new ControlMessage.VolumeApplied
+            this._link.Send(new ControlMessage.VolumeApplied
             {
                 Session = this._session, Epoch = this._epoch, LeftGainQ16_16 = level.LeftGainQ16_16,
                 RightGainQ16_16 = level.RightGainQ16_16, Device = null, PlayerSilence = false,
@@ -915,7 +997,7 @@ internal sealed class Epoch
         {
             // The level stays at unity: the acknowledgement reports the applied gain
             Log.Write(LogComponent.Middleware, LogLevel.Debug, $"volume applied: fixed at unity");
-            this._link.Control.Send(new ControlMessage.VolumeApplied
+            this._link.Send(new ControlMessage.VolumeApplied
             {
                 Session = this._session, Epoch = this._epoch, LeftGainQ16_16 = FixedGain.Unity.Raw,
                 RightGainQ16_16 = FixedGain.Unity.Raw, Device = null, PlayerSilence = false,
@@ -1009,7 +1091,7 @@ internal sealed class Epoch
                 advanced = WireUnits(snapshot.State.Advanced, snapshot.State.Origin);
             }
         }
-        this._link.Control.Send(new ControlMessage.ControlResult
+        this._link.Send(new ControlMessage.ControlResult
         {
             Session = this._session, Epoch = this._epoch, CommandId = timed.CommandId, Phase = phase, Position = reached.Position,
             PositionQuality = reached.Quality, AdvancedUnits = advanced,
@@ -1027,7 +1109,7 @@ internal sealed class Epoch
     {
         PositionReport reached = this.PositionOrStart();
 
-        this._link.Control.Send(new ControlMessage.ControlResult
+        this._link.Send(new ControlMessage.ControlResult
         {
             Session = this._session, Epoch = this._epoch, CommandId = commandId, Phase = phase, Position = reached.Position,
             PositionQuality = reached.Quality, AdvancedUnits = null, Error = error,
@@ -1064,7 +1146,7 @@ internal sealed class Epoch
     {
         if (this._uncredited == 0)
             return;
-        this._link.Control.SendCredit(this._session, this._epoch, this._credit.TotalGrantedBytes);
+        this._link.SendCredit(this._epoch, this._credit.TotalGrantedBytes);
         this._uncredited = 0;
     }
 
@@ -1130,6 +1212,11 @@ internal sealed class Epoch
     /// The bytes the output consumed in the epoch: the <c>Failed</c> status sent after a failed epoch reports them
     /// </summary>
     public ulong ConsumedBytes { get; private set; }
+
+    /// <summary>
+    /// Whether a block read from the audio lane waits for room in the stream: the lane lends it until it is pushed
+    /// </summary>
+    public bool Parked { get { return this._parked; } }
 
     #endregion
 

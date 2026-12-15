@@ -111,7 +111,7 @@ internal sealed class Client
     public static readonly TimeSpan TurnWait = TimeSpan.FromMilliseconds(100);
 
     /// <summary>How long the server has to answer during connection and handshake</summary>
-    private static readonly TimeSpan s_handshakeTimeout = TimeSpan.FromSeconds(10);
+    public static readonly TimeSpan HandshakeTimeout = TimeSpan.FromSeconds(10);
 
     /// <summary>How long the output owner has to qualify, open or stop</summary>
     public static readonly TimeSpan OutputTimeout = TimeSpan.FromSeconds(10);
@@ -124,6 +124,9 @@ internal sealed class Client
 
     /// <summary>The longest pause before reconnecting to the server</summary>
     private static readonly TimeSpan s_reconnectMax = TimeSpan.FromSeconds(10);
+
+    /// <summary>1 when the application asked to reconnect, until the client takes the request</summary>
+    private static int s_reconnect;
 
     #endregion
 
@@ -195,7 +198,8 @@ internal sealed class Client
 
     /// <summary>
     /// Runs the player in middleware mode until a termination signal or a fatal error, which it throws as a
-    /// <see cref="PlayerException"/>. A lost connection is retried with a backoff doubling from 250 ms up to 10 s
+    /// <see cref="PlayerException"/>. A lost connection resumes its session; a session that ends is opened again with
+    /// a backoff doubling from 250 ms up to 10 s
     /// </summary>
     /// <param name="config">The configuration of the player</param>
     /// <param name="sink">Receives the log, or null for stderr</param>
@@ -330,15 +334,14 @@ internal sealed class Client
     /// Once per session, when the volume returns to the music server, tells the server the level the ALSA <c>-V</c> control
     /// holds, once its card has been opened, and takes it as the volume of the player
     /// </summary>
-    /// <param name="control">The control lane</param>
-    /// <param name="session">The session</param>
+    /// <param name="link">The connection to the server</param>
     /// <param name="returns">Whether the volume of the player returns to the music server</param>
-    public void ReportDeviceVolume(Connection control, SessionId session, bool returns)
+    public void ReportDeviceVolume(Link link, bool returns)
     {
         if (this.Declared.VolumeReported || !returns || !this.FollowsDevice || NativeOutput.DeviceVolume() is not { } level)
             return;
         this._deviceRange = new DeviceRange(level.MinimumCentiDb, level.MaximumCentiDb);
-        SendDeviceVolume(control, session, level);
+        SendDeviceVolume(link, level);
         this.Gains.Left = level.LeftGain;
         this.Gains.Right = level.RightGain;
         this.Declared.VolumeReported = true;
@@ -408,10 +411,9 @@ internal sealed class Client
     /// of the control: that of the quieter channel the control reads back, or for a control without a dB scale that
     /// of the quieter gain the player adopts; 0 when muted or at minus infinity
     /// </summary>
-    /// <param name="control">The control lane</param>
-    /// <param name="session">The session</param>
+    /// <param name="link">The connection to the server</param>
     /// <param name="followed">The level taken</param>
-    public static void SendDeviceVolume(Connection control, SessionId session, FollowedVolume followed)
+    public static void SendDeviceVolume(Link link, FollowedVolume followed)
     {
         HardwareLevel level = followed.Level;
         int gain = Math.Min(followed.LeftGain, followed.RightGain);
@@ -428,20 +430,19 @@ internal sealed class Client
         else
             decibels = gain > 0 ? 20.0 * Math.Log10((double)gain / FixedGain.Unity.Raw) : double.NegativeInfinity;
         int volume = NeutralVolume(decibels, followed.MinimumCentiDb / 100.0, followed.MaximumCentiDb / 100.0);
-        SendDeviceVolume(control, session, new VolumeReport(volume, device));
+        SendDeviceVolume(link, new VolumeReport(volume, device));
     }
 
     /// <summary>
     /// Tells the server of a neutral volume the player reported, with what the device holds
     /// </summary>
-    /// <param name="control">The control lane</param>
-    /// <param name="session">The session</param>
+    /// <param name="link">The connection to the server</param>
     /// <param name="reported">The neutral volume and what the device holds</param>
-    public static void SendDeviceVolume(Connection control, SessionId session, VolumeReport reported)
+    public static void SendDeviceVolume(Link link, VolumeReport reported)
     {
-        control.Send(new ControlMessage.DeviceVolumeChanged
+        link.Send(new ControlMessage.DeviceVolumeChanged
         {
-            Session = session, NeutralVolume = reported.NeutralVolume, Device = reported.Device,
+            Session = link.Session, NeutralVolume = reported.NeutralVolume, Device = reported.Device,
         });
     }
 
@@ -520,14 +521,13 @@ internal sealed class Client
     /// <summary>
     /// Sends the server the buttons the embedding application pressed, at the clock of the player, for LMS
     /// </summary>
-    /// <param name="control">The control lane</param>
-    /// <param name="session">The session</param>
-    public void SendPresses(Connection control, SessionId session)
+    /// <param name="link">The connection to the server</param>
+    public void SendPresses(Link link)
     {
         if (this.Config.EmbedderRemote is not { } remote)
             return;
-        while (remote.TakePress() is { } code)
-            control.Send(new ControlMessage.Ir { Session = session, PlayerJiffies = this.Clock.Now().WireJiffies().Value, Code = code });
+        while (link.Up && remote.TakePress() is { } code)
+            link.Send(new ControlMessage.Ir { Session = link.Session, PlayerJiffies = this.Clock.Now().WireJiffies().Value, Code = code });
     }
 
     /// <summary>
@@ -776,15 +776,12 @@ internal sealed class Client
     /// <param name="address">The URL of the control lane</param>
     private void Serve(Uri address)
     {
-        string playerId = this.Config.PlayerId!;
-        string name = string.IsNullOrEmpty(this.Config.Name) ? playerId : this.Config.Name;
-
         this._backoff = s_reconnectFirst;
         while (true)
         {
             try
             {
-                this.RunSession(address, playerId, name);
+                this.RunSession(address);
             }
             catch (ClientException ended)
             {
@@ -805,13 +802,22 @@ internal sealed class Client
                     $"middleware session ended: {ended.Message}; reconnecting in {(long)this._backoff.TotalMilliseconds} ms");
                 retry = After(this._backoff);
                 while (!Passed(retry) && !Shutdown.Stopping)
+                {
+                    if (TakeReconnect())
+                    {
+                        this._backoff = TimeSpan.Zero;
+                        break;
+                    }
                     Wakeup.Wait(Stopwatch.GetElapsedTime(Stopwatch.GetTimestamp(), retry));
+                }
                 if (Shutdown.Stopping)
                 {
                     Log.Write(LogComponent.Middleware, LogLevel.Info, $"middleware client stopped: shutdown");
                     return;
                 }
-                this._backoff = this._backoff * 2 < s_reconnectMax ? this._backoff * 2 : s_reconnectMax;
+                this._backoff = this._backoff == TimeSpan.Zero
+                    ? s_reconnectFirst
+                    : this._backoff * 2 < s_reconnectMax ? this._backoff * 2 : s_reconnectMax;
             }
         }
     }
@@ -821,36 +827,50 @@ internal sealed class Client
     /// <see cref="ClientException"/>
     /// </summary>
     /// <param name="address">The URL of the control lane</param>
-    /// <param name="playerId">The ID of the player</param>
-    /// <param name="name">The name of the player</param>
-    private void RunSession(Uri address, string playerId, string name)
+    private void RunSession(Uri address)
     {
         // The credit window of an epoch, the pool or the Opus queue with one block more, bounded by the output budget
         ulong window = Math.Max(this.Config.OutputBytes, OpusStream.QUEUE_BYTES) + RawStream.BlockBytes;
-        Log.Write(LogComponent.Middleware, LogLevel.Debug, $"connecting to {address}");
-        using Connection control = Connection.Connect(address, "control", window, this.Config.Cookie, this.Config.CertificateCheck);
-        ControlMessage.Welcome welcome = this.Greet(control, playerId, name);
-        SessionId session = welcome.Session;
-        using Connection audio = Connection.Connect(new Uri(address, PlayerPaths.Audio), "audio", window, this.Config.Cookie, this.Config.CertificateCheck);
-        ControlMessage attached;
-        Link link;
+        Connection? control = null;
+        Connection? audio = null;
+        ControlMessage.Welcome welcome;
+        SessionId session;
         ControlMessage.Prepare? next = null;
 
-        audio.Send(new ControlMessage.AttachAudio { Session = session, AudioToken = welcome.AudioToken });
-        attached = WaitControl(audio, s_handshakeTimeout);
-        if (attached is not ControlMessage.AudioAttached confirmed || confirmed.Session != session)
-            throw ClientException.Network($"expected AudioAttached, received {attached}");
-        WaitSessionReady(control, session);
+        Log.Write(LogComponent.Middleware, LogLevel.Debug, $"connecting to {address}");
+        try
+        {
+            ControlMessage attached;
+
+            control = Connection.Connect(address, "control", window, this.Config.Cookie, this.Config.CertificateCheck);
+            control.Send(this.Hello(null));
+            welcome = Welcomed(WaitControl(control, HandshakeTimeout));
+            session = welcome.Session;
+            audio = Connection.Connect(new Uri(address, PlayerPaths.Audio), "audio", window, this.Config.Cookie, this.Config.CertificateCheck);
+            audio.Send(new ControlMessage.AttachAudio { Session = session, AudioToken = welcome.AudioToken });
+            attached = WaitControl(audio, HandshakeTimeout);
+            if (attached is not ControlMessage.AudioAttached confirmed || confirmed.Session != session)
+                throw ClientException.Network($"expected AudioAttached, received {attached}");
+            WaitSessionReady(control, session);
+        }
+        catch
+        {
+            audio?.Dispose();
+            control?.Dispose();
+            throw;
+        }
+        using Link link = new Link(this, address, window, welcome, control, audio);
+
         this._backoff = s_reconnectFirst;
+        // A reconnection asked for before the session was ready is served by this one
+        TakeReconnect();
         Log.Write(LogComponent.Middleware, LogLevel.Info, $"session {session} ready on {address}");
         this.Declared.VolumeReported = false;
         // The server of a new session holds none of the levels the application reported: the latest goes again
         if (this.Config.FollowsMusicServer)
             this.Config.EmbedderVolume?.Connected();
         this.Config.EmbedderRemote?.Reset(true);
-        control.Send(new ControlMessage.ClockStatus { Session = session, PlayerJiffies = this.Clock.Now().WireJiffies().Value });
-        link = new Link(this, session, control, audio,
-            TimeSpan.FromMilliseconds(welcome.HeartbeatIntervalMs), TimeSpan.FromMilliseconds(welcome.TimeoutMs));
+        link.Send(new ControlMessage.ClockStatus { Session = session, PlayerJiffies = this.Clock.Now().WireJiffies().Value });
         while (true)
         {
             ControlMessage.Prepare prepare = next ?? link.NextPrepare(null);
@@ -869,27 +889,33 @@ internal sealed class Client
     }
 
     /// <summary>
-    /// Introduces the player with <c>Hello</c> and waits for the <c>Welcome</c> of the server, which must speak the
-    /// protocol version of the player
+    /// The <c>Hello</c> that introduces the player, resuming a session with <paramref name="resume"/>
     /// </summary>
-    /// <param name="control">The control lane</param>
-    /// <param name="playerId">The ID of the player</param>
-    /// <param name="name">The name of the player</param>
-    /// <returns>The <c>Welcome</c></returns>
-    private ControlMessage.Welcome Greet(Connection control, string playerId, string name)
+    /// <param name="resume">What the player holds of the session it resumes, null for a new session</param>
+    /// <returns>The <c>Hello</c></returns>
+    public ControlMessage.Hello Hello(SessionResume? resume)
     {
-        ControlMessage greeting;
+        string playerId = this.Config.PlayerId!;
 
-        control.Send(new ControlMessage.Hello
+        return new ControlMessage.Hello
         {
             PlayerId = playerId,
-            Name = name,
+            Name = string.IsNullOrEmpty(this.Config.Name) ? playerId : this.Config.Name,
             Info = this.Declared.Info,
             Capabilities = this.Declared.Capabilities,
             PlayerJiffies = this.Clock.Now().WireJiffies().Value,
             ProtocolVersion = ProtocolVersion.Current,
-        });
-        greeting = WaitControl(control, s_handshakeTimeout);
+            Resume = resume,
+        };
+    }
+
+    /// <summary>
+    /// The <c>Welcome</c> the server answered <c>Hello</c> with, which must speak the protocol version of the player
+    /// </summary>
+    /// <param name="greeting">The answer of the server</param>
+    /// <returns>The <c>Welcome</c></returns>
+    public static ControlMessage.Welcome Welcomed(ControlMessage greeting)
+    {
         if (greeting is ControlMessage.Welcome accepted)
         {
             if (accepted.ProtocolVersion != ProtocolVersion.Current)
@@ -906,13 +932,32 @@ internal sealed class Client
     }
 
     /// <summary>
+    /// Asks the client to give its lanes up and resume the session on new ones at once, as after a change of network;
+    /// without a session, to connect at once
+    /// </summary>
+    public static void Reconnect()
+    {
+        Interlocked.Exchange(ref s_reconnect, 1);
+        Wakeup.Set();
+    }
+
+    /// <summary>
+    /// Takes the reconnection the application asked for
+    /// </summary>
+    /// <returns>Whether one was asked for</returns>
+    public static bool TakeReconnect()
+    {
+        return Interlocked.Exchange(ref s_reconnect, 0) == 1;
+    }
+
+    /// <summary>
     /// Waits for the <c>SessionReady</c> of <paramref name="session"/>, answering the heartbeats meanwhile
     /// </summary>
     /// <param name="control">The control lane</param>
     /// <param name="session">The session</param>
     private static void WaitSessionReady(Connection control, SessionId session)
     {
-        long readyDeadline = After(s_handshakeTimeout);
+        long readyDeadline = After(HandshakeTimeout);
 
         while (true)
         {

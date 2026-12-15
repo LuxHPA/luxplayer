@@ -262,7 +262,7 @@ internal sealed class OutputRun
             || ReferenceEquals(applied, declared.Info.Device.Applied))
             return;
         declared.Info = declared.Info with { Device = declared.Info.Device with { Applied = applied } };
-        this._link.Control.Send(new ControlMessage.PlayerInfoChanged { Session = this._link.Session, Info = declared.Info });
+        this._link.Send(new ControlMessage.PlayerInfoChanged { Session = this._link.Session, Info = declared.Info });
     }
 
     /// <summary>
@@ -471,13 +471,13 @@ internal sealed class OutputRun
             || accepted == declared.Capabilities)
             return;
         declared.Capabilities = accepted;
-        this._link.Control.Send(new ControlMessage.CapabilitiesChanged { Session = session, Capabilities = accepted });
+        this._link.Send(new ControlMessage.CapabilitiesChanged { Session = session, Capabilities = accepted });
         // The device as that read found it, with the buffer of the last open
         device = Info.Device(this._config, failure, query) with { Applied = declared.Info.Device.Applied };
         if (device == declared.Info.Device)
             return;
         declared.Info = declared.Info with { Device = device };
-        this._link.Control.Send(new ControlMessage.PlayerInfoChanged { Session = session, Info = declared.Info });
+        this._link.Send(new ControlMessage.PlayerInfoChanged { Session = session, Info = declared.Info });
     }
 
     /// <summary>
@@ -562,17 +562,10 @@ internal sealed class OutputRun
                     thisEpoch with { ConsumedBytes = current.ConsumedBytes }, flushed, $"cleanup: {cleanupError}", null, null);
             }
             this._stream = null;
-            try
-            {
-                this._link.Control.Send(flushed
-                    ? new ControlMessage.Flushed { Session = session, Epoch = epoch }
-                    : new ControlMessage.Stopped { Session = session, Epoch = epoch, Position = position });
-                this._link.CloseEpoch(epoch, null);
-            }
-            catch (ClientException sendError)
-            {
-                return new Closing(null, null, null, sendError, null);
-            }
+            this._link.Send(flushed
+                ? new ControlMessage.Flushed { Session = session, Epoch = epoch }
+                : new ControlMessage.Stopped { Session = session, Epoch = epoch, Position = position });
+            this._link.CloseEpoch(epoch, null);
             // Between epochs the output stays open, held, until the -C idle time closes it; a fault or a lost
             // device tears it down
             try
@@ -611,6 +604,7 @@ internal sealed class OutputRun
         OutputBinding openedBinding;
         ulong poolBytes;
         MonotonicTime? startNotBefore;
+        ControlMessage.Prepared prepared;
 
         if (AudioStreams.CanonicalFormat(prepare.Format, out CanonicalAudioFormat canonical) is { } canonicalError)
             throw ClientException.Prepare(canonicalError.ToString());
@@ -650,13 +644,13 @@ internal sealed class OutputRun
             throw ClientException.Prepare(streamError.ToString());
         this._stream = stream;
         this.OpenOutput(ClientException.Prepare);
-        this._client.ReportDeviceVolume(this._link.Control, session, this._link.VolumeReturns);
+        this._client.ReportDeviceVolume(this._link, this._link.VolumeReturns);
         // A level the -V control took outside the player, while no epoch ran or since this one opened, replaces the
         // last acknowledged volume before it is written again
         if (this._client.FollowedVolume() is { } followed)
         {
             if (this._link.VolumeReturns)
-                Client.SendDeviceVolume(this._link.Control, session, followed);
+                Client.SendDeviceVolume(this._link, followed);
             this._client.Gains.Left = followed.LeftGain;
             this._client.Gains.Right = followed.RightGain;
         }
@@ -673,20 +667,21 @@ internal sealed class OutputRun
         declared.Binding = openedBinding;
         this._processing = prepare.Processing.Value;
         this.ReportApplied();
-        this._link.Control.Send(new ControlMessage.Prepared
+        prepared = new ControlMessage.Prepared
         {
             Session = session, Epoch = prepare.Epoch, Format = prepare.Format, LatencyUnits = prepare.LatencyUnits,
             Output = this.DescribeOutput(opened),
-        });
+        };
+        this._link.Send(prepared);
         // The credit covers the window of the stream and one block more
         if (FlowReceiver.Create(session, prepare.Epoch, prepare.Format, RawStream.BlockBytes,
                 stream.CreditWindow(poolBytes) + (ulong)stream.BlockBytesOfSlot, prepare.StartPosition, out FlowReceiver? flow) is { } flowError)
             throw ClientException.Playback(flowError.ToString());
-        this._link.Control.Send(new ControlMessage.Credit
+        this._link.Send(new ControlMessage.Credit
         {
             Session = session, Epoch = prepare.Epoch, TotalGrantedBytes = flow!.InitialCredit.TotalGrantedBytes,
         });
-        return new Epoch(this._client, this, this._link, prepare, playback, flow, stream, underrunsBefore, startNotBefore);
+        return new Epoch(this._client, this, this._link, prepare, prepared, playback, flow, stream, underrunsBefore, startNotBefore);
     }
 
     /// <summary>
@@ -949,41 +944,34 @@ internal sealed class OutputRun
     {
         SessionId session = this._link.Session;
 
-        try
+        if (failureText is not null)
         {
-            if (failureText is not null)
+            // The track fails, the player stays connected and answers the Stop or Flush of this epoch, already read
+            // or still to come
+            Log.Write(LogComponent.Middleware, LogLevel.Warn, $"epoch {closed.Epoch.Value} failed: {failureText}");
+            this._link.Send(new ControlMessage.Error
             {
-                // The track fails, the player stays connected and answers the Stop or Flush of this epoch, already read
-                // or still to come
-                Log.Write(LogComponent.Middleware, LogLevel.Warn, $"epoch {closed.Epoch.Value} failed: {failureText}");
-                this._link.Control.Send(new ControlMessage.Error
-                {
-                    Session = session, Epoch = closed.Epoch, Code = ErrorCode.DeviceIo, Message = failureText, Fatal = false,
-                });
-                this._link.Control.Send(new ControlMessage.PlaybackStatus
-                {
-                    Session = session,
-                    Epoch = closed.Epoch,
-                    State = PlaybackState.Failed,
-                    Position = stopped,
-                    PositionQuality = PositionQuality.Unavailable,
-                    BufferedUnits = 0UL,
-                    TotalConsumedBytes = closed.ConsumedBytes,
-                    Underruns = this._model.OutputUnderruns - closed.UnderrunsBefore,
-                    PlayerJiffies = this._client.Clock.Now().WireJiffies().Value,
-                    ObservedJiffies = this._client.Clock.Now().WireJiffies().Value,
-                });
-                if (requested is null)
-                    return new RunEnd(closed.Epoch, null, stopped, null);
-            }
-            this._link.Control.Send(requested == true
-                ? new ControlMessage.Flushed { Session = session, Epoch = closed.Epoch }
-                : new ControlMessage.Stopped { Session = session, Epoch = closed.Epoch, Position = stopped });
+                Session = session, Epoch = closed.Epoch, Code = ErrorCode.DeviceIo, Message = failureText, Fatal = false,
+            });
+            this._link.Send(new ControlMessage.PlaybackStatus
+            {
+                Session = session,
+                Epoch = closed.Epoch,
+                State = PlaybackState.Failed,
+                Position = stopped,
+                PositionQuality = PositionQuality.Unavailable,
+                BufferedUnits = 0UL,
+                TotalConsumedBytes = closed.ConsumedBytes,
+                Underruns = this._model.OutputUnderruns - closed.UnderrunsBefore,
+                PlayerJiffies = this._client.Clock.Now().WireJiffies().Value,
+                ObservedJiffies = this._client.Clock.Now().WireJiffies().Value,
+            });
+            if (requested is null)
+                return new RunEnd(closed.Epoch, null, stopped, null);
         }
-        catch (ClientException sendError)
-        {
-            return new RunEnd(closed.Epoch, sendError, null, null);
-        }
+        this._link.Send(requested == true
+            ? new ControlMessage.Flushed { Session = session, Epoch = closed.Epoch }
+            : new ControlMessage.Stopped { Session = session, Epoch = closed.Epoch, Position = stopped });
         return new RunEnd(closed.Epoch, null, null, null);
     }
 
@@ -1010,7 +998,7 @@ internal sealed class OutputRun
 
             Log.Write(LogComponent.Middleware, LogLevel.Warn, $"output {message}");
             if (end.Error is null && end.Last is { } epoch)
-                this._link.Control.Send(new ControlMessage.Error
+                this._link.Send(new ControlMessage.Error
                 {
                     Session = this._link.Session, Epoch = epoch, Code = ErrorCode.DeviceIo, Message = message, Fatal = false,
                 });

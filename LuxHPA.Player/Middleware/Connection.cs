@@ -152,6 +152,9 @@ internal sealed class Connection : IDisposable
     /// <summary>The WebSocket of the lane, one message for each write</summary>
     private readonly WebSocketStream _stream;
 
+    /// <summary>The socket under <see cref="_stream"/>, aborted when the lane is given up</summary>
+    private readonly ClientWebSocket _socket;
+
     /// <summary>
     /// Carries what the receive loop received to the reader. The loop stops receiving while the reader leaves the
     /// window and two whole frames unread, and receives again once less than the window and one frame is left: a
@@ -185,13 +188,14 @@ internal sealed class Connection : IDisposable
     #region Constructor
 
     /// <summary>
-    /// A lane on the connected <paramref name="stream"/>, whose receive loop starts
+    /// A lane on the connected <paramref name="socket"/>, whose receive loop starts
     /// </summary>
-    /// <param name="stream">The connected WebSocket</param>
+    /// <param name="socket">The connected WebSocket</param>
     /// <param name="window">The bytes the lane takes unread before it stops receiving, short of two whole frames</param>
-    private Connection(WebSocketStream stream, ulong window)
+    private Connection(ClientWebSocket socket, ulong window)
     {
-        this._stream = stream;
+        this._socket = socket;
+        this._stream = WebSocketStream.Create(socket, WebSocketMessageType.Binary, s_closeTimeout);
         this._pipe = new Pipe(new PipeOptions(
             readerScheduler: PipeScheduler.Inline, writerScheduler: PipeScheduler.ThreadPool,
             pauseWriterThreshold: (long)window + 2 * MaxFrameBytes, resumeWriterThreshold: (long)window + MaxFrameBytes,
@@ -206,7 +210,8 @@ internal sealed class Connection : IDisposable
 
     /// <summary>
     /// Upgrades to the WebSocket of <paramref name="address"/> within 10 s, cookie included, giving up at once when the
-    /// player is asked to stop. A 401 or 403 at the upgrade is fatal, as a refusal
+    /// player is asked to stop or <paramref name="abandon"/> is cancelled. A 401 or 403 at the upgrade is fatal, as a
+    /// refusal
     /// </summary>
     /// <param name="address">The URL of the lane</param>
     /// <param name="lane">The name of the lane, for the errors</param>
@@ -217,10 +222,11 @@ internal sealed class Connection : IDisposable
     /// <param name="cookie">Gives the <c>Cookie</c> header of the upgrade, null for none</param>
     /// <param name="certificate">Checks the certificate of a <c>wss://</c> server; null keeps the checks of the
     /// system</param>
+    /// <param name="abandon">Gives the upgrade up</param>
     /// <returns>The connected lane</returns>
     public static Connection Connect(
         Uri address, string lane, ulong window, Func<CancellationToken, ValueTask<string?>>? cookie,
-        System.Net.Security.RemoteCertificateValidationCallback? certificate = null)
+        System.Net.Security.RemoteCertificateValidationCallback? certificate = null, CancellationToken abandon = default)
     {
         ClientWebSocket socket = new ClientWebSocket();
         long deadline = Stopwatch.GetTimestamp() + (long)(Stopwatch.Frequency * s_connectTimeout.TotalSeconds);
@@ -236,7 +242,7 @@ internal sealed class Connection : IDisposable
         {
             while (!opening.Wait(s_stopPoll))
             {
-                if (!Shutdown.Stopping && Stopwatch.GetTimestamp() < deadline)
+                if (!Shutdown.Stopping && !abandon.IsCancellationRequested && Stopwatch.GetTimestamp() < deadline)
                     continue;
                 // Cancelled before the source is disposed: the attempt still running sees the cancellation
                 cancel.Cancel();
@@ -244,7 +250,7 @@ internal sealed class Connection : IDisposable
                 socket.Dispose();
                 if (Shutdown.Stopping)
                     throw ClientException.Shutdown();
-                throw ConnectFailed(address, lane, "connection timed out");
+                throw ConnectFailed(address, lane, abandon.IsCancellationRequested ? "given up" : "connection timed out");
             }
         }
         catch (AggregateException failed)
@@ -256,7 +262,7 @@ internal sealed class Connection : IDisposable
                 throw new ClientException(ClientErrorKind.Rejected, "server requires a session") { SessionRefused = true };
             throw ConnectFailed(address, lane, failed.InnerException?.Message ?? failed.Message);
         }
-        return new Connection(WebSocketStream.Create(socket, WebSocketMessageType.Binary, s_closeTimeout), window);
+        return new Connection(socket, window);
     }
 
     /// <summary>
@@ -334,6 +340,15 @@ internal sealed class Connection : IDisposable
             throw ClientException.Network($"{error.Error}: {error.Message}");
         }
         this.Transmit();
+    }
+
+    /// <summary>
+    /// Gives the lane up at once, without the close handshake: what was received stays readable, and a block read last
+    /// stays valid until the next read or the dispose
+    /// </summary>
+    public void Abort()
+    {
+        this._socket.Abort();
     }
 
     /// <summary>
@@ -432,7 +447,8 @@ internal sealed class Connection : IDisposable
         try
         {
             sending = this._stream.WriteAsync(this._outgoing.WrittenMemory, timeout.Token);
-            if (!sending.IsCompletedSuccessfully)
+            this.Congested = !sending.IsCompletedSuccessfully;
+            if (this.Congested)
                 sending.AsTask().GetAwaiter().GetResult();
         }
         catch (OperationCanceledException)
@@ -464,6 +480,9 @@ internal sealed class Connection : IDisposable
     #endregion
 
     #region Properties
+
+    /// <summary>Whether the last write had to wait for the network to take it</summary>
+    public bool Congested { get; private set; }
 
     /// <summary>
     /// Whether what arrives wakes the control loop. Turned on, it wakes the loop once if data arrived while it was off

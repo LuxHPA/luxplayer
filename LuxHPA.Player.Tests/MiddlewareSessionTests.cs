@@ -52,6 +52,9 @@ public sealed class MiddlewareSessionTests
     /// <summary>The token of the audio lane</summary>
     private static readonly AudioToken s_token = new AudioToken(Convert.FromHexString("abcdefabcdefabcdefabcdefabcdefab"));
 
+    /// <summary>The token that resumes the session</summary>
+    private static readonly ResumeToken s_resumeToken = new ResumeToken(Convert.FromHexString("00112233445566778899aabbccddeeff"));
+
     #endregion
 
     #region Public methods
@@ -157,8 +160,127 @@ public sealed class MiddlewareSessionTests
         Assert.Equal("middleware-session", again.PlayerId);
         server.Send(new ControlMessage.Reject { Code = RejectCode.IdentityCollision, Message = "collides" });
         Assert.Equal(1, server.WaitForExit());
-        Assert.Contains("middleware rejected player (DuplicatePlayerId): taken; reconnecting in", server.Errors);
+        Assert.Contains("middleware rejected player (DuplicatePlayerId): taken; retrying in", server.Errors);
         Assert.Contains("middleware rejected player (IdentityCollision): collides", server.Errors);
+    }
+
+    /// <summary>
+    /// A lost link does not end the epoch: the player resumes the session from the next block it takes, with the
+    /// credit it granted, declares the epoch again and plays the blocks sent again with no gap and no duplicate. After
+    /// a resume the Stop of the epoch that closed gets its answer again, and a session the server does not resume ends
+    /// for a new one
+    /// </summary>
+    [Fact]
+    public void ALostLinkResumesTheSession()
+    {
+        using FakeServer server = FakeServer.Start("middleware-resume", "--rates", "48000");
+        ControlMessage.Hello hello;
+        SessionResume resume;
+        ulong next;
+        ControlMessage.PlaybackStatus ended;
+
+        server.Handshake();
+        server.PrepareEpoch(2, Pcm(48_000));
+        server.SetVolume(2, UnityGain);
+        for (ulong block = 0; block < 4; block++)
+            server.SendAudio(2, block, block * BlockUnits);
+
+        server.Disconnect();
+        hello = server.AcceptHello();
+        resume = Assert.IsType<SessionResume>(hello.Resume);
+        Assert.Equal(s_resumeToken, resume.Token);
+        Assert.Equal(new WireU64(2), resume.Epoch);
+        next = resume.NextSequence.Value;
+        Assert.InRange(next, 0UL, 4UL);
+        Assert.True(resume.TotalGrantedBytes.Value >= 4 * BlockBytes);
+        server.Open(true);
+        Assert.Equal(new WireU64(2), server.Expect<ControlMessage.Prepared>().Epoch);
+        for (ulong block = next; block < 6; block++)
+            server.SendAudio(2, block, block * BlockUnits);
+        server.Send(new ControlMessage.EndOfStream { Session = s_session, Epoch = 2, NextSequence = 6, EndPosition = 6 * BlockUnits });
+        server.Send(new ControlMessage.Start { Session = s_session, Epoch = 2 });
+        ended = server.ExpectStatus(PlaybackState.Ended);
+        Assert.Equal(new WireU64(6 * BlockUnits), ended.Position);
+        Assert.Equal(new WireU64(6 * BlockBytes), ended.TotalConsumedBytes);
+        server.Send(new ControlMessage.Stop { Session = s_session, Epoch = 2 });
+        Assert.Equal(new WireU64(2), server.Expect<ControlMessage.Stopped>().Epoch);
+
+        // The Stopped may not have reached the server: the resumed session asks again
+        server.Disconnect();
+        hello = server.AcceptHello();
+        Assert.Null(Assert.IsType<SessionResume>(hello.Resume).Epoch);
+        server.Open(true);
+        server.Send(new ControlMessage.Stop { Session = s_session, Epoch = 2 });
+        Assert.Equal(new WireU64(6 * BlockUnits), server.Expect<ControlMessage.Stopped>().Position);
+
+        server.Disconnect();
+        server.AcceptHello();
+        server.Send(new ControlMessage.Welcome
+        {
+            Session = s_otherSession, AudioToken = s_token, HeartbeatIntervalMs = 250, TimeoutMs = 30_000,
+            ProtocolVersion = ProtocolVersion.Current, ResumeToken = s_resumeToken, GraceMs = 60_000, Resumed = false,
+        });
+        server.Disconnect();
+        Assert.Null(server.AcceptHello().Resume);
+    }
+
+    /// <summary>
+    /// A pool that runs empty while the epoch plays holds the output and reports buffering at a still position; the
+    /// output plays again only once half the pool is filled, and the epoch then plays every block once
+    /// </summary>
+    [Fact]
+    public void AnEmptiedPoolRefillsToHalfBeforePlaying()
+    {
+        using FakeServer server = FakeServer.Start("middleware-refill", "--rates", "48000", "-b", ":256");
+        ulong window;
+        ulong half;
+        ulong sent = 4;
+        ControlMessage.PlaybackStatus held;
+        ControlMessage.PlaybackStatus playing;
+        ControlMessage.PlaybackStatus ended;
+
+        server.Handshake();
+        server.PrepareEpoch(2, Pcm(48_000), out window);
+        server.SetVolume(2, UnityGain);
+        half = (window / 2 + BlockBytes - 1) / BlockBytes;
+        for (ulong block = 0; block < sent; block++)
+            server.SendAudio(2, block, block * BlockUnits);
+        server.Send(new ControlMessage.Start { Session = s_session, Epoch = 2 });
+        server.ExpectStatus(PlaybackState.Playing);
+        held = server.ExpectStatus(PlaybackState.Buffering);
+        Assert.True(held.Position.Value <= sent * BlockUnits);
+
+        for (; sent < 4 + half - 1; sent++)
+            server.SendAudio(2, sent, sent * BlockUnits);
+        Assert.DoesNotContain(PlaybackState.Playing, server.StatesDuring(TimeSpan.FromMilliseconds(600)));
+        server.SendAudio(2, sent, sent * BlockUnits);
+        sent++;
+        playing = server.ExpectStatus(PlaybackState.Playing);
+        Assert.Equal(held.Position, playing.Position);
+        server.Send(new ControlMessage.EndOfStream
+        {
+            Session = s_session, Epoch = 2, NextSequence = sent, EndPosition = sent * BlockUnits,
+        });
+        ended = server.ExpectStatus(PlaybackState.Ended);
+        Assert.Equal(new WireU64(sent * BlockUnits), ended.Position);
+        Assert.Equal(new WireU64(sent * BlockBytes), ended.TotalConsumedBytes);
+    }
+
+    /// <summary>
+    /// A server silent for two heartbeats has lost the link: the player resumes the session
+    /// </summary>
+    [Fact]
+    public void ASilentServerIsLostAfterTwoHeartbeats()
+    {
+        using FakeServer server = FakeServer.Start("middleware-silent");
+        long silent;
+        ControlMessage.Hello hello;
+
+        server.Handshake(2_000);
+        silent = Stopwatch.GetTimestamp();
+        hello = server.AcceptHello();
+        Assert.NotNull(hello.Resume);
+        Assert.InRange(Stopwatch.GetElapsedTime(silent), TimeSpan.FromSeconds(3.9), TimeSpan.FromSeconds(6));
     }
 
     /// <summary>
@@ -173,7 +295,7 @@ public sealed class MiddlewareSessionTests
         server.Send(new ControlMessage.Welcome
         {
             Session = s_session, AudioToken = s_token, HeartbeatIntervalMs = 250, TimeoutMs = 30_000,
-            ProtocolVersion = ProtocolVersion.Current + 1,
+            ProtocolVersion = ProtocolVersion.Current + 1, ResumeToken = s_resumeToken, GraceMs = 60_000, Resumed = false,
         });
         Assert.Equal(1, server.WaitForExit());
         Assert.Contains(
@@ -216,7 +338,7 @@ public sealed class MiddlewareSessionTests
             server.Send(new ControlMessage.Welcome
             {
                 Session = s_session, AudioToken = s_token, HeartbeatIntervalMs = 250, TimeoutMs = 30_000,
-                ProtocolVersion = ProtocolVersion.Current,
+                ProtocolVersion = ProtocolVersion.Current, ResumeToken = s_resumeToken, GraceMs = 60_000, Resumed = false,
             });
             server.Refuse(PlayerPaths.Audio, HttpStatusCode.Forbidden);
             Assert.Equal(1, server.WaitForExit());
@@ -666,15 +788,30 @@ public sealed class MiddlewareSessionTests
         /// <summary>
         /// Opens the session: <c>Hello</c>, <c>Welcome</c>, the audio lane and <c>SessionReady</c>
         /// </summary>
+        /// <param name="heartbeatMs">The heartbeat interval of the session</param>
         /// <returns>The <c>Hello</c> of the player</returns>
-        public ControlMessage.Hello Handshake()
+        public ControlMessage.Hello Handshake(uint heartbeatMs = 250)
         {
             ControlMessage.Hello hello = this.AcceptHello();
+
+            this.Open(false, heartbeatMs);
+            return hello;
+        }
+
+        /// <summary>
+        /// Opens the session the player said <c>Hello</c> to, or resumes it: <c>Welcome</c>, the audio lane and
+        /// <c>SessionReady</c>
+        /// </summary>
+        /// <param name="resumed">Whether the session is resumed</param>
+        /// <param name="heartbeatMs">The heartbeat interval of the session</param>
+        public void Open(bool resumed, uint heartbeatMs = 250)
+        {
             ControlMessage.AttachAudio attach;
 
             this.Send(new ControlMessage.Welcome
             {
-                Session = s_session, AudioToken = s_token, HeartbeatIntervalMs = 250, TimeoutMs = 30_000, ProtocolVersion = ProtocolVersion.Current,
+                Session = s_session, AudioToken = s_token, HeartbeatIntervalMs = heartbeatMs, TimeoutMs = 30_000,
+                ProtocolVersion = ProtocolVersion.Current, ResumeToken = s_resumeToken, GraceMs = 60_000, Resumed = resumed,
             });
             this._audio = this.Accept(PlayerPaths.Audio);
             attach = Assert.IsType<ControlMessage.AttachAudio>(this._audio.Read().Control);
@@ -682,7 +819,6 @@ public sealed class MiddlewareSessionTests
             Assert.Equal(s_token, attach.AudioToken);
             this.Transmit(this._audio, new ControlMessage.AudioAttached { Session = s_session });
             this.Send(new ControlMessage.SessionReady { Session = s_session });
-            return hello;
         }
 
         /// <summary>
@@ -707,6 +843,18 @@ public sealed class MiddlewareSessionTests
         /// <returns>The <c>Prepared</c></returns>
         public ControlMessage.Prepared PrepareEpoch(ulong epoch, AudioFormat format)
         {
+            return this.PrepareEpoch(epoch, format, out _);
+        }
+
+        /// <summary>
+        /// Prepares <paramref name="epoch"/> and reads the <c>Prepared</c> and the initial credit
+        /// </summary>
+        /// <param name="epoch">The epoch</param>
+        /// <param name="format">The format of the epoch</param>
+        /// <param name="window">The initial credit</param>
+        /// <returns>The <c>Prepared</c></returns>
+        public ControlMessage.Prepared PrepareEpoch(ulong epoch, AudioFormat format, out ulong window)
+        {
             ControlMessage.Prepared prepared;
             ControlMessage.Credit credit;
 
@@ -716,6 +864,7 @@ public sealed class MiddlewareSessionTests
             credit = Assert.IsType<ControlMessage.Credit>(this.ReadAnswered());
             Assert.Equal(new WireU64(epoch), credit.Epoch);
             Assert.True(credit.TotalGrantedBytes.Value >= BlockBytes);
+            window = credit.TotalGrantedBytes.Value;
             return prepared;
         }
 
@@ -880,6 +1029,25 @@ public sealed class MiddlewareSessionTests
         /// Sends <paramref name="messages"/> on the control lane in one write
         /// </summary>
         /// <param name="messages">The messages</param>
+        /// <summary>
+        /// The playback states the player reports during <paramref name="span"/>, its heartbeats answered
+        /// </summary>
+        /// <param name="span">How long to read</param>
+        /// <returns>The states, in order</returns>
+        public List<PlaybackState> StatesDuring(TimeSpan span)
+        {
+            long end = Stopwatch.GetTimestamp() + (long)(span.TotalSeconds * Stopwatch.Frequency);
+            List<PlaybackState> states = new List<PlaybackState>();
+
+            this._deadline = end + 10 * Stopwatch.Frequency;
+            while (Stopwatch.GetTimestamp() < end)
+            {
+                if (this.ReadAnswered() is ControlMessage.PlaybackStatus status)
+                    states.Add(status.State);
+            }
+            return states;
+        }
+
         public void SendTogether(params ControlMessage[] messages)
         {
             ArrayBufferWriter<byte> frames = new ArrayBufferWriter<byte>();

@@ -134,6 +134,13 @@ public sealed class EmbeddedPlayer : IDisposable
     public bool Write(LogRecord record) => Log.Inject(record);
 
     /// <summary>
+    /// Gives the connection to the server up at once and resumes the session on a new one, without waiting for the
+    /// old one to time out: the application calls it when the network of the device changes. Playback goes on from
+    /// what the player holds meanwhile.
+    /// </summary>
+    public void Reconnect() => Client.Reconnect();
+
+    /// <summary>
     /// Stops the player, waits for its thread and returns how the run ended
     /// </summary>
     /// <returns>Null when the run ended cleanly, else the error</returns>

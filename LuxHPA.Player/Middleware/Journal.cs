@@ -173,28 +173,23 @@ internal sealed class Journal
     }
 
     /// <summary>
-    /// Sends the next <see cref="Batch"/> on <paramref name="control"/>, due 250 ms after the last one. The lines of
-    /// a batch that does not go out are counted as dropped. Called by the control loop, after the control messages of
-    /// its turn.
+    /// Sends the next <see cref="Batch"/> on <paramref name="link"/>, due 250 ms after the last one. Called by the
+    /// control loop, after the control messages of its turn. While the link is down the lines keep waiting; the lines of
+    /// a batch the link does not take, or that comes while the network is slow to take the control messages, are
+    /// counted as dropped.
     /// </summary>
-    /// <param name="control">The control lane</param>
-    /// <param name="session">The session of the lane</param>
-    public void Send(Connection control, SessionId session)
+    /// <param name="link">The connection to the server</param>
+    public void Send(Link link)
     {
-        if (Batch(session, this._clock.Now().WireJiffies().Value, Stopwatch.GetElapsedTime(this._lastBatch) >= s_batchPeriod)
-            is not { } batch)
+        if (!link.Up
+            || Batch(link.Session, this._clock.Now().WireJiffies().Value, Stopwatch.GetElapsedTime(this._lastBatch) >= s_batchPeriod)
+                is not { } batch)
             return;
         this._lastBatch = Stopwatch.GetTimestamp();
-        try
-        {
-            control.Send(batch);
-        }
-        catch (ClientException)
-        {
-            lock (s_gate)
-                s_dropped += batch.Dropped.Value + (ulong)batch.Lines.Count;
-            throw;
-        }
+        if (!link.Congested && link.Send(batch))
+            return;
+        lock (s_gate)
+            s_dropped += batch.Dropped.Value + (ulong)batch.Lines.Count;
     }
 
     /// <summary>
