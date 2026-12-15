@@ -274,6 +274,12 @@ public sealed class AppConfig
     public Action<FollowedVolume>? DeviceVolumeChanged { get; set; }
 
     /// <summary>
+    /// Receives every log level the LuxDSP server sets, once the player applies it, on the control thread, which
+    /// it must not block
+    /// </summary>
+    public Action<LogLevel>? LogLevelChanged { get; set; }
+
+    /// <summary>
     /// The player aligns its volume to the volume of the music server, which holds it at unity when the music server
     /// sets a fixed output level; only an embedding application clears it
     /// </summary>

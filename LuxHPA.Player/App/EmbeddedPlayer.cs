@@ -124,6 +124,16 @@ public sealed class EmbeddedPlayer : IDisposable
     }
 
     /// <summary>
+    /// Adds a line of the application to the log of the player, which sends it to the LuxDSP server with its own
+    /// lines, whatever the level: the application filters its lines itself. The line comes back to the log
+    /// callback of <see cref="Start"/>. It waits while the queue of the log is full: never call it from a thread
+    /// that plays audio.
+    /// </summary>
+    /// <param name="record">The line, with the moment it was written</param>
+    /// <returns>Whether the log took the line; false before the log of the run starts and after it ends</returns>
+    public bool Write(LogRecord record) => Log.Inject(record);
+
+    /// <summary>
     /// Stops the player, waits for its thread and returns how the run ended
     /// </summary>
     /// <returns>Null when the run ended cleanly, else the error</returns>

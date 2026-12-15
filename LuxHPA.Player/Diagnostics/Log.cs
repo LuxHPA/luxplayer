@@ -135,9 +135,34 @@ internal static class Log
     {
         if (!message.Enabled)
             return;
-        Send(new LogRecord(
+        Inject(new LogRecord(
             DateTime.Now, System.Diagnostics.Stopwatch.GetTimestamp(), component.ToString().ToLowerInvariant(), level,
             $"{Path.GetFileNameWithoutExtension(file)}.{member}", line, Cut(message.ToStringAndClear(), MESSAGE_BYTES)));
+    }
+
+    /// <summary>
+    /// Queues a line for the services thread at any level, waiting while the queue is full; once the log is
+    /// uninstalled, the line is discarded. The application that embeds the player writes its own lines through it.
+    /// </summary>
+    /// <param name="record">The line, with the time it was written</param>
+    /// <returns>Whether the log took the line; false while no log is installed</returns>
+    public static bool Inject(LogRecord record)
+    {
+        BlockingCollection<LogRecord>? sink;
+        lock (s_gate)
+            sink = s_queue;
+        if (sink is null)
+            return false;
+        try
+        {
+            sink.Add(record);
+            return true;
+        }
+        catch (InvalidOperationException)
+        {
+            // The services thread has gone and the queue takes no more lines
+            return false;
+        }
     }
 
     /// <summary>
@@ -145,7 +170,7 @@ internal static class Log
     /// </summary>
     /// <param name="line">The line of the output library</param>
     public static void Native(LogLine line) =>
-        Send(new LogRecord(
+        Inject(new LogRecord(
             line.Time.LocalDateTime, System.Diagnostics.Stopwatch.GetTimestamp(), LogRecord.OutputLibrary, line.Level, line.Function,
             (int)line.Line, Cut(line.Message, MESSAGE_BYTES)));
 
@@ -171,31 +196,6 @@ internal static class Log
             end += width;
         }
         return text.Substring(0, end);
-    }
-
-    #endregion
-
-    #region Private methods
-
-    /// <summary>
-    /// Queues <paramref name="record"/> for the services thread, waiting while the queue is full. Once the log
-    /// is uninstalled, the line is discarded.
-    /// </summary>
-    /// <param name="record">The line to write</param>
-    private static void Send(LogRecord record)
-    {
-        BlockingCollection<LogRecord>? sink;
-        // The queue is taken out of the lock, so a caller waiting on a full queue does not hold up uninstall
-        lock (s_gate)
-            sink = s_queue;
-        try
-        {
-            sink?.Add(record);
-        }
-        catch (InvalidOperationException)
-        {
-            // The services thread has gone and the queue takes no more lines
-        }
     }
 
     #endregion

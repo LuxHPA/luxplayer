@@ -233,7 +233,7 @@ internal sealed class Client
             Wakeup.Set();
         };
         NativeEvents.Install(config.Logs[LogComponent.Output], Log.Native);
-        journal = new Journal(services, clock);
+        journal = new Journal(services, clock, config.LogLevelChanged);
         try
         {
             Client client = Start(config, clock, journal);

@@ -54,6 +54,9 @@ internal sealed class Journal
     /// <summary>The clock the lines are timed on</summary>
     private readonly IClockPort _clock;
 
+    /// <summary>Receives every level the server sets</summary>
+    private readonly Action<LogLevel>? _levelChanged;
+
     /// <summary>The <see cref="Stopwatch"/> timestamp of the last batch</summary>
     private long _lastBatch = Stopwatch.GetTimestamp();
 
@@ -66,10 +69,12 @@ internal sealed class Journal
     /// </summary>
     /// <param name="services">The services thread that writes the log</param>
     /// <param name="clock">The clock the lines are timed on</param>
-    public Journal(Services services, IClockPort clock)
+    /// <param name="levelChanged">Receives every level the server sets</param>
+    public Journal(Services services, IClockPort clock, Action<LogLevel>? levelChanged)
     {
         this._services = services;
         this._clock = clock;
+        this._levelChanged = levelChanged;
     }
 
     #endregion
@@ -214,6 +219,7 @@ internal sealed class Journal
         Log.SetAll(applied);
         // The output library filters its own lines at the level it was given
         NativeEvents.Install(applied, Log.Native);
+        this._levelChanged?.Invoke(applied);
         Log.Write(LogComponent.Middleware, LogLevel.Info, $"log level set to {set.Level}");
         return new ControlMessage.LogLevelApplied { Session = session, RequestId = set.RequestId, Level = set.Level };
     }
