@@ -770,8 +770,8 @@ internal sealed class Client
     /// <summary>
     /// Serves the sessions of the server at <paramref name="address"/>, reconnecting after each that ends with the
     /// backoff, until a termination signal. A refusal of the server ends the player, except
-    /// <see cref="RejectCode.DuplicatePlayerId"/>: the server still holds the session of a connection that broke, and
-    /// ends it after its timeout, so the player retries with the backoff
+    /// <see cref="RejectCode.DuplicatePlayerId"/>: another client holds a session with the same player id, so the
+    /// player retries with the backoff
     /// </summary>
     /// <param name="address">The URL of the control lane</param>
     private void Serve(Uri address)
