@@ -211,54 +211,61 @@ internal sealed class Epoch
         bool endedSent = false;
         List<TimedControl> superseded;
 
-        while (!this._stopping)
+        try
         {
-            if (Shutdown.Stopping)
-                throw ClientException.Shutdown();
-            // Followed from before the turn: an event of the output during it ends the wait at once
-            Wakeup.FollowOutput(true);
-            this._output.DriveEpoch();
-            this._output.ReportApplied();
-            this.ProgressPendingControls(clock.Now());
-            this.Reclaim();
-            if (this._stream.TryFlush(this._output.Producer) is { } flushError)
-                throw ClientException.Playback(flushError.ToString());
-            this.TryFinishStream();
-            while (!this._stopping && this._link.Control.Next(false) is { } frame)
+            while (!this._stopping)
             {
-                lastRx = Stopwatch.GetTimestamp();
-                this.Receive(frame, clock.Now());
-            }
-            while (!this._stopping && this.PushAudio(ref acceptedUnits, ref lastRx))
-            {
-            }
-            if (this._stopping)
-                break;
-
-            if (Stopwatch.GetElapsedTime(lastRx) >= this._link.Timeout)
-                throw ClientException.Network("middleware heartbeat timeout");
-            if (Stopwatch.GetElapsedTime(lastHeartbeat) >= this._link.Heartbeat)
-            {
-                this._link.Control.Send(new ControlMessage.Heartbeat
+                if (Shutdown.Stopping)
+                    throw ClientException.Shutdown();
+                // Followed from before the turn: an event of the output during it ends the wait at once
+                Wakeup.FollowOutput(true);
+                this._output.DriveEpoch();
+                this._output.ReportApplied();
+                this.ProgressPendingControls(clock.Now());
+                this.Reclaim();
+                if (this._stream.TryFlush(this._output.Producer) is { } flushError)
+                    throw ClientException.Playback(flushError.ToString());
+                this.TryFinishStream();
+                while (!this._stopping && this._link.Control.Next(false) is { } frame)
                 {
-                    Session = this._session, Nonce = (ulong)Stopwatch.GetElapsedTime(lastHeartbeat).Ticks * 100,
-                });
-                lastHeartbeat = Stopwatch.GetTimestamp();
+                    lastRx = Stopwatch.GetTimestamp();
+                    this.Receive(frame, clock.Now());
+                }
+                while (!this._stopping && this.PushAudio(ref acceptedUnits, ref lastRx))
+                {
+                }
+                if (this._stopping)
+                    break;
+
+                if (Stopwatch.GetElapsedTime(lastRx) >= this._link.Timeout)
+                    throw ClientException.Network("middleware heartbeat timeout");
+                if (Stopwatch.GetElapsedTime(lastHeartbeat) >= this._link.Heartbeat)
+                {
+                    this._link.Control.Send(new ControlMessage.Heartbeat
+                    {
+                        Session = this._session, Nonce = (ulong)Stopwatch.GetElapsedTime(lastHeartbeat).Ticks * 100,
+                    });
+                    lastHeartbeat = Stopwatch.GetTimestamp();
+                }
+                if (!endedSent && this._flow.IsFinished && this._stream.Finished
+                    && this._output.LogicalOutputDrained(this._playback, acceptedUnits - Math.Min(acceptedUnits, this._stream.DroppedUnits))
+                    && this._output.EnginePositionProjection(this._startPosition, this._playback) is { } projection)
+                {
+                    this._playbackState = PlaybackState.Ended;
+                    this.ReportPlayback(acceptedUnits, projection);
+                    endedSent = true;
+                }
+                this.ReportPlayback(acceptedUnits, null);
+                this._client.Journal.Send(this._link.Control, this._session);
+                this.Wait(acceptedUnits, Math.Min(lastHeartbeat + Link.Ticks(this._link.Heartbeat), lastRx + Link.Ticks(this._link.Timeout)));
             }
-            if (!endedSent && this._flow.IsFinished && this._stream.Finished
-                && this._output.LogicalOutputDrained(this._playback, acceptedUnits - Math.Min(acceptedUnits, this._stream.DroppedUnits))
-                && this._output.EnginePositionProjection(this._startPosition, this._playback) is { } projection)
-            {
-                this._playbackState = PlaybackState.Ended;
-                this.ReportPlayback(acceptedUnits, projection);
-                endedSent = true;
-            }
-            this.ReportPlayback(acceptedUnits, null);
-            this._client.Journal.Send(this._link.Control, this._session);
-            this.Wait(acceptedUnits, Math.Min(lastHeartbeat + Link.Ticks(this._link.Heartbeat), lastRx + Link.Ticks(this._link.Timeout)));
+        }
+        finally
+        {
+            // The frames of a later epoch dropped so far are counted once, however the epoch ends
+            this._early.Report();
         }
 
-        this._early.Report();
         // The timed controls still open are superseded by the end of the epoch, each once
         superseded = new List<TimedControl>(3);
         foreach (TimedControl? timed in (ReadOnlySpan<TimedControl?>)[this._action?.Supersedes, this._action?.Timed, this._activeTimed])
