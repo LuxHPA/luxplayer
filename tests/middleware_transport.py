@@ -128,6 +128,8 @@ class Listener:
         return lane
 
     def close(self) -> None:
+        while not self._lanes.empty():
+            self._lanes.get().close()
         self._server.shutdown()
         self._thread.join(timeout=5)
 
@@ -179,6 +181,8 @@ def read_control(sock: Lane, expected: str | None = None) -> dict[str, object]:
         message = json.loads(body.decode())
         if message["type"] == "heartbeat":
             sock.sendall(control(message))
+            continue
+        if message["type"] == "log_lines":
             continue
         if expected is not None:
             assert message["type"] == expected, message
@@ -381,9 +385,12 @@ def handshake(
                 "type": "welcome",
                 "session": session,
                 "audio_token": token,
-                "heartbeat_interval_ms": 250,
+                "heartbeat_interval_ms": 2_000,
                 "timeout_ms": 30_000,
                 "protocol_version": PROTOCOL_VERSION,
+                "resume_token": "AAAAAAAAAAAAAAAAAAAAAA",
+                "grace_ms": 60_000,
+                "resumed": False,
             }
         )
     )
