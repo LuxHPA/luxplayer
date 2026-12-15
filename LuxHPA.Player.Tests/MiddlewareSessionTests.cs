@@ -267,6 +267,46 @@ public sealed class MiddlewareSessionTests
     }
 
     /// <summary>
+    /// A link lost while a block waits for room in the full pool resumes at once, asking for the blocks after it; the
+    /// block left on the lost lane still plays
+    /// </summary>
+    [Fact]
+    public void ALinkLostWithAFullPoolResumesAtOnce()
+    {
+        using FakeServer server = FakeServer.Start("middleware-full", "--rates", "48000", "-b", ":256");
+        ulong window;
+        ulong blocks;
+        long lost;
+        SessionResume resume;
+        ControlMessage.PlaybackStatus ended;
+
+        server.Handshake();
+        server.PrepareEpoch(2, Pcm(48_000), out window);
+        server.SetVolume(2, UnityGain);
+        blocks = window / BlockBytes;
+        for (ulong block = 0; block < blocks; block++)
+            server.SendAudio(2, block, block * BlockUnits);
+        // Two turns of the player: the second comes after the first pushed what the audio lane held
+        server.Send(new ControlMessage.Heartbeat { Session = s_session, Nonce = 1 });
+        server.ExpectEcho(1);
+        server.Send(new ControlMessage.Heartbeat { Session = s_session, Nonce = 2 });
+        server.ExpectEcho(2);
+
+        server.Disconnect();
+        lost = Stopwatch.GetTimestamp();
+        resume = Assert.IsType<SessionResume>(server.AcceptHello().Resume);
+        Assert.True(Stopwatch.GetElapsedTime(lost) < TimeSpan.FromSeconds(1));
+        Assert.Equal(new WireU64(blocks), resume.NextSequence);
+        server.Open(true);
+        Assert.Equal(new WireU64(2), server.Expect<ControlMessage.Prepared>().Epoch);
+        server.Send(new ControlMessage.EndOfStream { Session = s_session, Epoch = 2, NextSequence = blocks, EndPosition = blocks * BlockUnits });
+        server.Send(new ControlMessage.Start { Session = s_session, Epoch = 2 });
+        ended = server.ExpectStatus(PlaybackState.Ended);
+        Assert.Equal(new WireU64(blocks * BlockUnits), ended.Position);
+        Assert.Equal(new WireU64(blocks * BlockBytes), ended.TotalConsumedBytes);
+    }
+
+    /// <summary>
     /// A server silent for two heartbeats has lost the link: the player resumes the session
     /// </summary>
     [Fact]

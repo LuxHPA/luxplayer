@@ -183,6 +183,9 @@ internal sealed class Connection : IDisposable
     /// <summary>1 when data arrived while <see cref="_wakes"/> was off, until the next <see cref="Wakes"/> on</summary>
     private int _missed;
 
+    /// <summary>When data last arrived, or the lane opened, as a <see cref="Stopwatch"/> timestamp</summary>
+    private long _lastReceived = Stopwatch.GetTimestamp();
+
     #endregion
 
     #region Constructor
@@ -408,6 +411,7 @@ internal sealed class Connection : IDisposable
                 if (received == 0)
                     break;
                 this._pipe.Writer.Advance(received);
+                Volatile.Write(ref this._lastReceived, Stopwatch.GetTimestamp());
                 // The flush hands the data to the reader at once, and completes only when the reader leaves the pipe
                 // below its pause threshold: the wake goes before the wait, so the reader takes what filled the pipe
                 flushing = this._pipe.Writer.FlushAsync();
@@ -463,6 +467,11 @@ internal sealed class Connection : IDisposable
         {
             throw ClientException.Network($"middleware connection closed while writing: {error.Message}");
         }
+        catch (NotSupportedException error)
+        {
+            // The stream takes no write once the server closed the WebSocket
+            throw ClientException.Network($"middleware connection closed while writing: {error.Message}");
+        }
     }
 
     /// <summary>
@@ -483,6 +492,10 @@ internal sealed class Connection : IDisposable
 
     /// <summary>Whether the last write had to wait for the network to take it</summary>
     public bool Congested { get; private set; }
+
+    /// <summary>When data last arrived, or the lane opened, as a <see cref="Stopwatch"/> timestamp: the server is
+    /// heard as it sends, however busy the reader is</summary>
+    public long LastReceived => Volatile.Read(ref this._lastReceived);
 
     /// <summary>
     /// Whether what arrives wakes the control loop. Turned on, it wakes the loop once if data arrived while it was off

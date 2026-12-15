@@ -312,8 +312,8 @@ internal sealed class Epoch
     }
 
     /// <summary>
-    /// What the player holds of the epoch, for the <c>Hello</c> that resumes its session: the next block it takes and
-    /// the credit it granted
+    /// What the player holds of the epoch, for the <c>Hello</c> that resumes its session: the next block it takes, after
+    /// the one waiting for room, and the credit it granted
     /// </summary>
     /// <param name="token">The token of the session</param>
     /// <returns>The figures of the resume</returns>
@@ -321,7 +321,8 @@ internal sealed class Epoch
     {
         return new SessionResume
         {
-            Token = token, Epoch = this._epoch, NextSequence = this._flow.NextSequence, TotalGrantedBytes = this._flow.TotalGranted,
+            Token = token, Epoch = this._epoch, NextSequence = this._flow.NextSequence.Value + (this._parked ? 1UL : 0UL),
+            TotalGrantedBytes = this._flow.TotalGranted,
         };
     }
 

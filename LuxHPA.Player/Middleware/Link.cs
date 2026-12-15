@@ -100,9 +100,6 @@ internal sealed class Link : IDisposable
     /// <summary>The audio of a later epoch that comes before its Prepare</summary>
     private readonly EarlyFrames _early = new EarlyFrames();
 
-    /// <summary>When the server last sent, as a <see cref="Stopwatch"/> timestamp</summary>
-    private long _lastRx = Stopwatch.GetTimestamp();
-
     /// <summary>When the last heartbeat went, as a <see cref="Stopwatch"/> timestamp</summary>
     private long _lastHeartbeat = Stopwatch.GetTimestamp();
 
@@ -149,7 +146,7 @@ internal sealed class Link : IDisposable
         {
             if (Client.TakeReconnect())
                 this.Lose("reconnection requested");
-            else if (Stopwatch.GetElapsedTime(this._lastRx) >= 2 * this._heartbeat)
+            else if (Client.Passed(this.Deadline))
                 this.Lose("middleware heartbeat timeout");
             return;
         }
@@ -161,11 +158,8 @@ internal sealed class Link : IDisposable
         }
         if (this._attempt is null)
         {
-            // The figures of the resume wait for the block the lost audio lane lent to the epoch
-            if (!Client.Passed(this._retryAt) || this._open?.Parked == true)
+            if (!Client.Passed(this._retryAt))
                 return;
-            this._retired?.Dispose();
-            this._retired = null;
             SessionResume resume = this._open?.Figures(this._token)
                                    ?? new SessionResume { Token = this._token, Epoch = null, NextSequence = 0UL, TotalGrantedBytes = 0UL };
             CancellationTokenSource abandon = new CancellationTokenSource();
@@ -199,7 +193,6 @@ internal sealed class Link : IDisposable
         this._control = lanes[0];
         this._audio = lanes[1];
         this._up = true;
-        this._lastRx = Stopwatch.GetTimestamp();
         this.Generation++;
         Log.Write(LogComponent.Middleware, LogLevel.Info,
             $"session {this._session} resumed after {(long)Stopwatch.GetElapsedTime(this._lostAt).TotalMilliseconds} ms");
@@ -265,10 +258,15 @@ internal sealed class Link : IDisposable
 
     /// <summary>
     /// The next frame of the audio lane, null when it holds none or the link is down. An audio block borrows the lane
-    /// until the next call
+    /// until the next call, which also lets go of a lost lane whose block was pushed
     /// </summary>
     /// <returns>The frame</returns>
-    public DecodedFrame? NextAudio() => this.Next(this._audio);
+    public DecodedFrame? NextAudio()
+    {
+        this._retired?.Dispose();
+        this._retired = null;
+        return this.Next(this._audio);
+    }
 
     /// <summary>
     /// Holds <paramref name="epoch"/> as the one that plays, null once it ends
@@ -352,7 +350,6 @@ internal sealed class Link : IDisposable
             Log.Write(LogComponent.Middleware, LogLevel.Info, $"epoch {epoch.Value} finished");
         }
         this._lastEpoch = epoch.Value;
-        this._lastRx = Stopwatch.GetTimestamp();
     }
 
     /// <summary>
@@ -371,7 +368,6 @@ internal sealed class Link : IDisposable
             Session = this._session, Epoch = epoch, Code = ErrorCode.DeviceOpenFailed, Message = error.Message,
         });
         this._lastEpoch = epoch.Value;
-        this._lastRx = Stopwatch.GetTimestamp();
     }
 
     /// <summary>
@@ -539,7 +535,7 @@ internal sealed class Link : IDisposable
 
     /// <summary>
     /// Suspends the link: both lanes are given up at once, and the first attempt to resume starts at the next turn.
-    /// The audio lane stays readable while the epoch pushes the block it lent
+    /// The audio lane stays readable until the epoch pushed the block it lent: the resume asks for the blocks after it
     /// </summary>
     /// <param name="reason">Why the link was lost</param>
     private void Lose(string reason)
@@ -552,7 +548,8 @@ internal sealed class Link : IDisposable
         this._control.Abort();
         this._audio.Abort();
         this._control.Dispose();
-        if (this._open?.Parked == true)
+        // A lane lost before the block of an earlier one was pushed lends nothing
+        if (this._open?.Parked == true && this._retired is null)
             this._retired = this._audio;
         else
             this._audio.Dispose();
@@ -570,10 +567,7 @@ internal sealed class Link : IDisposable
             return null;
         try
         {
-            if (lane.Next(false) is not { } frame)
-                return null;
-            this._lastRx = Stopwatch.GetTimestamp();
-            return frame;
+            return lane.Next(false);
         }
         catch (ClientException failed) when (failed.Kind == ClientErrorKind.Network)
         {
@@ -705,16 +699,16 @@ internal sealed class Link : IDisposable
     public int Generation { get; private set; }
 
     /// <summary>
-    /// The <see cref="Stopwatch"/> timestamp the link needs a turn at: when the server has been silent for two
-    /// heartbeats, or the next attempt to resume is due
+    /// The <see cref="Stopwatch"/> timestamp the link needs a turn at: when the server will have been silent on both
+    /// lanes for two heartbeats, or the next attempt to resume is due
     /// </summary>
     public long Deadline
     {
         get
         {
             if (this._up)
-                return this._lastRx + Ticks(2 * this._heartbeat);
-            return this._attempt is null && this._open?.Parked != true ? this._retryAt : long.MaxValue;
+                return Math.Max(this._control.LastReceived, this._audio.LastReceived) + Ticks(2 * this._heartbeat);
+            return this._attempt is null ? this._retryAt : long.MaxValue;
         }
     }
 
