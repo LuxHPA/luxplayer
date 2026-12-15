@@ -221,18 +221,20 @@ public sealed class CliTests
     }
 
     /// <summary>
-    /// The log levels apply in argument order, and an unknown level or component is refused
+    /// The log levels default to info, apply in argument order, and an unknown level or component is refused
     /// </summary>
     [Fact]
     public void LogLevelsApplyInOrderAndRefuseUnknownLevelsAndComponents()
     {
-        AppConfig config = ParsedConfig("-d", "all=debug", "-d", "output=sdebug", "-d", "middleware=warn");
+        AppConfig config = ParsedConfig("-d", "all=debug", "-d", "output=error", "-d", "middleware=warn");
         Assert.Equal(LogLevel.Warn, config.Logs[LogComponent.Middleware]);
-        Assert.Equal(LogLevel.Sdebug, config.Logs[LogComponent.Output]);
-        Assert.Equal(LogLevel.Info, ParsedConfig("-d", "middleware=info").Logs[LogComponent.Middleware]);
+        Assert.Equal(LogLevel.Error, config.Logs[LogComponent.Output]);
+        Assert.Equal(LogLevel.Info, ParsedConfig().Logs[LogComponent.Middleware]);
+        Assert.Equal(LogLevel.Info, ParsedConfig().Logs[LogComponent.Output]);
         AssertParseError("log requires COMPONENT=LEVEL", "-d", "debug");
-        AssertParseError("-d level must be warn, info, debug or sdebug", [.. s_server, "-d", "middleware=loud"]);
-        AssertParseError("-d level must be warn, info, debug or sdebug", [.. s_server, "-d", "all="]);
+        AssertParseError("-d level must be error, warn, info or debug", [.. s_server, "-d", "middleware=loud"]);
+        AssertParseError("-d level must be error, warn, info or debug", [.. s_server, "-d", "all="]);
+        AssertParseError("-d level must be error, warn, info or debug", [.. s_server, "-d", "all=sdebug"]);
         AssertParseError("-d log must be all, output or middleware", [.. s_server, "-d", "stream=info"]);
         AssertRejected("-d", "stream=info");
     }

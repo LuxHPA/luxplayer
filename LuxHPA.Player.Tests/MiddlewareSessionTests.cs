@@ -58,7 +58,7 @@ public sealed class MiddlewareSessionTests
 
     /// <summary>
     /// A session plays an epoch to its end, keeps the output for the next epoch of the same format, reopens it for
-    /// another rate, refuses the epochs it cannot play, Opus among them since the command line does not decode it, answers the log requests between epochs, and when it reconnects
+    /// another rate, refuses the epochs it cannot play, Opus among them since the command line does not decode it, sends its log lines unasked and takes a log level at once, and when it reconnects
     /// retries a duplicate player ID, which the server still holds after a broken connection, and ends with any other
     /// refusal
     /// </summary>
@@ -71,7 +71,6 @@ public sealed class MiddlewareSessionTests
         ControlMessage.PrepareFailed failed;
         ControlMessage.PlaybackStatus ended;
         ControlMessage.Stopped stopped;
-        ControlMessage.LogLines lines;
         ControlMessage.Heartbeat beat;
         ControlMessage.Hello again;
 
@@ -83,13 +82,10 @@ public sealed class MiddlewareSessionTests
         Assert.DoesNotContain(hello.Capabilities.Formats.AsSpan().ToArray(), format => format is AudioFormat.Opus);
         Assert.Null(hello.Info.Device.Capabilities);
 
-        // Between epochs: the log, the level of the log and the heartbeat
-        server.Send(new ControlMessage.LogRequest { Session = s_session, RequestId = 7, AfterSequence = 0, MaxLines = 32 });
-        lines = server.Expect<ControlMessage.LogLines>();
-        Assert.Equal(new WireU64(7), lines.RequestId);
-        Assert.Contains(lines.Lines.AsSpan().ToArray(), line => line.Message.Contains("ready on"));
-        server.Send(new ControlMessage.SetLogLevel { Session = s_session, RequestId = 8, Level = LogLevel.Info });
-        Assert.Equal(LogLevel.Info, server.Expect<ControlMessage.LogLevelApplied>().Level);
+        // Between epochs: the lines the player logs come unasked, the level of the log applies at once, and the heartbeat
+        Assert.Equal(LogLevel.Info, server.ExpectLog(line => line.Message.Contains("ready on")).Level);
+        server.Send(new ControlMessage.SetLogLevel { Session = s_session, RequestId = 8, Level = LogLevel.Debug });
+        Assert.Equal(LogLevel.Debug, server.Expect<ControlMessage.LogLevelApplied>().Level);
         server.Send(new ControlMessage.Heartbeat { Session = s_session, Nonce = 99 });
         beat = server.ExpectEcho(99);
         Assert.Equal(new WireU64(99), beat.Nonce);
@@ -126,6 +122,7 @@ public sealed class MiddlewareSessionTests
         stopped = server.Expect<ControlMessage.Stopped>();
         Assert.Equal(new WireU64(2), stopped.Epoch);
         Assert.Equal(new WireU64(4 * BlockUnits), stopped.Position);
+        Assert.Equal("middleware", server.ExpectLog(line => line.Level == LogLevel.Debug && line.Message == "start of epoch 2").Component);
 
         // The output stays open for an epoch of the same format, and a Flush ends it
         server.PrepareEpoch(3, Pcm(48_000));
@@ -600,6 +597,9 @@ public sealed class MiddlewareSessionTests
         /// <summary>The <see cref="Stopwatch"/> timestamp the message expected must come by</summary>
         private long _deadline;
 
+        /// <summary>The log lines the player sent and no <see cref="ExpectLog"/> has passed, the oldest first</summary>
+        private readonly List<LogLine> _logs = new List<LogLine>();
+
         #endregion
 
         #region Constructor
@@ -786,6 +786,41 @@ public sealed class MiddlewareSessionTests
         }
 
         /// <summary>
+        /// The first log line the player sent that <paramref name="match"/> takes, past the lines an earlier call
+        /// took, read while the player is between epochs: the heartbeats are answered, the statuses, the credits and
+        /// the clock statuses skipped
+        /// </summary>
+        /// <param name="match">What the line must be</param>
+        /// <returns>The line</returns>
+        public LogLine ExpectLog(Predicate<LogLine> match)
+        {
+            this._deadline = Stopwatch.GetTimestamp() + 10 * Stopwatch.Frequency;
+            while (true)
+            {
+                int found = this._logs.FindIndex(match);
+                ControlMessage message;
+
+                if (found >= 0)
+                {
+                    LogLine line = this._logs[found];
+
+                    this._logs.RemoveRange(0, found + 1);
+                    return line;
+                }
+                message = this.Receive();
+                if (message is ControlMessage.Heartbeat beat)
+                {
+                    this.Send(beat);
+                    continue;
+                }
+                if (message is ControlMessage.LogLines || message is ControlMessage.PlaybackStatus || message is ControlMessage.Credit
+                    || message is ControlMessage.ClockStatus)
+                    continue;
+                Assert.Fail($"{message} came while a log line was expected");
+            }
+        }
+
+        /// <summary>
         /// The echo of the heartbeat <paramref name="nonce"/>, skipping the statuses, the credits, the clock statuses
         /// and the heartbeats of the player
         /// </summary>
@@ -961,12 +996,32 @@ public sealed class MiddlewareSessionTests
         /// <returns>The message</returns>
         private ControlMessage Read()
         {
+            while (true)
+            {
+                ControlMessage message = this.Receive();
+
+                if (message is not ControlMessage.LogLines)
+                    return message;
+            }
+        }
+
+        /// <summary>
+        /// The next message of the control lane; the lines of a <c>LogLines</c> are kept for <see cref="ExpectLog"/>
+        /// </summary>
+        /// <returns>The message</returns>
+        private ControlMessage Receive()
+        {
             DecodedFrame frame;
 
             Assert.True(Stopwatch.GetTimestamp() < this._deadline, "the expected message did not come within 10 s");
             frame = this._control!.Read();
 
             Assert.Equal(FrameKind.Control, frame.Kind);
+            if (frame.Control is ControlMessage.LogLines lines)
+            {
+                Assert.Equal(s_session, lines.Session);
+                this._logs.AddRange(lines.Lines.AsSpan().ToArray());
+            }
             return frame.Control!;
         }
 

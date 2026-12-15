@@ -1,5 +1,6 @@
 using LuxHPA.Output;
 using LuxHPA.Player.App;
+using LuxHPA.Player.Diagnostics;
 
 namespace LuxHPA.Player.Outputs;
 
@@ -226,11 +227,21 @@ internal sealed class NativeDevice : IOutputDevice
         output = null;
         try
         {
-            output = new NativeAudioOutput(NativeOutput.Open(this._config, request));
+            LuxHPA.Output.Output native = NativeOutput.Open(this._config, request);
+            OpenedOutput opened = native.Opened;
+
+            output = new NativeAudioOutput(native);
+            Log.Write(LogComponent.Output, LogLevel.Info,
+                $"output {opened.Id} opened: {this._config.Backend} {this._config.Device ?? "default"}, " +
+                $"{(opened.Kind == SampleKind.Pcm ? ((PcmFormat)opened.Format).ToString() : ((DsdFormat)opened.Format).ToString())} at {request.Rate} Hz, " +
+                $"buffer {opened.BufferFrames} frames, period {opened.PeriodFrames} frames, {opened.Access}, " +
+                $"hardware rate {opened.PhysicalRate} Hz, hardware volume {opened.HardwareVolume}");
             return null;
         }
         catch (OutputException e)
         {
+            Log.Write(LogComponent.Output, LogLevel.Debug,
+                $"output {this._config.Backend} {this._config.Device ?? "default"} not opened for {request.Kind} {request.Format} at {request.Rate} Hz: {e.Message}");
             return OutputFailure.From(e);
         }
     }
@@ -358,7 +369,11 @@ internal sealed class NativeAudioOutput : IAudioOutput
     }
 
     /// <inheritdoc/>
-    public void Dispose() => this._output.Dispose();
+    public void Dispose()
+    {
+        this._output.Dispose();
+        Log.Write(LogComponent.Output, LogLevel.Info, $"output {this._output.Opened.Id} closed");
+    }
 
     #endregion
 

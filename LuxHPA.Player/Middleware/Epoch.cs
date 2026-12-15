@@ -251,6 +251,7 @@ internal sealed class Epoch
                 endedSent = true;
             }
             this.ReportPlayback(acceptedUnits, null);
+            this._client.Journal.Send(this._link.Control, this._session);
             this.Wait(acceptedUnits, Math.Min(lastHeartbeat + Link.Ticks(this._link.Heartbeat), lastRx + Link.Ticks(this._link.Timeout)));
         }
 
@@ -307,8 +308,8 @@ internal sealed class Epoch
     #region Private methods
 
     /// <summary>
-    /// Takes a control the server sent: answered from the journal, or reduced on the epoch. An audio block on the
-    /// control lane is dropped
+    /// Takes a control the server sent: the log level is answered by the journal, the rest reduced on the epoch. An
+    /// audio block on the control lane is dropped
     /// </summary>
     /// <param name="frame">The frame received</param>
     /// <param name="sampledAt">When the turn sampled the clock</param>
@@ -682,13 +683,16 @@ internal sealed class Epoch
         switch (message)
         {
             case ControlMessage.Start start when start.Session == this._session:
+                Log.Write(LogComponent.Middleware, LogLevel.Debug, $"start of epoch {this._epoch.Value}");
                 this.Resume();
                 break;
             case ControlMessage.Resume resume when resume.Session == this._session:
+                Log.Write(LogComponent.Middleware, LogLevel.Debug, $"resume of epoch {this._epoch.Value}");
                 this.Resume();
                 break;
             case ControlMessage.Pause pause when pause.Session == this._session:
             {
+                Log.Write(LogComponent.Middleware, LogLevel.Debug, $"pause of epoch {this._epoch.Value}");
                 this.Wake();
                 this._client.Config.EmbedderRemote?.SetPlayback(RemotePlayback.Paused);
                 this._startPending = false;
@@ -698,14 +702,20 @@ internal sealed class Epoch
                 break;
             }
             case ControlMessage.PauseFor timed when timed.Session == this._session:
+                Log.Write(LogComponent.Middleware, LogLevel.Debug,
+                    $"pause of epoch {this._epoch.Value} for {timed.DurationMs} ms, command {timed.CommandId.Value}");
                 this.Wake();
                 this.QueueTimed(timed.CommandId, timed.DurationMs, TimedKind.PauseFor);
                 break;
             case ControlMessage.Skip timed when timed.Session == this._session:
+                Log.Write(LogComponent.Middleware, LogLevel.Debug,
+                    $"skip of {timed.DurationMs} ms in epoch {this._epoch.Value}, command {timed.CommandId.Value}");
                 this.Wake();
                 this.QueueTimed(timed.CommandId, timed.DurationMs, TimedKind.Skip);
                 break;
             case ControlMessage.ResumeAt timed when timed.Session == this._session:
+                Log.Write(LogComponent.Middleware, LogLevel.Debug,
+                    $"resume of epoch {this._epoch.Value} at jiffies {timed.DeadlineJiffies}, command {timed.CommandId.Value}");
                 this.Wake();
                 this.ScheduleResume(timed, sampledAt);
                 break;
@@ -719,10 +729,12 @@ internal sealed class Epoch
                 this.QueueVolume(level);
                 break;
             case ControlMessage.Stop stop when stop.Session == this._session:
+                Log.Write(LogComponent.Middleware, LogLevel.Debug, $"stop of epoch {this._epoch.Value}");
                 this._client.Config.EmbedderRemote?.SetPlayback(RemotePlayback.Stopped);
                 this._stopping = true;
                 break;
             case ControlMessage.Flush flush when flush.Session == this._session:
+                Log.Write(LogComponent.Middleware, LogLevel.Debug, $"flush of epoch {this._epoch.Value}");
                 this._stopping = true;
                 this._flushed = true;
                 break;

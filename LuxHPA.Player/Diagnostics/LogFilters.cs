@@ -19,7 +19,7 @@ public enum LogComponent
 }
 
 /// <summary>
-/// The <c>-d</c> levels, one per component; warn by default
+/// The <c>-d</c> levels, one per component; info by default
 /// </summary>
 public sealed class LogFilters
 {
@@ -29,6 +29,18 @@ public sealed class LogFilters
     /// The level of each component, indexed by <see cref="LogComponent"/>
     /// </summary>
     private readonly LogLevel[] _levels = new LogLevel[Enum.GetValues<LogComponent>().Length];
+
+    #endregion
+
+    #region Constructor
+
+    /// <summary>
+    /// Every component at <see cref="LogLevel.Info"/>
+    /// </summary>
+    public LogFilters()
+    {
+        Array.Fill(this._levels, LogLevel.Info);
+    }
 
     #endregion
 
@@ -48,11 +60,11 @@ public sealed class LogFilters
         string component = value.Substring(0, equals);
         LogLevel level = value.Substring(equals + 1) switch
         {
+            "error" => LogLevel.Error,
             "warn" => LogLevel.Warn,
             "info" => LogLevel.Info,
             "debug" => LogLevel.Debug,
-            "sdebug" => LogLevel.Sdebug,
-            _ => throw new PlayerException("-d level must be warn, info, debug or sdebug"),
+            _ => throw new PlayerException("-d level must be error, warn, info or debug"),
         };
         if (component == "all")
         {

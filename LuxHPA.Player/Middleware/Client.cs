@@ -148,7 +148,7 @@ internal sealed class Client
     /// </summary>
     /// <param name="config">The configuration of the player</param>
     /// <param name="clock">The clock of the player</param>
-    /// <param name="journal">The log lines kept for the server</param>
+    /// <param name="journal">The log lines on their way to the server</param>
     /// <param name="declared">What the player declares in <c>Hello</c></param>
     private Client(AppConfig config, IClockPort clock, Journal journal, Declared declared)
     {
@@ -209,8 +209,6 @@ internal sealed class Client
         Action<FollowedVolume>? deviceVolumeChanged;
         Journal journal;
 
-        // Opened before the log, so that the server also gets the startup lines
-        Journal.Open();
         services = new Services(config.Logs, sink);
         // Started first, so that the log drains while the device is read
         servicesThread = new Thread(() =>
@@ -250,7 +248,6 @@ internal sealed class Client
             servicesThread.Join();
             // The embedder's callback is not held past the run
             NativeEvents.DeviceVolumeChanged = null;
-            Journal.Close();
         }
         if (crashed is { } crash)
             throw new PlayerException($"services worker failed: {crash.Message}");
@@ -658,7 +655,7 @@ internal sealed class Client
     /// </summary>
     /// <param name="config">The configuration of the player</param>
     /// <param name="clock">The clock of the player</param>
-    /// <param name="journal">The log lines kept for the server</param>
+    /// <param name="journal">The log lines on their way to the server</param>
     /// <returns>The client</returns>
     private static Client Start(AppConfig config, MonotonicClock clock, Journal journal)
     {
@@ -794,9 +791,15 @@ internal sealed class Client
                 long retry;
 
                 if (ended.Kind == ClientErrorKind.Shutdown)
+                {
+                    Log.Write(LogComponent.Middleware, LogLevel.Info, $"middleware client stopped: shutdown");
                     return;
+                }
                 if (ended.Kind == ClientErrorKind.Rejected && ended.Rejection != RejectCode.DuplicatePlayerId)
+                {
+                    Log.Write(LogComponent.Middleware, LogLevel.Error, $"middleware client stopped: {ended.Message}");
                     throw new PlayerException(ended.Message) { Rejection = ended.Rejection, SessionRefused = ended.SessionRefused };
+                }
                 this.Config.EmbedderRemote?.Reset(false);
                 Log.Write(LogComponent.Middleware, LogLevel.Warn,
                     $"middleware session ended: {ended.Message}; reconnecting in {(long)this._backoff.TotalMilliseconds} ms");
@@ -804,7 +807,10 @@ internal sealed class Client
                 while (!Passed(retry) && !Shutdown.Stopping)
                     Wakeup.Wait(Stopwatch.GetElapsedTime(Stopwatch.GetTimestamp(), retry));
                 if (Shutdown.Stopping)
+                {
+                    Log.Write(LogComponent.Middleware, LogLevel.Info, $"middleware client stopped: shutdown");
                     return;
+                }
                 this._backoff = this._backoff * 2 < s_reconnectMax ? this._backoff * 2 : s_reconnectMax;
             }
         }
@@ -821,6 +827,7 @@ internal sealed class Client
     {
         // The credit window of an epoch, the pool or the Opus queue with one block more, bounded by the output budget
         ulong window = Math.Max(this.Config.OutputBytes, OpusStream.QUEUE_BYTES) + RawStream.BlockBytes;
+        Log.Write(LogComponent.Middleware, LogLevel.Debug, $"connecting to {address}");
         using Connection control = Connection.Connect(address, "control", window, this.Config.Cookie, this.Config.CertificateCheck);
         ControlMessage.Welcome welcome = this.Greet(control, playerId, name);
         SessionId session = welcome.Session;
@@ -1110,7 +1117,7 @@ internal sealed class Client
     public IClockPort Clock { get; }
 
     /// <summary>
-    /// The log lines kept for the server
+    /// The log lines on their way to the server
     /// </summary>
     public Journal Journal { get; }
 

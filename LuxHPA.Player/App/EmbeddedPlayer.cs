@@ -161,7 +161,9 @@ public sealed class EmbeddedPlayer : IDisposable
         }
         catch (Exception error)
         {
-            this._failure = error is PlayerException || error is OutputException ? error.Message : "the player panicked";
+            this._failure = error is PlayerException || error is OutputException
+                ? error.Message
+                : $"the player panicked: {error.GetType().Name}: {error.Message}";
             this._rejection = (error as PlayerException)?.Rejection;
             this._sessionRefused = (error as PlayerException)?.SessionRefused == true;
         }

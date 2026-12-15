@@ -90,8 +90,8 @@ public static class Usage
         AppendOption(usage, "-C, --idle-seconds <timeout>",
             "Close output device when idle after timeout seconds, default is to keep it open while player is 'on'");
         AppendOption(usage, "-d, --log <log>=<level>",
-            "Set logging level, logs: all|output|middleware, level: warn|info|debug|sdebug " +
-            "(default warn); repeatable");
+            "Set logging level, logs: all|output|middleware, level: error|warn|info|debug " +
+            "(default info); repeatable");
         AppendOption(usage, "-f, --log-file <logfile>",
             "Write debug to logfile: stderr is appended to it; if it does not open, the log stays on stderr");
         AppendOption(usage, "-n, --name <name>", "Set the player name (cut to 64 bytes, no control characters)");

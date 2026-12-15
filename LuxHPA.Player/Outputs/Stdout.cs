@@ -332,9 +332,10 @@ internal sealed partial class StdoutWriter : IStdoutWriter, IDisposable
             {
                 _ = NativeOutput.SetNonBlocking(this._descriptor, false);
             }
-            catch (OutputException)
+            catch (OutputException error)
             {
                 // A descriptor that cannot be restored is closed as it is
+                Log.Write(LogComponent.Output, LogLevel.Warn, $"stdout not made blocking again: {error.Message}");
             }
         }
         _ = Close(this._descriptor);

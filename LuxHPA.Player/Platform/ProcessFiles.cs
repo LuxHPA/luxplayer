@@ -256,7 +256,8 @@ internal static partial class ProcessFiles
             {
                 if (!(e is IOException || e is UnauthorizedAccessException))
                     throw;
-                // The file stays: the process ends anyway
+                // The file stays: the process ends anyway, after its log
+                Console.Error.Write($"error removing PID file {this._path}: {e.Message}\n");
             }
         }
 

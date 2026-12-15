@@ -170,8 +170,8 @@ internal sealed class Link
     /// <summary>
     /// A pass with nothing received: the connection breaks when the server stayed silent past its timeout. Between
     /// epochs the -V control is followed here: the server takes its level as the volume of the player, stopped as
-    /// while playing. The levels and the buttons of the application go out, the heartbeat goes when due, and the pass
-    /// waits for the server, the application or the next deadline
+    /// while playing. The levels and the buttons of the application go out, the heartbeat goes when due, then the log
+    /// lines, and the pass waits for the server, the application or the next deadline
     /// </summary>
     private void Idle()
     {
@@ -203,6 +203,7 @@ internal sealed class Link
             });
             this._lastHeartbeat = Stopwatch.GetTimestamp();
         }
+        this._client.Journal.Send(this._control, this._session);
         // Between epochs nothing in the output needs following at once: the server, the application and the timeouts
         // wake the wait
         Wakeup.FollowOutput(false);
@@ -210,7 +211,7 @@ internal sealed class Link
     }
 
     /// <summary>
-    /// Answers a control message between epochs: the Stop or Flush of the failed epoch, the requests of the journal,
+    /// Answers a control message between epochs: the Stop or Flush of the failed epoch, the log level,
     /// a heartbeat and the return of the volume. What belongs to an epoch that ended is dropped
     /// </summary>
     /// <param name="message">The control message</param>
@@ -285,7 +286,8 @@ internal sealed class Link
             this._lastEpoch = prepare.Epoch.Value;
             return null;
         }
-        Log.Write(LogComponent.Middleware, LogLevel.Info, $"preparing epoch {prepare.Epoch.Value} at {prepare.StartPosition.Value} for {prepare.Format}");
+        Log.Write(LogComponent.Middleware, LogLevel.Info,
+            $"new track: epoch {prepare.Epoch.Value}, {prepare.Format}, from position {prepare.StartPosition.Value}, latency {prepare.LatencyUnits.Value} units");
         return prepare;
     }
 

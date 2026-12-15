@@ -4,6 +4,7 @@ using LuxHPA.Player.Outputs;
 using LuxHPA.Protocol;
 using LuxHPA.Protocol.Messages;
 using System.Diagnostics;
+using System.Text;
 using LogLevel = LuxHPA.Output.LogLevel;
 using LogLine = LuxHPA.Protocol.Messages.LogLine;
 using WireLevel = LuxHPA.Protocol.Messages.LogLevel;
@@ -11,41 +12,37 @@ using WireLevel = LuxHPA.Protocol.Messages.LogLevel;
 namespace LuxHPA.Player.Middleware;
 
 /// <summary>
-/// Log lines kept for the LuxDSP server, which reads them with <c>LogRequest</c>. The services thread hands over
-/// every line it writes to the local log, of every component and output, already filtered by the <c>-d</c> levels.
-/// The store lives for the whole process, so sequences keep growing across the runs of an embedded player.
+/// The log lines on their way to the LuxDSP server. The services thread hands over every line it writes to the local
+/// log, of every component and output, already filtered by the levels in force; the control loop sends them in
+/// <c>LogLines</c> batches, about every 250 ms or as soon as a batch is full. The lines wait for the server across
+/// connections and runs: once <see cref="PendingLines"/> wait, the oldest is dropped and counted, and the count
+/// travels with the next batch.
 /// </summary>
-/// <remarks>
-/// Warnings and informational lines are kept apart from debug and trace lines, each in its own ring of
-/// <see cref="RetainedLines"/>: at debug level the output writes many lines per second, and the separate ring keeps
-/// the connection and failure lines from being pushed out within seconds. A reply merges both rings by sequence; what a ring dropped
-/// shows as a gap in the sequences.
-/// </remarks>
 internal sealed class Journal
 {
     #region Constants
 
-    /// <summary>The lines each ring keeps</summary>
-    private const int RetainedLines = 512;
+    /// <summary>The lines that wait for the server before the oldest is dropped</summary>
+    public const int PendingLines = 2048;
 
     #endregion
 
     #region Static fields
 
-    /// <summary>Guards the rings and the sequence</summary>
+    /// <summary>How long the lines wait for a batch that is not full</summary>
+    private static readonly TimeSpan s_batchPeriod = TimeSpan.FromMilliseconds(250);
+
+    /// <summary>Guards the waiting lines and their counts</summary>
     private static readonly Lock s_gate = new Lock();
 
-    /// <summary>Whether lines are kept: only while a middleware run is open</summary>
-    private static bool s_open;
+    /// <summary>The lines waiting for the server, the oldest first</summary>
+    private static readonly Queue<Pending> s_pending = new Queue<Pending>(PendingLines);
 
-    /// <summary>The sequence of the last line kept</summary>
-    private static ulong s_latest;
+    /// <summary>The batch bytes of the waiting lines</summary>
+    private static int s_pendingBytes;
 
-    /// <summary>Warnings and informational lines</summary>
-    private static readonly Queue<Kept> s_summary = new Queue<Kept>(RetainedLines);
-
-    /// <summary>Debug and trace lines</summary>
-    private static readonly Queue<Kept> s_detail = new Queue<Kept>(RetainedLines);
+    /// <summary>The lines dropped since the last batch</summary>
+    private static ulong s_dropped;
 
     #endregion
 
@@ -54,8 +51,11 @@ internal sealed class Journal
     /// <summary>The services thread that writes the log</summary>
     private readonly Services _services;
 
-    /// <summary>The clock the ages of the lines are measured on</summary>
+    /// <summary>The clock the lines are timed on</summary>
     private readonly IClockPort _clock;
+
+    /// <summary>The <see cref="Stopwatch"/> timestamp of the last batch</summary>
+    private long _lastBatch = Stopwatch.GetTimestamp();
 
     #endregion
 
@@ -65,7 +65,7 @@ internal sealed class Journal
     /// Creates the journal of a run
     /// </summary>
     /// <param name="services">The services thread that writes the log</param>
-    /// <param name="clock">The clock the ages of the lines are measured on</param>
+    /// <param name="clock">The clock the lines are timed on</param>
     public Journal(Services services, IClockPort clock)
     {
         this._services = services;
@@ -77,98 +77,145 @@ internal sealed class Journal
     #region Public methods
 
     /// <summary>
-    /// Starts keeping lines for a new run; the lines of an earlier run are dropped, the sequence goes on
-    /// </summary>
-    public static void Open()
-    {
-        lock (s_gate)
-        {
-            s_summary.Clear();
-            s_detail.Clear();
-            s_open = true;
-        }
-    }
-
-    /// <summary>
-    /// Stops keeping lines
-    /// </summary>
-    public static void Close()
-    {
-        lock (s_gate)
-            s_open = false;
-    }
-
-    /// <summary>
-    /// Keeps <paramref name="record"/> for the server, if a run is open. Called by the services thread only.
+    /// Makes <paramref name="record"/> wait for the server, without control characters and cut to the protocol
+    /// limit; a line with no text or a component out of the protocol bounds is not sent. Called by the services
+    /// thread only: it never waits, and never logs.
     /// </summary>
     /// <param name="record">The line written to the local log</param>
     public static void Keep(LogRecord record)
     {
+        string message = Log.Cut(
+            string.Create(record.Message.Length, record.Message, (span, text) =>
+            {
+                for (int i = 0; i < span.Length; i++)
+                    span[i] = char.IsControl(text[i]) ? ' ' : text[i];
+            }),
+            ProtocolLimits.MaxLogMessage);
+        int componentBytes = Encoding.UTF8.GetByteCount(record.Component);
+        Pending pending;
+
+        if (string.IsNullOrWhiteSpace(message) || componentBytes == 0 || componentBytes > ProtocolLimits.MaxLogComponent
+            || record.Component.Any(char.IsControl))
+            return;
+        pending = new Pending(record.Timestamp, record.Level switch
+        {
+            LogLevel.Error => WireLevel.Error,
+            LogLevel.Warn => WireLevel.Warn,
+            LogLevel.Info => WireLevel.Info,
+            _ => WireLevel.Debug,
+        }, record.Component, message, LogLine.BatchBytes(record.Component, message));
         lock (s_gate)
         {
-            string message;
-            int componentBytes;
-            Kept kept;
-            Queue<Kept> ring;
-
-            if (!s_open)
-                return;
-            message = Log.Cut(
-                string.Create(record.Message.Length, record.Message, (span, text) =>
-                {
-                    for (int i = 0; i < span.Length; i++)
-                        span[i] = char.IsControl(text[i]) ? ' ' : text[i];
-                }),
-                ProtocolLimits.MaxLogMessage);
-            componentBytes = System.Text.Encoding.UTF8.GetByteCount(record.Component);
-            if (string.IsNullOrWhiteSpace(message) || componentBytes == 0 || componentBytes > ProtocolLimits.MaxLogComponent)
-                return;
-            s_latest++;
-            kept = new Kept(s_latest, record.Timestamp, record.Level switch
+            if (s_pending.Count == PendingLines)
             {
-                LogLevel.Warn => WireLevel.Warn,
-                LogLevel.Info => WireLevel.Info,
-                LogLevel.Debug => WireLevel.Debug,
-                _ => WireLevel.Trace,
-            }, record.Component, message);
-            ring = record.Level == LogLevel.Warn || record.Level == LogLevel.Info ? s_summary : s_detail;
-            if (ring.Count == RetainedLines)
-                ring.Dequeue();
-            ring.Enqueue(kept);
+                s_pendingBytes -= s_pending.Dequeue().Bytes;
+                s_dropped++;
+            }
+            s_pending.Enqueue(pending);
+            s_pendingBytes += pending.Bytes;
         }
     }
 
     /// <summary>
-    /// Answers session-scoped log messages; anything else is left to the caller
+    /// The next batch of the waiting lines, when one is full or <paramref name="due"/>: the oldest lines that fit
+    /// <see cref="ProtocolLimits.MaxLogBatch"/>, with the count of the lines dropped, which leave the wait
+    /// </summary>
+    /// <param name="session">The session of the batch</param>
+    /// <param name="now">The jiffies of the player clock now</param>
+    /// <param name="due">Whether a batch that is not full goes too</param>
+    /// <returns>The batch, null when no line waits, nothing was dropped, or the batch is not full nor due</returns>
+    public static ControlMessage.LogLines? Batch(SessionId session, uint now, bool due)
+    {
+        List<Pending> taken;
+        ulong dropped;
+        long stamp;
+        LogLine[] lines;
+
+        lock (s_gate)
+        {
+            int bytes = 0;
+
+            if (s_pending.Count == 0 && s_dropped == 0)
+                return null;
+            if (s_pendingBytes < ProtocolLimits.MaxLogBatch && !due)
+                return null;
+            taken = new List<Pending>(Math.Min(s_pending.Count, ProtocolLimits.MaxLogBatch / ProtocolLimits.LogLineOverhead));
+            while (s_pending.TryPeek(out Pending? next) && bytes + next.Bytes <= ProtocolLimits.MaxLogBatch)
+            {
+                taken.Add(s_pending.Dequeue());
+                bytes += next.Bytes;
+            }
+            s_pendingBytes -= bytes;
+            dropped = s_dropped;
+            s_dropped = 0;
+        }
+        stamp = Stopwatch.GetTimestamp();
+        lines = new LogLine[taken.Count];
+        for (int i = 0; i < lines.Length; i++)
+        {
+            Pending pending = taken[i];
+
+            lines[i] = new LogLine
+            {
+                // A line written before the clock started wraps below zero, as the server reads the jiffies
+                PlayerJiffies = unchecked(now - (uint)(long)Stopwatch.GetElapsedTime(pending.Timestamp, stamp).TotalMilliseconds),
+                Level = pending.Level,
+                Component = pending.Component,
+                Message = pending.Message,
+            };
+        }
+        return new ControlMessage.LogLines { Session = session, Dropped = dropped, Lines = ValueList.Create(lines) };
+    }
+
+    /// <summary>
+    /// Sends the next <see cref="Batch"/> on <paramref name="control"/>, due 250 ms after the last one. The lines of
+    /// a batch that does not go out are counted as dropped. Called by the control loop, after the control messages of
+    /// its turn.
+    /// </summary>
+    /// <param name="control">The control lane</param>
+    /// <param name="session">The session of the lane</param>
+    public void Send(Connection control, SessionId session)
+    {
+        if (Batch(session, this._clock.Now().WireJiffies().Value, Stopwatch.GetElapsedTime(this._lastBatch) >= s_batchPeriod)
+            is not { } batch)
+            return;
+        this._lastBatch = Stopwatch.GetTimestamp();
+        try
+        {
+            control.Send(batch);
+        }
+        catch (ClientException)
+        {
+            lock (s_gate)
+                s_dropped += batch.Dropped.Value + (ulong)batch.Lines.Count;
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Answers <c>SetLogLevel</c>: the level applies at once to every component and to the output library; anything
+    /// else is left to the caller
     /// </summary>
     /// <param name="message">The control message of the server</param>
     /// <param name="session">The session of the run</param>
     /// <returns>The reply, null for a message the journal does not answer</returns>
     public ControlMessage? Reply(ControlMessage message, SessionId session)
     {
-        switch (message)
+        if (message is not ControlMessage.SetLogLevel set || set.Session != session)
+            return null;
+        LogLevel applied = set.Level switch
         {
-            case ControlMessage.LogRequest request when request.Session == session:
-                return this.Lines(request);
-            case ControlMessage.SetLogLevel set when set.Session == session:
-            {
-                LogLevel applied = set.Level switch
-                {
-                    WireLevel.Warn => LogLevel.Warn,
-                    WireLevel.Info => LogLevel.Info,
-                    WireLevel.Debug => LogLevel.Debug,
-                    _ => LogLevel.Sdebug,
-                };
+            WireLevel.Error => LogLevel.Error,
+            WireLevel.Warn => LogLevel.Warn,
+            WireLevel.Info => LogLevel.Info,
+            _ => LogLevel.Debug,
+        };
 
-                Log.SetAll(applied);
-                // The output library filters its own lines at the level it was given
-                NativeEvents.Install(applied, Log.Native);
-                Log.Write(LogComponent.Middleware, LogLevel.Info, $"log level set to {set.Level}");
-                return new ControlMessage.LogLevelApplied { Session = session, RequestId = set.RequestId, Level = set.Level };
-            }
-            default:
-                return null;
-        }
+        Log.SetAll(applied);
+        // The output library filters its own lines at the level it was given
+        NativeEvents.Install(applied, Log.Native);
+        Log.Write(LogComponent.Middleware, LogLevel.Info, $"log level set to {set.Level}");
+        return new ControlMessage.LogLevelApplied { Session = session, RequestId = set.RequestId, Level = set.Level };
     }
 
     /// <summary>
@@ -181,77 +228,17 @@ internal sealed class Journal
 
     #endregion
 
-    #region Private methods
-
-    /// <summary>
-    /// The lines kept after the sequence <paramref name="request"/> names, both rings merged by sequence, up to the
-    /// lines it asks for and the protocol limit; their ages are taken on the clock of the player
-    /// </summary>
-    /// <param name="request">The request of the server</param>
-    /// <returns>The reply</returns>
-    private ControlMessage.LogLines Lines(ControlMessage.LogRequest request)
-    {
-        int limit = (int)Math.Min(request.MaxLines, ProtocolLimits.MaxLogLines);
-        List<LogLine> lines = new List<LogLine>(limit);
-        ulong last;
-
-        lock (s_gate)
-        {
-            ulong now = this._clock.Now().Nanoseconds;
-            long stamp = Stopwatch.GetTimestamp();
-            using IEnumerator<Kept> summary = s_summary.Where(line => line.Sequence > request.AfterSequence.Value).GetEnumerator();
-            using IEnumerator<Kept> detail = s_detail.Where(line => line.Sequence > request.AfterSequence.Value).GetEnumerator();
-            bool hasSummary = summary.MoveNext();
-            bool hasDetail = detail.MoveNext();
-
-            while (lines.Count < limit && (hasSummary || hasDetail))
-            {
-                bool fromSummary = hasSummary && (!hasDetail || summary.Current.Sequence < detail.Current.Sequence);
-                Kept kept = fromSummary ? summary.Current : detail.Current;
-                ulong age;
-
-                if (fromSummary)
-                {
-                    hasSummary = summary.MoveNext();
-                }
-                else
-                {
-                    hasDetail = detail.MoveNext();
-                }
-                age = (ulong)Stopwatch.GetElapsedTime(kept.Timestamp, stamp).Ticks * 100;
-                lines.Add(new LogLine
-                {
-                    Sequence = kept.Sequence,
-                    PlayerJiffies = new MonotonicTime(now - Math.Min(now, age)).WireJiffies().Value,
-                    Level = kept.Level,
-                    Component = kept.Component,
-                    Message = kept.Message,
-                });
-            }
-            last = s_latest;
-        }
-        return new ControlMessage.LogLines
-        {
-            Session = request.Session,
-            RequestId = request.RequestId,
-            Lines = ValueList.Create(lines.ToArray()),
-            LatestSequence = last,
-        };
-    }
-
-    #endregion
-
     #region Nested types
 
     /// <summary>
-    /// A line kept for the server
+    /// A line waiting for the server
     /// </summary>
-    /// <param name="Sequence">The sequence of the line</param>
     /// <param name="Timestamp">The <see cref="Stopwatch"/> timestamp it was written at</param>
     /// <param name="Level">Its level, as the protocol names it</param>
     /// <param name="Component">The component that wrote it</param>
     /// <param name="Message">The text, without control characters and cut to the protocol limit</param>
-    private readonly record struct Kept(ulong Sequence, long Timestamp, WireLevel Level, string Component, string Message);
+    /// <param name="Bytes">What it counts in a batch</param>
+    private sealed record Pending(long Timestamp, WireLevel Level, string Component, string Message, int Bytes);
 
     #endregion
 }
