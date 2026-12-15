@@ -146,8 +146,8 @@ internal sealed class Epoch
     private bool _restated;
 
     /// <summary>
-    /// Whether the output is held because the pool ran empty while the epoch played: it resumes once half the pool is
-    /// filled again. A start or resume of the server leaves it held
+    /// Whether the output is held because the pool ran empty while the epoch played: it resumes once the stream holds
+    /// what the device needs to start, as at the start of the epoch. A start or resume of the server leaves it held
     /// </summary>
     private bool _refilling;
 
@@ -432,7 +432,8 @@ internal sealed class Epoch
 
     /// <summary>
     /// Holds the output when the pool runs empty while the epoch plays, so it does not play silence, and resumes it
-    /// once half the pool is filled again or every block up to the end of the stream has come. The epoch reports
+    /// once the stream holds what the device needs to start, as at the start of the epoch, or every block up to the
+    /// end of the stream has come. An epoch that has received no audio yet has not run out of it. The epoch reports
     /// buffering meanwhile, at the position where the audio ran out
     /// </summary>
     private void FollowRefill()
@@ -443,16 +444,17 @@ internal sealed class Epoch
             return;
         if (!this._refilling)
         {
-            if (this._playbackState != PlaybackState.Playing || this._flow.IsFinished || this._receivedBytes != this.ConsumedBytes)
+            if (this._playbackState != PlaybackState.Playing || this._flow.IsFinished || this._receivedBytes == 0
+                || this._receivedBytes != this.ConsumedBytes)
                 return;
-            Log.Write(LogComponent.Middleware, LogLevel.Info, $"epoch {this._epoch.Value} ran out of audio: holding the output until half the pool is filled");
+            Log.Write(LogComponent.Middleware, LogLevel.Info, $"epoch {this._epoch.Value} ran out of audio: holding the output until the stream holds what the device needs to start");
             if (this._output.Model.QueueExecution(this._output.Owner, ExecutionAction.Hold, out sequence) is { } holdError)
                 throw ClientException.Playback(holdError.ToString());
             this._action = new PendingAction(sequence, PlaybackState.Buffering, null, null, Stopwatch.GetTimestamp());
             this._refilling = true;
             return;
         }
-        if (this._receivedBytes - this.ConsumedBytes < this._poolBytes / 2 && !this._flow.IsFinished)
+        if (!this._stream.StartReady && !this._flow.IsFinished)
             return;
         Log.Write(LogComponent.Middleware, LogLevel.Info, $"epoch {this._epoch.Value} refilled: resuming the output");
         // The output held for the refill may have closed for the idle time

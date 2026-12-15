@@ -30,8 +30,8 @@ When the connection breaks, or the server stays silent for two heartbeats,
 the player keeps playing what it holds and resumes its session on a new
 connection: at once, then waiting 250 ms, doubled after each failure up to 2 s
 while the server holds the session, then up to 10 s.
-A pool that runs empty while a track plays pauses the output until half the
-pool is filled again.
+A pool that runs empty while a track plays pauses the output until it holds
+again what the output needs to start a track.
 When the server does not resume the session the player opens a new one,
 waiting 250 ms, doubled after each failure up to 10 s.
 A refusal of the server, other than a player ID still in use, ends the

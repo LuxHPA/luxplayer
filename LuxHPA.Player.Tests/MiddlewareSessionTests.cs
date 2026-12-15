@@ -27,6 +27,9 @@ public sealed class MiddlewareSessionTests
     /// <summary>The bytes of an audio block: stereo 32-bit PCM</summary>
     private const int BlockBytes = (int)BlockUnits * 8;
 
+    /// <summary>The frames the stdout output takes before it starts or resumes</summary>
+    private const ulong StdoutStartFrames = 4096;
+
     /// <summary>Unity gain in 16.16</summary>
     private const int UnityGain = 65_536;
 
@@ -226,26 +229,25 @@ public sealed class MiddlewareSessionTests
 
     /// <summary>
     /// A pool that runs empty while the epoch plays holds the output and reports buffering at a still position; the
-    /// output plays again only once half the pool is filled, also after it closed for the idle time, and the epoch
-    /// then plays every block once. An output that opens again may play before it reports the resume
+    /// output plays again only once the pool holds what the output takes to start, as at the start of the epoch, also
+    /// after it closed for the idle time, and the epoch then plays every block once. An output that opens again may
+    /// play before it reports the resume
     /// </summary>
     [Theory]
     [InlineData("0", 600, true)]
     [InlineData("1", 1_600, false)]
-    public void AnEmptiedPoolRefillsToHalfBeforePlaying(string idleSeconds, int heldMs, bool resumesAtTheHold)
+    public void AnEmptiedPoolRefillsToTheStartNeedBeforePlaying(string idleSeconds, int heldMs, bool resumesAtTheHold)
     {
         using FakeServer server = FakeServer.Start("middleware-refill", "--rates", "48000", "-b", ":256", "--idle-seconds", idleSeconds);
-        ulong window;
-        ulong half;
-        ulong sent = 4;
+        ulong need = StdoutStartFrames / BlockUnits;
+        ulong sent = need;
         ControlMessage.PlaybackStatus held;
         ControlMessage.PlaybackStatus playing;
         ControlMessage.PlaybackStatus ended;
 
         server.Handshake();
-        server.PrepareEpoch(2, Pcm(48_000), out window);
+        server.PrepareEpoch(2, Pcm(48_000), out _);
         server.SetVolume(2, UnityGain);
-        half = (window / 2 + BlockBytes - 1) / BlockBytes;
         for (ulong block = 0; block < sent; block++)
             server.SendAudio(2, block, block * BlockUnits);
         server.Send(new ControlMessage.Start { Session = s_session, Epoch = 2 });
@@ -253,7 +255,7 @@ public sealed class MiddlewareSessionTests
         held = server.ExpectStatus(PlaybackState.Buffering);
         Assert.True(held.Position.Value <= sent * BlockUnits);
 
-        for (; sent < 4 + half - 1; sent++)
+        for (; sent < 2 * need - 1; sent++)
             server.SendAudio(2, sent, sent * BlockUnits);
         Assert.DoesNotContain(PlaybackState.Playing, server.StatesDuring(TimeSpan.FromMilliseconds(heldMs)));
         server.SendAudio(2, sent, sent * BlockUnits);
