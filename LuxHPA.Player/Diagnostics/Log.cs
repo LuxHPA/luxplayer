@@ -1,5 +1,6 @@
 using LuxHPA.Output;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Text;
 
@@ -42,7 +43,9 @@ public sealed record LogRecord(
 
 /// <summary>
 /// Diagnostics: one level per component; an enabled line goes to the queue of the services thread, which
-/// writes it and keeps it for the LuxDSP server. A full queue makes the caller wait: no line is lost.
+/// writes it and keeps it for the LuxDSP server. A full queue makes the caller wait: no line is lost. The lines
+/// written with a reason are limited: the first of a reason goes, the next ones within <see cref="LimitPeriod"/> are
+/// counted and summed up in one line once the period ends.
 /// </summary>
 internal static class Log
 {
@@ -52,6 +55,15 @@ internal static class Log
     /// Bytes of UTF-8 a message keeps
     /// </summary>
     private const int MESSAGE_BYTES = 2048;
+
+    #endregion
+
+    #region Static properties
+
+    /// <summary>
+    /// How long the lines of a reason are counted after the first
+    /// </summary>
+    public static TimeSpan LimitPeriod { get; } = TimeSpan.FromSeconds(10);
 
     #endregion
 
@@ -71,6 +83,16 @@ internal static class Log
     /// The queue of the services thread; null while the log is not installed
     /// </summary>
     private static BlockingCollection<LogRecord>? s_queue;
+
+    /// <summary>
+    /// The reasons of the limited lines and their count, under <see cref="s_limits"/>
+    /// </summary>
+    private static readonly Dictionary<string, Burst> s_bursts = new Dictionary<string, Burst>();
+
+    /// <summary>
+    /// Guards <see cref="s_bursts"/>
+    /// </summary>
+    private static readonly Lock s_limits = new Lock();
 
     #endregion
 
@@ -141,6 +163,73 @@ internal static class Log
     }
 
     /// <summary>
+    /// Writes <paramref name="message"/> as <see cref="Write"/> does, the first time for <paramref name="reason"/>
+    /// within <see cref="LimitPeriod"/>; the next ones are counted for <see cref="Summaries"/>
+    /// </summary>
+    /// <param name="reason">What the line is about, the same for every line it stands for</param>
+    /// <param name="component">The component that writes the line</param>
+    /// <param name="level">The level of the line</param>
+    /// <param name="message">The text of the line</param>
+    /// <param name="file">The source file of the caller</param>
+    /// <param name="member">The calling member</param>
+    /// <param name="line">The source line of the caller</param>
+    public static void Limited(
+        string reason, LogComponent component, LogLevel level,
+        [InterpolatedStringHandlerArgument(nameof(component), nameof(level))] ref LogMessage message,
+        [CallerFilePath] string file = "", [CallerMemberName] string member = "", [CallerLineNumber] int line = 0)
+    {
+        long now;
+        LogRecord? summary = null;
+
+        if (!message.Enabled)
+            return;
+        now = Stopwatch.GetTimestamp();
+        lock (s_limits)
+        {
+            if (s_bursts.TryGetValue(reason, out Burst? burst) && Stopwatch.GetElapsedTime(burst.Since, now) < LimitPeriod)
+            {
+                burst.Count++;
+                _ = message.ToStringAndClear();
+                return;
+            }
+            // The count of the period that ended goes first, when no summary took it yet
+            if (burst is { Count: > 0 })
+                summary = burst.Summary(reason);
+            s_bursts[reason] = new Burst(component, level, now);
+        }
+        if (summary is not null)
+            Inject(summary);
+        Inject(new LogRecord(
+            DateTime.Now, now, component.ToString().ToLowerInvariant(), level,
+            $"{Path.GetFileNameWithoutExtension(file)}.{member}", line, Cut(message.ToStringAndClear(), MESSAGE_BYTES)));
+    }
+
+    /// <summary>
+    /// The summaries of the reasons whose period ended at <paramref name="now"/> with lines counted; the reasons
+    /// with nothing left to sum up are forgotten
+    /// </summary>
+    /// <param name="now">The <see cref="Stopwatch"/> timestamp the periods are measured to; <see cref="long.MaxValue"/>
+    /// sums up every reason</param>
+    /// <returns>The summaries, one line each</returns>
+    public static IReadOnlyList<LogRecord> Summaries(long now)
+    {
+        List<LogRecord>? summaries = null;
+
+        lock (s_limits)
+        {
+            foreach ((string reason, Burst burst) in s_bursts)
+            {
+                if (now != long.MaxValue && Stopwatch.GetElapsedTime(burst.Since, now) < LimitPeriod)
+                    continue;
+                if (burst.Count > 0)
+                    (summaries ??= new List<LogRecord>()).Add(burst.Summary(reason));
+                s_bursts.Remove(reason);
+            }
+        }
+        return summaries ?? (IReadOnlyList<LogRecord>)Array.Empty<LogRecord>();
+    }
+
+    /// <summary>
     /// Queues a line for the services thread at any level, waiting while the queue is full; once the log is
     /// uninstalled, the line is discarded. The application that embeds the player writes its own lines through it.
     /// </summary>
@@ -196,6 +285,38 @@ internal static class Log
             end += width;
         }
         return text.Substring(0, end);
+    }
+
+    #endregion
+
+    #region Nested classes
+
+    /// <summary>
+    /// The lines of a reason within its period
+    /// </summary>
+    /// <param name="component">The component of the first line</param>
+    /// <param name="level">The level of the first line</param>
+    /// <param name="since">When the first line was written, as a <see cref="Stopwatch"/> timestamp</param>
+    private sealed class Burst(LogComponent component, LogLevel level, long since)
+    {
+        /// <summary>
+        /// When the first line was written, as a <see cref="Stopwatch"/> timestamp
+        /// </summary>
+        public long Since { get; } = since;
+
+        /// <summary>
+        /// The lines counted after the first
+        /// </summary>
+        public long Count { get; set; }
+
+        /// <summary>
+        /// The line that sums up the lines counted
+        /// </summary>
+        /// <param name="reason">The reason of the lines</param>
+        /// <returns>The line, at the level of the first</returns>
+        public LogRecord Summary(string reason) => new LogRecord(
+            DateTime.Now, Stopwatch.GetTimestamp(), component.ToString().ToLowerInvariant(), level, string.Empty, 0,
+            $"{this.Count} more: {reason}");
     }
 
     #endregion

@@ -60,6 +60,41 @@ public sealed class LogTests
     }
 
     /// <summary>
+    /// Within its period only the first line of a reason goes, the others are summed up in one line once the period
+    /// ends, and a reason of its own is not held back
+    /// </summary>
+    [Fact]
+    public void TheLinesOfAReasonAreSummedUpOncePerPeriod()
+    {
+        LogFilters filters = new LogFilters();
+        foreach (LogComponent component in Enum.GetValues<LogComponent>())
+            filters[component] = LogLevel.Debug;
+        BlockingCollection<LogRecord> queue = new BlockingCollection<LogRecord>();
+
+        // The reasons of the tests before are forgotten
+        _ = Log.Summaries(long.MaxValue);
+        Log.Install(filters, queue);
+        try
+        {
+            for (int i = 0; i < 5; i++)
+                Log.Limited("Volume dropped: another session", LogComponent.Middleware, LogLevel.Warn, $"volume {i} dropped");
+            Log.Limited("Stop dropped: another session", LogComponent.Middleware, LogLevel.Warn, $"stop dropped");
+
+            Assert.Equal(["volume 0 dropped", "stop dropped"], queue.Select(record => record.Message));
+            Assert.Empty(Log.Summaries(Stopwatch.GetTimestamp()));
+            LogRecord summary = Assert.Single(
+                Log.Summaries(Stopwatch.GetTimestamp() + (long)(Log.LimitPeriod.TotalSeconds * Stopwatch.Frequency)));
+            Assert.Equal("4 more: Volume dropped: another session", summary.Message);
+            Assert.Equal(LogLevel.Warn, summary.Level);
+            Assert.Empty(Log.Summaries(long.MaxValue));
+        }
+        finally
+        {
+            Log.Uninstall();
+        }
+    }
+
+    /// <summary>
     /// The level the server sets applies at once to every component and reaches the embedding application
     /// </summary>
     [Fact]

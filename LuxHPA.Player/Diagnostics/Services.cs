@@ -1,5 +1,6 @@
 using LuxHPA.Player.Middleware;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 
 namespace LuxHPA.Player.Diagnostics;
 
@@ -16,6 +17,11 @@ internal sealed class Services
     /// Lines the queue holds before a writer waits
     /// </summary>
     private const int QUEUE_CAPACITY = 256;
+
+    /// <summary>
+    /// The longest wait for a line, after which the limited lines are summed up
+    /// </summary>
+    private const int SUMMARY_WAIT_MS = 1000;
 
     #endregion
 
@@ -87,18 +93,25 @@ internal sealed class Services
                     Log.Uninstall();
                     while (this._queue.TryTake(out LogRecord? record))
                         this.Write(record, ref failure);
+                    foreach (LogRecord summary in Log.Summaries(long.MaxValue))
+                        this.Write(summary, ref failure);
+                    // A writer that took the queue before the uninstall and still waits on it gives up
+                    this._queue.CompleteAdding();
                     break;
                 }
-                // Waits on the queue until a line comes or Stop is asked, so a writer held by a full queue
-                // resumes at once and an idle log costs no wakeups
+                // Waits on the queue until a line comes, Stop is asked or a second passes, so a writer held by a
+                // full queue resumes at once and the limited lines are summed up once their period ends
                 try
                 {
-                    this.Write(this._queue.Take(this._stop.Token), ref failure);
+                    if (this._queue.TryTake(out LogRecord? next, SUMMARY_WAIT_MS, this._stop.Token))
+                        this.Write(next, ref failure);
                 }
                 catch (OperationCanceledException)
                 {
                     // Stop was asked: the next round drains the queue
                 }
+                foreach (LogRecord summary in Log.Summaries(Stopwatch.GetTimestamp()))
+                    this.Write(summary, ref failure);
             }
             if (this._sink is null)
             {

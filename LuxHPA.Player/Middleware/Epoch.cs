@@ -136,6 +136,9 @@ internal sealed class Epoch
     /// <summary>An audio block admitted waits for room in the stream</summary>
     private bool _parked;
 
+    /// <summary>The audio of a later epoch that comes before its Prepare</summary>
+    private readonly EarlyFrames _early = new EarlyFrames();
+
     /// <summary>The data of the waiting block still to push</summary>
     private ReadOnlySequence<byte> _pending;
 
@@ -255,6 +258,7 @@ internal sealed class Epoch
             this.Wait(acceptedUnits, Math.Min(lastHeartbeat + Link.Ticks(this._link.Heartbeat), lastRx + Link.Ticks(this._link.Timeout)));
         }
 
+        this._early.Report();
         // The timed controls still open are superseded by the end of the epoch, each once
         superseded = new List<TimedControl>(3);
         foreach (TimedControl? timed in (ReadOnlySpan<TimedControl?>)[this._action?.Supersedes, this._action?.Timed, this._activeTimed])
@@ -350,7 +354,7 @@ internal sealed class Epoch
                 return true;
             if (header.Epoch != this._epoch)
             {
-                Log.Write(LogComponent.Middleware, LogLevel.Warn, $"audio of epoch {header.Epoch.Value} before its Prepare dropped");
+                this._early.Drop(header.Epoch.Value);
                 return true;
             }
             if (this._flow.Admit(in header, frame.AudioData, out this._admission) is { } admitError)
@@ -603,7 +607,7 @@ internal sealed class Epoch
                 ? Client.DeviceVolume(level)
                 : null;
             playerSilence = execution?.PlayerSilence ?? false;
-            Log.Write(LogComponent.Middleware, LogLevel.Info,
+            Log.Write(LogComponent.Middleware, LogLevel.Debug,
                 $"volume applied: gain {new FixedGain(pendingVolume.Left).DecibelsText()}/{new FixedGain(pendingVolume.Right).DecibelsText()} dB, {this._volumeMode}, device {(device is null ? "None" : $"Some({device})")}, player silence {(playerSilence ? "true" : "false")}");
             this._link.Control.Send(new ControlMessage.VolumeApplied
             {
@@ -746,7 +750,7 @@ internal sealed class Epoch
                 this._client.VolumeReturns(this._link.VolumeReturns);
                 break;
             default:
-                Log.Write(LogComponent.Middleware, LogLevel.Warn, $"{message} dropped: not valid during an epoch");
+                Log.Limited($"{message.GetType().Name} dropped: not valid during an epoch", LogComponent.Middleware, LogLevel.Warn, $"{message} dropped: not valid during an epoch");
                 break;
         }
     }
@@ -769,7 +773,7 @@ internal sealed class Epoch
                 return false;
             if (seenEpoch != this._epoch)
             {
-                Log.Write(LogComponent.Middleware, LogLevel.Warn, $"{message} dropped: its epoch is not prepared");
+                Log.Limited($"{message.GetType().Name} dropped: its epoch is not prepared", LogComponent.Middleware, LogLevel.Warn, $"{message} dropped: its epoch is not prepared");
                 return false;
             }
         }
@@ -777,7 +781,7 @@ internal sealed class Epoch
             || message is ControlMessage.Skip skip && skip.Session != this._session
             || message is ControlMessage.ResumeAt resumeAt && resumeAt.Session != this._session)
         {
-            Log.Write(LogComponent.Middleware, LogLevel.Warn, $"{message} dropped: another session");
+            Log.Limited($"{message.GetType().Name} dropped: another session", LogComponent.Middleware, LogLevel.Warn, $"{message} dropped: another session");
             return false;
         }
         incomingFinite = FiniteCommandId(message);
@@ -812,7 +816,7 @@ internal sealed class Epoch
             this.SendCommandResult(overflowing, ControlPhase.Rejected, ErrorCode.BufferOverflow);
             return;
         }
-        Log.Write(LogComponent.Middleware, LogLevel.Warn, $"{message} dropped: the control queue is full");
+        Log.Limited($"{message.GetType().Name} dropped: the control queue is full", LogComponent.Middleware, LogLevel.Warn, $"{message} dropped: the control queue is full");
         this._link.Control.Send(new ControlMessage.Error
         {
             Session = this._session, Epoch = this._epoch, Code = ErrorCode.BufferOverflow,
@@ -891,7 +895,7 @@ internal sealed class Epoch
         {
             this._client.Gains.Left = level.LeftGainQ16_16;
             this._client.Gains.Right = level.RightGainQ16_16;
-            Log.Write(LogComponent.Middleware, LogLevel.Info,
+            Log.Write(LogComponent.Middleware, LogLevel.Debug,
                 $"volume set: gain {new FixedGain(level.LeftGainQ16_16).DecibelsText()}/{new FixedGain(level.RightGainQ16_16).DecibelsText()} dB, output closed");
             this._link.Control.Send(new ControlMessage.VolumeApplied
             {
@@ -903,7 +907,7 @@ internal sealed class Epoch
         if (this._volumeMode == VolumeMode.Fixed)
         {
             // The level stays at unity: the acknowledgement reports the applied gain
-            Log.Write(LogComponent.Middleware, LogLevel.Info, $"volume applied: fixed at unity");
+            Log.Write(LogComponent.Middleware, LogLevel.Debug, $"volume applied: fixed at unity");
             this._link.Control.Send(new ControlMessage.VolumeApplied
             {
                 Session = this._session, Epoch = this._epoch, LeftGainQ16_16 = FixedGain.Unity.Raw,

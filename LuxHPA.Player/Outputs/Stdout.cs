@@ -744,6 +744,11 @@ internal sealed class StdoutOwner
     private int _end;
 
     /// <summary>
+    /// The blocks dropped by failed writes since a write last worked
+    /// </summary>
+    private long _dropped;
+
+    /// <summary>
     /// Whether the owner loop has ended
     /// </summary>
     private bool _stopped;
@@ -1116,7 +1121,8 @@ internal sealed class StdoutOwner
 
     /// <summary>
     /// Writes once from the pending bytes; <paramref name="worked"/> tells whether the write made progress. A
-    /// failed write drops the block.
+    /// failed write drops the block: the first failure goes to the log, the blocks dropped are counted until a write
+    /// works again or the output closes.
     /// </summary>
     /// <param name="worked">Whether the write made progress</param>
     private void WriteOnce(out bool worked)
@@ -1127,6 +1133,11 @@ internal sealed class StdoutOwner
             case StdoutWrite.Written when count > 0 && count <= this._end - this._cursor:
                 this._cursor += count;
                 worked = true;
+                if (this._dropped > 0)
+                {
+                    Log.Write(LogComponent.Output, LogLevel.Debug, $"write works again after {this._dropped} blocks dropped");
+                    this._dropped = 0;
+                }
                 return;
             case StdoutWrite.Interrupted:
                 worked = true;
@@ -1136,7 +1147,8 @@ internal sealed class StdoutOwner
                 return;
             default:
                 // The block is dropped and the output goes on
-                Log.Write(LogComponent.Output, LogLevel.Debug, $"write: {result}; block dropped");
+                if (this._dropped++ == 0)
+                    Log.Write(LogComponent.Output, LogLevel.Debug, $"write: {result}; blocks dropped until a write works");
                 this._cursor = this._end;
                 worked = true;
                 return;
@@ -1183,6 +1195,8 @@ internal sealed class StdoutOwner
     /// <returns>The error when the outbox is full, null otherwise</returns>
     private EndpointError? Finish()
     {
+        if (this._dropped > 0)
+            Log.Write(LogComponent.Output, LogLevel.Debug, $"{this._dropped} blocks dropped before the close");
         Log.Write(LogComponent.Output, LogLevel.Info, $"close output");
         // Unwritten bytes are discarded only here and on a write error. The written position
         // counts the whole frames of the discarded batch already out, with the content in

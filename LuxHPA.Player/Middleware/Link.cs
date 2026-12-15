@@ -39,6 +39,9 @@ internal sealed class Link
     /// <summary>The last epoch prepared: what the server still sends for it, or for an older one, is dropped</summary>
     private ulong _lastEpoch;
 
+    /// <summary>The audio of a later epoch that comes before its Prepare</summary>
+    private readonly EarlyFrames _early = new EarlyFrames();
+
     /// <summary>When the server last sent, as a <see cref="Stopwatch"/> timestamp</summary>
     private long _lastRx = Stopwatch.GetTimestamp();
 
@@ -79,26 +82,33 @@ internal sealed class Link
     /// <returns>The <c>Prepare</c> of the next epoch</returns>
     public ControlMessage.Prepare NextPrepare(Action? turn)
     {
-        while (true)
+        try
         {
-            if (Shutdown.Stopping)
-                throw ClientException.Shutdown();
-            turn?.Invoke();
-            // The next frame of either lane, the control lane first
-            if ((this._control.Next(false) ?? this._audio.Next(false)) is not { } frame)
+            while (true)
             {
-                this.Idle();
-                continue;
+                if (Shutdown.Stopping)
+                    throw ClientException.Shutdown();
+                turn?.Invoke();
+                // The next frame of either lane, the control lane first
+                if ((this._control.Next(false) ?? this._audio.Next(false)) is not { } frame)
+                {
+                    this.Idle();
+                    continue;
+                }
+                this._lastRx = Stopwatch.GetTimestamp();
+                if (frame.Kind == FrameKind.Audio)
+                {
+                    if (frame.AudioHeader.Epoch.Value > this._lastEpoch)
+                        this._early.Drop(frame.AudioHeader.Epoch.Value);
+                    continue;
+                }
+                if (this.Answer(frame.Control!) is { } prepare)
+                    return prepare;
             }
-            this._lastRx = Stopwatch.GetTimestamp();
-            if (frame.Kind == FrameKind.Audio)
-            {
-                if (frame.AudioHeader.Epoch.Value > this._lastEpoch)
-                    Log.Write(LogComponent.Middleware, LogLevel.Warn, $"audio of epoch {frame.AudioHeader.Epoch.Value} before its Prepare dropped");
-                continue;
-            }
-            if (this.Answer(frame.Control!) is { } prepare)
-                return prepare;
+        }
+        finally
+        {
+            this._early.Report();
         }
     }
 
@@ -252,7 +262,7 @@ internal sealed class Link
                 this._client.VolumeReturns(this.VolumeReturns);
                 return null;
             default:
-                Log.Write(LogComponent.Middleware, LogLevel.Warn, $"{message} dropped: no epoch is active");
+                Log.Limited($"{message.GetType().Name} dropped: no epoch is active", LogComponent.Middleware, LogLevel.Warn, $"{message} dropped: no epoch is active");
                 return null;
         }
     }
