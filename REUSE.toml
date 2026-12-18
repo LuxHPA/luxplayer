@@ -1,0 +1,26 @@
+version = 1
+
+[[annotations]]
+path = [
+    ".gitignore",
+    "Directory.Build.props",
+    "*.slnx",
+    "**/*.csproj",
+    "**/*.md",
+    "deploy/linux/copyright",
+    "deploy/linux/luxplayer.env.example",
+    "deploy/linux/luxplayer.lintian-overrides",
+    "deploy/linux/luxplayer.rpmlintrc",
+    "deploy/linux/luxplayer.service",
+    "deploy/macos/io.github.luxhpa.luxplayer.plist",
+    "docs/luxplayer.1",
+    "docs/luxplayer.pdf",
+]
+SPDX-FileCopyrightText = "2026 Simone Filippini <info@simonefilippini.it>"
+SPDX-License-Identifier = "GPL-3.0-or-later"
+
+[[annotations]]
+path = ".editorconfig"
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Simone Filippini <info@simonefilippini.it>"
+SPDX-License-Identifier = "GPL-3.0-or-later"
