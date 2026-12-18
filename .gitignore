@@ -1,3 +1,6 @@
 __pycache__/
 bin/
 obj/
+
+# macOS
+.DS_Store
