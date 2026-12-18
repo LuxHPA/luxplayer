@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+
+# SPDX-FileCopyrightText: 2026 Simone Filippini <info@simonefilippini.it>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Builds the LuxPlayer archive of one platform, on a host of that platform, in <artifacts>:
 #   luxplayer-<platform>.tar.gz, or luxplayer-windows-x64.zip, with one folder luxplayer/ holding
 #     luxplayer[.exe]   the player, published self-contained as one executable;

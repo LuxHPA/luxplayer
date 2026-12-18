@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Simone Filippini <info@simonefilippini.it>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Build image of the Linux archives, for linux/amd64 and linux/arm64: Debian bullseye, so the output library asks
 # for the glibc of bullseye, with Rust from rustup and the .NET SDK of the Microsoft image. deploy/package.sh runs
 # inside it, with the sources mounted.

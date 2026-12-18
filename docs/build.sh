@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+
+# SPDX-FileCopyrightText: 2026 Simone Filippini <info@simonefilippini.it>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Renders the man page docs/luxplayer.1 into docs/luxplayer.pdf with groff's pdfroff, the command
 # sox_ng2 uses for its manuals. Needs groff and Ghostscript.
 #

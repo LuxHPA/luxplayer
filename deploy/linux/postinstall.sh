@@ -1,4 +1,8 @@
 #!/bin/sh
+
+# SPDX-FileCopyrightText: 2026 Simone Filippini <info@simonefilippini.it>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Creates the service user luxplayer, in the group audio of the output devices, and makes systemd read the unit.
 # The unit stays disabled.
 set -e

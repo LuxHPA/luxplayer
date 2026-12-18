@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+
+# SPDX-FileCopyrightText: 2026 Simone Filippini <info@simonefilippini.it>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Acceptance test of middleware mode over loopback, on the stdout output.
 
 Run after publishing the player, with a Python that has the websockets package,
