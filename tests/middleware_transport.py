@@ -10,7 +10,7 @@ for example:
 
     python3 tests/middleware_transport.py publish/luxplayer
 
-The script plays the server side of the LuxHPA wire protocol against the player
+The script plays the server side of the Lux wire protocol against the player
 process, on one WebSocket port with the control and audio paths: stale epochs, a slow consumer, a burst before Start, finite controls,
 zero command IDs and durations, Stop and Flush with deferred controls, and DSD in
 both bit orders.  It needs no audio device.

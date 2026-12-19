@@ -43,7 +43,7 @@ for arch in "linux-x64 amd64 amd64 x86_64" "linux-arm64 arm64 arm64 aarch64"; do
   cat > "$folder/changelog.yml" <<CHANGELOG
 - semver: $PACKAGE_VERSION
   date: $(date -u +%Y-%m-%dT%H:%M:%SZ)
-  packager: LuxHPA <info@simonefilippini.it>
+  packager: Lux High Precision Audio <info@simonefilippini.it>
   changes:
     - note: LuxPlayer $PACKAGE_VERSION, https://github.com/LuxHPA/luxplayer/releases/tag/$PACKAGE_VERSION
 CHANGELOG

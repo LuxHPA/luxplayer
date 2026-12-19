@@ -3,7 +3,7 @@ Upstream-Name: luxplayer
 Source: https://github.com/LuxHPA/luxplayer
 
 Files: *
-Copyright: LuxHPA
+Copyright: 2026 Simone Filippini <info@simonefilippini.it>
 License: GPL-3.0-or-later
  On Debian systems, the full text of the GNU General Public License version 3
  is in /usr/share/common-licenses/GPL-3.

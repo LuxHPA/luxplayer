@@ -1,9 +1,9 @@
 # LuxPlayer
 
-The network audio player of [LuxHPA](https://luxhpa.github.io). It connects to a LuxDSP server and
+The network audio player of [Lux High Precision Audio](https://luxhpa.github.io). It connects to a LuxDSP server and
 plays the PCM or DSD stream the server sends, bit-perfect, on a local audio device.
 
-To download, install and use LuxHPA, see [luxhpa.github.io](https://luxhpa.github.io). The options
+To download, install and use Lux, see [luxhpa.github.io](https://luxhpa.github.io). The options
 of `luxplayer` are in its manual page, [docs/luxplayer.1](docs/luxplayer.1)
 ([PDF](docs/luxplayer.pdf)).
 

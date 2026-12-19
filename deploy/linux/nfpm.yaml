@@ -12,8 +12,8 @@ version: ${PACKAGE_VERSION}
 release: 1
 section: sound
 priority: optional
-maintainer: LuxHPA <info@simonefilippini.it>
-vendor: LuxHPA
+maintainer: Lux High Precision Audio <info@simonefilippini.it>
+vendor: Lux High Precision Audio
 homepage: https://luxhpa.github.io
 license: GPL-3.0-or-later
 description: |-
