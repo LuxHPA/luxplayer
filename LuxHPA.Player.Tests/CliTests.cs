@@ -200,7 +200,7 @@ public sealed class CliTests
                  {
                      new[] { "-o", "-", "-g", "hardware" }, ["-o", "-", "-a", "32:1"], ["-o", "-", "-o", "-"],
                      ["-o", "-", "-a", "16", "-a", "32"], ["-o", "-", "-a", "8"], ["-o", "-", "-D", ":u24"],
-                     ["-o", "-", "-D", ":u16be"], ["-o", ""],
+                     ["-o", "-", "-D", ":u16be"], ["-o", "-", "-D", ":native"], ["-o", ""],
                  })
             AssertRunRejected(args);
     }
@@ -258,6 +258,7 @@ public sealed class CliTests
         Assert.Equal(1024UL, config.Alsa.BufferFrames);
         Assert.Equal(256UL, config.Alsa.PeriodFrames);
         Assert.Equal(DsdFormat.U16Be, config.Alsa.Bitstream);
+        Assert.Null(ParsedConfig("-o", "null", "-D", ":native").Alsa.Bitstream);
         Assert.Equal(50u, config.Alsa.Priority);
         Assert.Equal(AlsaFlags.DoubleOpen | AlsaFlags.PcmBridge, config.Alsa.Flags);
         Assert.Equal(Access.Shared, config.Access);
@@ -319,7 +320,8 @@ public sealed class CliTests
         Assert.Equal("{12345678-1234-1234-1234-123456789abc}", dop.OutputDevice);
         Assert.Equal(BitstreamMode.Dop, dop.Asio.DsdMode);
 
-        Assert.Equal(BitstreamMode.Native32, ParsedConfig("-o", "asio:USB DAC", "-D", ":u8").Asio.DsdMode);
+        Assert.Equal(BitstreamMode.Native32, ParsedConfig("-o", "asio:USB DAC", "-D", ":native").Asio.DsdMode);
+        AssertParseError("-D ASIO format must be dop or native", "-o", "asio:USB DAC", "-D", ":u8");
 
         AssertParseError(
             "ASIO has no volume of its own: hardware volume requires -V <endpoint>, the WASAPI render endpoint of the " +

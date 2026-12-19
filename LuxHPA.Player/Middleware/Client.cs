@@ -722,6 +722,10 @@ internal sealed class Client
         {
             Log.Write(LogComponent.Middleware, LogLevel.Info, $"-D with software volume: DSD is not announced, the server sends PCM");
         }
+        else if (config.Dop && config.Output == OutputTarget.Alsa && config.Alsa.Bitstream is null && selection.DsdMode is null)
+        {
+            Log.Write(LogComponent.Middleware, LogLevel.Warn, $"-D :native: the device declares no native DSD; DSD is not announced");
+        }
         else if (config.Dop && !selection.HasBitstream)
         {
             Log.Write(LogComponent.Middleware, LogLevel.Warn,
@@ -1067,29 +1071,9 @@ internal sealed class Client
     private static string? AddDsdFormats(AppConfig config, Selection selection, List<AudioFormat> formats)
     {
         EndpointEpoch endpoint = new EndpointEpoch(0);
-        BitstreamMode mode;
 
-        switch (config.Output)
-        {
-            case OutputTarget.Stdout:
-                mode = config.Stdout.DsdMode;
-                break;
-            case OutputTarget.Alsa:
-                mode = config.Alsa.Bitstream.Mode;
-                break;
-            case OutputTarget.Wasapi:
-                mode = config.Wasapi.Dop.Mode;
-                break;
-            case OutputTarget.Asio:
-                mode = config.Asio.DsdMode;
-                break;
-            case OutputTarget.Android:
-                mode = config.Android.Bitstream.Mode;
-                break;
-            default:
-                mode = BitstreamMode.Dop;
-                break;
-        }
+        if ((config.Output == OutputTarget.Stdout ? config.Stdout.DsdMode : selection.DsdMode) is not { } mode)
+            return null;
         foreach (uint bitRate in selection.BitstreamRates(mode))
         {
             foreach (DsdBitOrder order in (ReadOnlySpan<DsdBitOrder>)[DsdBitOrder.MsbFirst, DsdBitOrder.LsbFirst])

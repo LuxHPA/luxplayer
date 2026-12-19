@@ -9,6 +9,7 @@ using LuxHPA.Player.Middleware;
 using LuxHPA.Player.Outputs;
 using LuxHPA.Protocol.Messages;
 using BitstreamMode = LuxHPA.Player.Configuration.BitstreamMode;
+using DsdWord = LuxHPA.Output.DsdWord;
 
 namespace LuxHPA.Player.Tests;
 
@@ -146,6 +147,34 @@ public class CapabilitiesTests
             capabilities.Formats.AsSpan().ToArray().OfType<AudioFormat.Dsd>().Select(format => format.BitOrder));
         Assert.Equal([expectedRate], selection.BitstreamRates(mode));
         AssertEveryAdvertisedFormatBinds(selection, capabilities);
+    }
+
+    /// <summary>
+    /// ALSA with <c>-D :native</c> takes the native word the device declares, the one that reaches the highest DSD
+    /// rate; a device that declares none announces no DSD
+    /// </summary>
+    [Fact]
+    public void AlsaNativeTakesTheWordTheDeviceDeclares()
+    {
+        AppConfig config = Config(OutputTarget.Alsa, true);
+        config.Alsa.Bitstream = null;
+        Support pcm = new Support(SupportKind.Pcm, (uint)PcmFormat.S32Le, Access.Any, [44_100u], 0, 0);
+        DeviceQuery words = new DeviceQuery(null, null,
+        [
+            pcm,
+            new Support(SupportKind.NativeDsd, (uint)DsdWord.U8, Access.Any, [2_822_400u, 5_644_800u, 11_289_600u], 0, 0),
+            new Support(SupportKind.NativeDsd, (uint)DsdWord.U32Be, Access.Any, [2_822_400u, 5_644_800u, 11_289_600u, 22_579_200u], 0, 0),
+        ], false, null, null);
+        Selection selection = Selection.Read(config, words);
+        Capabilities capabilities = Capabilities(config, selection);
+
+        Assert.Equal(BitstreamMode.Native32, selection.DsdMode);
+        Assert.Equal(22_579_200u, DsdRates(capabilities).Max());
+        AssertEveryAdvertisedFormatBinds(selection, capabilities);
+
+        Selection none = Selection.Read(config, new DeviceQuery(null, null, [pcm], false, null, null));
+        Assert.Null(none.DsdMode);
+        Assert.Empty(DsdRates(Capabilities(config, none)));
     }
 
     /// <summary>

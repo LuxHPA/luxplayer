@@ -46,9 +46,10 @@ public sealed class AlsaSettings
     public PcmFormat? Pcm { get; internal set; }
 
     /// <summary>
-    /// DSD storage, from the <c>-D</c> format; DoP in 32-bit words by default
+    /// DSD storage, from the <c>-D</c> format; DoP in 32-bit words by default, null with <c>:native</c>, which takes
+    /// the native word the device declares
     /// </summary>
-    public DsdFormat Bitstream { get; internal set; } = DsdFormat.DopS32LeftLe;
+    public DsdFormat? Bitstream { get; internal set; } = DsdFormat.DopS32LeftLe;
 
     /// <summary>
     /// Hardware volume control of <c>-V</c>; null without it

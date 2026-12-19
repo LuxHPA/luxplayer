@@ -111,7 +111,8 @@ public static class Usage
             "Output device supports DSD, delay = optional delay switching between PCM and DSD in ms");
         List<string> formats = new List<string>();
         if (linux)
-            formats.Add("ALSA dop (default), dop24, dop24_3, u8, u16le, u16be, u32le or u32be");
+            formats.Add("ALSA dop (default), dop24, dop24_3, native (native DSD in the word the device declares), u8, " +
+                        "u16le, u16be, u32le or u32be");
         if (macOs)
             formats.Add("CoreAudio dop");
         if (freeBsd)
@@ -119,7 +120,7 @@ public static class Usage
         if (windows)
             formats.Add("WASAPI dop (32-bit, default) or dop24, with exclusive access");
         if (asio)
-            formats.Add("ASIO dop (default) or u8 (native DSD)");
+            formats.Add("ASIO dop (default) or native (native DSD)");
         formats.Add(
             "stdout dop (default, 24 or 32-bit container), u8, u16le or u32le (32-bit container), in the -a " +
             "container and aligned to its high end");

@@ -633,8 +633,9 @@ public static class Options
                         "u16be" => DsdFormat.U16Be,
                         "u32le" => DsdFormat.U32Le,
                         "u32be" => DsdFormat.U32Be,
+                        "native" => null,
                         _ => throw new PlayerException(
-                            "-D ALSA format must be dop, dop24, dop24_3, u8, u16le, u16be, u32le or u32be"),
+                            "-D ALSA format must be native, dop, dop24, dop24_3, u8, u16le, u16be, u32le or u32be"),
                     };
                     break;
                 case OutputTarget.Stdout:
@@ -644,6 +645,8 @@ public static class Options
                         "u8" => BitstreamMode.Native8,
                         "u16le" => BitstreamMode.Native16,
                         "u32le" => BitstreamMode.Native32,
+                        "native" => throw new PlayerException(
+                            "-D :native takes the word the device declares, and stdout has no device: use dop, u8, u16le or u32le"),
                         _ => throw new PlayerException("-D stdout format must be dop, u8, u16le or u32le"),
                     };
                     break;
@@ -660,8 +663,8 @@ public static class Options
                     {
                         "dop" => BitstreamMode.Dop,
                         // The driver takes eight DSD bits per byte; the player packs them in 32-bit words
-                        "u8" => BitstreamMode.Native32,
-                        _ => throw new PlayerException("-D ASIO format must be dop or u8"),
+                        "native" => BitstreamMode.Native32,
+                        _ => throw new PlayerException("-D ASIO format must be dop or native"),
                     };
                     break;
                 default:

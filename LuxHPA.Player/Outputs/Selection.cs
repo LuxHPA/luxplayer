@@ -367,13 +367,16 @@ internal sealed class Selection
         switch (config.Output)
         {
             case OutputTarget.Alsa:
+            {
                 samples = config.Alsa.Pcm is { } alsaPcm
                     ? [alsaPcm]
                     : [PcmFormat.S32Le, PcmFormat.S24In32Le, PcmFormat.S24PackedLe, PcmFormat.S16Le];
                 access = config.Access == Access.Exclusive ? Access.Exclusive : null;
-                dsd = Bitstream.Of(config.Alsa.Bitstream);
-                mode = config.Alsa.Bitstream.Mode;
+                DsdFormat? storage = config.Alsa.Bitstream ?? DeclaredStorage(device, access);
+                dsd = storage is { } taken ? Bitstream.Of(taken) : Bitstream.None;
+                mode = storage?.Mode;
                 break;
+            }
             case OutputTarget.Oss:
                 samples = config.Oss.Pcm is { } ossPcm ? [ossPcm] : [PcmFormat.S32Le, PcmFormat.S24PackedLe, PcmFormat.S16Le];
                 dsd = new Bitstream(samples.Where(sample => sample == PcmFormat.S32Le || sample == PcmFormat.S24PackedLe).ToArray(), null, 0);
@@ -474,6 +477,60 @@ internal sealed class Selection
     #region Private methods
 
     /// <summary>
+    /// The storage of the native DSD word <paramref name="query"/> declares for <paramref name="access"/>, or for any
+    /// access when null, that <c>-D :native</c> takes: the word that reaches the highest DSD rate, then the one with
+    /// the most rates, then the widest, then the first the query lists. Only the rates that hold whole words count.
+    /// </summary>
+    /// <param name="query">What the device takes</param>
+    /// <param name="access">The access the open asks for, null for any</param>
+    /// <returns>The storage, null when the device declares no native DSD</returns>
+    private static DsdFormat? DeclaredStorage(DeviceQuery query, Access? access)
+    {
+        DsdFormat? best = null;
+        uint bestBits = 0;
+        uint bestHighest = 0;
+        int bestCount = 0;
+
+        foreach (Support support in query.Supports)
+        {
+            uint bits;
+            uint highest;
+            int count;
+
+            if (support.Kind != SupportKind.NativeDsd || (access is not null && support.Access != Access.Any && support.Access != access))
+                continue;
+            DsdFormat? word = (DsdWord)support.Format switch
+            {
+                DsdWord.U8 => DsdFormat.U8,
+                DsdWord.U16Le => DsdFormat.U16Le,
+                DsdWord.U16Be => DsdFormat.U16Be,
+                DsdWord.U32Le => DsdFormat.U32Le,
+                DsdWord.U32Be => DsdFormat.U32Be,
+                _ => null,
+            };
+            if (word is not { } storage)
+                continue;
+            bits = Bitstream.Of(storage).Bits;
+            highest = 0;
+            count = 0;
+            foreach (uint rate in support.Rates)
+            {
+                if (rate == 0 || rate % bits != 0)
+                    continue;
+                highest = Math.Max(highest, rate);
+                count++;
+            }
+            if (count == 0 || (highest, count, bits).CompareTo((bestHighest, bestCount, bestBits)) <= 0)
+                continue;
+            best = storage;
+            bestBits = bits;
+            bestHighest = highest;
+            bestCount = count;
+        }
+        return best;
+    }
+
+    /// <summary>
     /// DSD bit rates per channel, DSD64 and higher on the 44.1 and 48 kHz families
     /// </summary>
     /// <returns>The rates, the 44.1 kHz family first, each lowest first</returns>
@@ -503,6 +560,11 @@ internal sealed class Selection
     /// The PCM rates the output accepts, highest first
     /// </summary>
     public IReadOnlyList<uint> PcmRates => this._stdout?.PcmRates ?? this._accepted!.PcmRates;
+
+    /// <summary>
+    /// The mode a DSD stream binds in on a native output, null when it takes no DSD
+    /// </summary>
+    public BitstreamMode? DsdMode => this._dsdMode;
 
     /// <summary>
     /// Whether some DSD rate, DSD64 or higher on the 44.1 or 48 kHz family, binds to a
@@ -615,7 +677,7 @@ internal static class Endpoints
         }
         OutputConfig device = OutputConfig(config);
         NativeRequests requests = new NativeRequests(
-            (uint)(device.PcmFormat ?? 0), device.DsdFormat ?? DsdFormat.DopS32LeftLe, config.Access, config.Volume,
+            (uint)(device.PcmFormat ?? 0), device.DsdFormat, config.Access, config.Volume,
             config.Output);
         NativeOwner owner = new NativeOwner(new NativeDevice(device), requests, NativeLimits.Default, reactor, out ports);
         run = () => owner.Run(clock);

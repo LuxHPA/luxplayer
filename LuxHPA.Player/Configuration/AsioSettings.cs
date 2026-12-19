@@ -20,7 +20,7 @@ public sealed class AsioSettings
     public string? VolumeEndpoint { get; internal set; }
 
     /// <summary>
-    /// DSD mode, DoP by default; <c>u8</c> gives native DSD packed in 32-bit words
+    /// DSD mode, DoP by default; <c>:native</c> gives native DSD packed in 32-bit words
     /// </summary>
     public BitstreamMode DsdMode { get; internal set; } = BitstreamMode.Dop;
 

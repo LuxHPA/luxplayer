@@ -215,8 +215,11 @@ by backend, the first being the default:
 .RS
 .TP
 ALSA
-.BR dop ", " dop24 ", " dop24_3 ,
-or native
+.BR dop ", " dop24 ", " dop24_3 ;
+.BR native ,
+native DSD in the word the device declares: of several, the one that reaches
+the highest DSD rate, then the one with the most rates, then the widest;
+or a native word,
 .BR u8 ", " u16le ", " u16be ", " u32le ", " u32be .
 .TP
 CoreAudio, OSS
@@ -230,7 +233,7 @@ needs exclusive access,
 :1.
 .TP
 ASIO
-.BR dop " or " u8
+.BR dop " or " native
 (native DSD).
 .TP
 standard output
@@ -300,7 +303,7 @@ and native DSD:
 .PP
 .EX
 luxplayer \-w 192.168.1.10 \-I studio \-o "asio:USB DAC ASIO" \e
-    \-V "Speakers (USB DAC)" \-D :u8
+    \-V "Speakers (USB DAC)" \-D :native
 .EE
 .PP
 Write 24-bit samples at 44.1 kHz to standard output:
