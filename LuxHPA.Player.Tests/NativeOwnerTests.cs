@@ -121,6 +121,26 @@ public sealed class NativeOwnerTests
     }
 
     /// <summary>
+    /// Every backend but ASIO holds two device buffers of content before starting or resuming
+    /// </summary>
+    /// <param name="backend">The backend</param>
+    [Theory]
+    [InlineData(OutputTarget.Alsa)]
+    [InlineData(OutputTarget.Android)]
+    [InlineData(OutputTarget.Oss)]
+    [InlineData(OutputTarget.Wasapi)]
+    [InlineData(OutputTarget.CoreAudio)]
+    public void OutputsStartOnTwoDeviceBuffers(OutputTarget backend)
+    {
+        WithFixture(false, (owner, ports, _, _, _) =>
+        {
+            EndpointEvent opened = OpenedEvent(owner, ports);
+            Assert.Null(opened.Failure);
+            Assert.Equal(OutputFrames.Pcm(new PcmFrames(2 * FakeOutput.BufferFrames)), opened.Opened!.StartFrames);
+        }, backend: backend);
+    }
+
+    /// <summary>
     /// An output lost while it plays closes and returns the executor with a failure that reopens
     /// </summary>
     [Fact]

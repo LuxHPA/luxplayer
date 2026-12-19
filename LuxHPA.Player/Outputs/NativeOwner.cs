@@ -45,9 +45,9 @@ internal enum Progress
 /// <param name="Dsd">The DSD storage a bitstream opens in</param>
 /// <param name="Access">The access the configuration asks for</param>
 /// <param name="Volume">Who applies the volume</param>
-/// <param name="Backend">The backend of the output: ALSA and Android hold two device buffers of
-/// content before starting, ASIO two driver buffers, the others none, and each drains before a
-/// format change in its own way.</param>
+/// <param name="Backend">The backend of the output: ASIO holds two driver buffers of content
+/// before starting or resuming, the others two device buffers, and each drains before a format
+/// change in its own way.</param>
 internal readonly record struct NativeRequests(uint Pcm, DsdFormat Dsd, Access Access, VolumeMode Volume, OutputTarget Backend);
 
 /// <summary>
@@ -799,14 +799,9 @@ internal sealed class NativeOwner
             output.Dispose();
             return this.Emit(EndpointEvent.OpenFailed(openError));
         }
-        // ALSA and Android buffer two device buffers of content before starting, ASIO two driver
-        // buffers, which are its periods
-        if (this._requests.Backend == OutputTarget.Alsa || this._requests.Backend == OutputTarget.Android)
-            startFrames = 2 * opened.BufferFrames;
-        else if (this._requests.Backend == OutputTarget.Asio)
-            startFrames = 2 * opened.PeriodFrames;
-        else
-            startFrames = 0;
+        // The output fills the device buffer as it starts, and a second one waits behind it. ASIO
+        // reports its ring of driver buffers, which are its periods: two of them
+        startFrames = this._requests.Backend == OutputTarget.Asio ? 2 * opened.PeriodFrames : 2 * opened.BufferFrames;
         endpoint = new OpenedEndpoint(binding, binding.Frames(startFrames), opened);
         played = representation!.Value;
         this._stream = new NativeStream(output, endpoint, played, this._limits, this._requests.Backend);

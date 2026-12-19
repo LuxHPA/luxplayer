@@ -278,6 +278,33 @@ public sealed class MiddlewareSessionTests
     }
 
     /// <summary>
+    /// A started stream holds the output until it has what the output needs to start, and one that ends with less
+    /// plays to its end
+    /// </summary>
+    [Fact]
+    public void AStreamShorterThanTheStartNeedPlaysToItsEnd()
+    {
+        using FakeServer server = FakeServer.Start("middleware-short", "--rates", "48000");
+        ulong sent = StdoutStartFrames / BlockUnits / 2;
+        ControlMessage.PlaybackStatus ended;
+
+        server.Handshake();
+        server.PrepareEpoch(2, Pcm(48_000), out _);
+        server.SetVolume(2, UnityGain);
+        for (ulong block = 0; block < sent; block++)
+            server.SendAudio(2, block, block * BlockUnits);
+        server.Send(new ControlMessage.Start { Session = s_session, Epoch = 2 });
+        Assert.DoesNotContain(PlaybackState.Playing, server.StatesDuring(TimeSpan.FromMilliseconds(300)));
+        server.Send(new ControlMessage.EndOfStream
+        {
+            Session = s_session, Epoch = 2, NextSequence = sent, EndPosition = sent * BlockUnits,
+        });
+        ended = server.ExpectStatus(PlaybackState.Ended);
+        Assert.Equal(new WireU64(sent * BlockUnits), ended.Position);
+        Assert.Equal(new WireU64(sent * BlockBytes), ended.TotalConsumedBytes);
+    }
+
+    /// <summary>
     /// A link lost while a block waits for room in the full pool resumes at once, asking for the blocks after it; the
     /// block left on the lost lane still plays
     /// </summary>
