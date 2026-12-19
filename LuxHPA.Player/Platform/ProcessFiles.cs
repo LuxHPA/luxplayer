@@ -87,14 +87,16 @@ internal static partial class ProcessFiles
     #region Public methods
 
     /// <summary>
-    /// Appends the process stderr to <paramref name="path"/>, created when missing: diagnostics, the fatal
-    /// error and native library messages all go there. Every write goes to the end of the file, also when
-    /// another process appends to it.
+    /// Appends the process stderr to <paramref name="path"/>, created with its folder when missing: diagnostics,
+    /// the fatal error and native library messages all go there. Every write goes to the end of the file, also
+    /// when another process appends to it.
     /// </summary>
     /// <param name="path">The log file</param>
     /// <exception cref="IOException">The file does not open, or stderr does not move to it</exception>
     public static void RedirectStderr(string path)
     {
+        if (Path.GetDirectoryName(Path.GetFullPath(path)) is { Length: > 0 } folder)
+            Directory.CreateDirectory(folder);
         if (OperatingSystem.IsWindows())
         {
             nint handle = CreateFile(
