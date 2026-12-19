@@ -81,17 +81,20 @@ The output device:
 .B default
 (the default), the system default device;
 .BR \- ,
-standard output; otherwise the name or number shown by
-.BR \-l ,
-or the full device ID.
-On Windows the device takes the prefix
-.B wasapi:
-or
-.BR asio: ,
-except for
-.B default
-and
-.BR \- .
+standard output; otherwise [\fIbackend\fR:]\fIdevice\fR, where
+.I device
+is the name or number shown by
+.B \-l
+or the full device ID, and
+.I backend
+the backend
+.B \-l
+shows for it:
+.BR alsa ", " coreaudio ", " oss ", " wasapi " or " asio .
+The backend is optional: a number or an ID takes the backend of its device, and
+a name the backend of the devices that have it; a name that devices of several
+backends share, such as the same DAC on WASAPI and ASIO, needs the backend or
+the number.
 .TP
 .BR \-l ", " \-\-list\-devices
 List the output devices, numbered, with name and backend.
@@ -99,9 +102,7 @@ List the output devices, numbered, with name and backend.
 .BR \-L ", " \-\-list\-mixers
 On ALSA, list the volume controls of the
 .B \-o
-device; with an
-.B asio:
-device, list the WASAPI endpoints
+device; with an ASIO device, list the WASAPI endpoints
 .B \-V
 takes.
 .TP
@@ -251,9 +252,7 @@ Implies
 On ALSA, the volume control, index 0 by default; the output opens only on a
 card that has it, and at each open the other playback controls are unmuted
 and set to full volume.
-With an
-.B asio:
-device,
+With an ASIO device,
 .I control
 is the WASAPI render endpoint of the same DAC, by name or ID.
 .TP

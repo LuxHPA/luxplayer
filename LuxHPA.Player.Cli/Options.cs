@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 using LuxHPA.Output;
+using LuxHPA.Player.App;
 using LuxHPA.Player.Configuration;
 using System.Globalization;
 using System.Text;
@@ -167,6 +168,12 @@ public static class Options
         private string? _dsd;
 
         /// <summary>
+        /// The <c>-o</c> device has no backend prefix: on a build of several backends, the <c>-l</c> device it names
+        /// gives the output
+        /// </summary>
+        private bool _unprefixed;
+
+        /// <summary>
         /// The value of <c>-V</c>
         /// </summary>
         private string? _mixer;
@@ -241,6 +248,8 @@ public static class Options
         /// invalid</exception>
         public CliAction ToAction()
         {
+            if (this._unprefixed && (this._action is null or "--list-mixers") && NativeOutput.Backends.Count > 1)
+                this._config.Output = Actions.OutputOf(NativeOutput.Devices(), this._config.OutputDevice!);
             if (this._action == "--list-mixers")
             {
                 if (this._count != 1 + (this._seen.Contains("--output") ? 1 : 0))
@@ -363,17 +372,18 @@ public static class Options
 
         /// <summary>
         /// Sets the output and the device of <c>-o</c>. <c>-</c> is stdout and <c>default</c> the system default;
-        /// any other value is a device name, list number or ID, resolved later. Only Windows, with two native
-        /// backends, needs the <c>wasapi:</c> or <c>asio:</c> prefix.
+        /// any other value is a device name, list number or ID, resolved later, after the prefix of its backend as
+        /// <c>-l</c> shows it, when it has one. Without a prefix, the output is the one of the <c>-l</c> device the
+        /// value names, which <see cref="ToAction"/> finds on a build of several backends.
         /// </summary>
         /// <param name="value">The value of <c>-o</c></param>
-        /// <exception cref="PlayerException">The value names no output or device</exception>
+        /// <exception cref="PlayerException">The value names no output or device, or its prefix a backend outside
+        /// this build</exception>
         private void SetOutput(string value)
         {
-            string outputError = OperatingSystem.IsWindows()
-                ? "-o takes default, -, or wasapi:<device> or asio:<device> with the name or number shown " +
-                  "by -l, or the full device ID"
-                : "-o takes default, -, or the name or number shown by -l, or the full device ID";
+            const string outputError =
+                "-o takes default, -, or [<backend>:]<device>, where <device> is the name or number shown by -l or " +
+                "the full device ID";
             if (string.IsNullOrEmpty(value) || value.Contains('\0'))
                 throw new PlayerException(outputError);
             if (value == "-")
@@ -385,24 +395,10 @@ public static class Options
             if (value == "default")
                 return;
             string device = value;
-            if (OperatingSystem.IsWindows())
-            {
-                if (value.StartsWith("wasapi:", StringComparison.Ordinal))
-                {
-                    device = value.Substring("wasapi:".Length);
-                }
-                else if (value.StartsWith("asio:", StringComparison.Ordinal))
-                {
-                    if (!NativeOutput.Backends.Contains(Backend.Asio))
-                        throw new PlayerException("ASIO output requires the asio build feature");
-                    this._config.Output = OutputTarget.Asio;
-                    device = value.Substring("asio:".Length);
-                }
-                else
-                {
-                    throw new PlayerException(outputError);
-                }
-            }
+            if (Actions.Prefixed(value) is { } prefixed)
+                (this._config.Output, device) = prefixed;
+            else
+                this._unprefixed = true;
             if (string.IsNullOrEmpty(device))
                 throw new PlayerException(outputError);
             this._config.OutputDevice = device;

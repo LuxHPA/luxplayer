@@ -12,6 +12,19 @@ namespace LuxHPA.Player.App;
 /// </summary>
 public static class Actions
 {
+    #region Static fields
+
+    /// <summary>
+    /// The backends <c>-o</c> names by their prefix, as <c>-l</c> shows them, with the output that plays on each
+    /// </summary>
+    private static readonly (Backend Backend, OutputTarget Output)[] s_outputs =
+    [
+        (Backend.Alsa, OutputTarget.Alsa), (Backend.CoreAudio, OutputTarget.CoreAudio), (Backend.Oss, OutputTarget.Oss),
+        (Backend.Wasapi, OutputTarget.Wasapi), (Backend.Asio, OutputTarget.Asio),
+    ];
+
+    #endregion
+
     #region Public methods
 
     /// <summary>
@@ -81,6 +94,73 @@ public static class Actions
     #region Internal methods
 
     /// <summary>
+    /// The output and the device of an <c>-o</c> value that starts with the prefix of a backend, as <c>-l</c> shows
+    /// it: <c>alsa:</c>, <c>coreaudio:</c>, <c>oss:</c>, <c>wasapi:</c> or <c>asio:</c>
+    /// </summary>
+    /// <param name="value">The value of <c>-o</c></param>
+    /// <returns>The output and the device after the prefix, null without a prefix</returns>
+    /// <exception cref="PlayerException">The prefix names a backend outside this build</exception>
+    internal static (OutputTarget Output, string Device)? Prefixed(string value)
+    {
+        int colon = value.IndexOf(':');
+
+        foreach ((Backend backend, OutputTarget output) in s_outputs)
+        {
+            string name = backend.ToString().ToLowerInvariant();
+
+            if (colon != name.Length || !value.StartsWith(name, StringComparison.Ordinal))
+                continue;
+            if (!NativeOutput.Backends.Contains(backend))
+                throw new PlayerException($"{name} output is not available in this build");
+            return (output, value.Substring(colon + 1));
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// The output of the device of <paramref name="devices"/>, the <c>-l</c> list, that answers to the <c>-o</c>
+    /// <paramref name="selector"/>: the full ID first, then the number, then the name
+    /// </summary>
+    /// <param name="devices">The output devices, in the order of <c>-l</c></param>
+    /// <param name="selector">The <c>-o</c> name, number or ID</param>
+    /// <returns>The output that plays on the device</returns>
+    /// <exception cref="PlayerException">No device answers to the selector, or devices of several backends
+    /// do</exception>
+    internal static OutputTarget OutputOf(IReadOnlyList<Device> devices, string selector)
+    {
+        List<int> answering = new List<int>();
+
+        for (int i = 0; i < devices.Count; i++)
+        {
+            if (SameId(devices[i].Id, selector))
+                answering.Add(i);
+        }
+        if (answering.Count == 0 && selector.Length > 0 && selector.All(char.IsAsciiDigit)
+            && int.TryParse(selector, out int number) && number >= 1 && number <= devices.Count)
+            answering.Add(number - 1);
+        if (answering.Count == 0)
+        {
+            for (int i = 0; i < devices.Count; i++)
+            {
+                if (devices[i].Name == selector)
+                    answering.Add(i);
+            }
+        }
+        if (answering.Count == 0)
+            throw new PlayerException($"no output device has the name, number or ID \"{selector}\"; -l lists the output devices");
+        Backend backend = devices[answering[0]].Backend;
+        if (answering.Any(index => devices[index].Backend != backend))
+        {
+            StringBuilder message = new StringBuilder(
+                $"\"{selector}\" names devices of several backends; use the number, or the prefix of the backend:");
+            foreach (int index in answering)
+                message.Append('\n').Append(DeviceLine(index + 1, devices[index]));
+            throw new PlayerException(message.ToString());
+        }
+        return s_outputs.First(entry => entry.Backend == backend).Output;
+    }
+
+    /// <summary>
     /// Turns the <c>-o</c> name, number or ID into the device of the backend: the full ID first, then the
     /// number of the <c>-l</c> list, then the name. Any ALSA PCM name is taken as it is.
     /// </summary>
@@ -88,35 +168,22 @@ public static class Actions
     /// <exception cref="PlayerException">No device, or several, answer to the selector</exception>
     internal static void ResolveOutput(AppConfig config)
     {
-        Backend backend;
+        Backend? backend = null;
         bool numbered;
         string id;
 
         if (config.OutputDevice is not { } selector)
             return;
         config.OutputDevice = null;
-        switch (config.Output)
+        foreach ((Backend listed, OutputTarget output) in s_outputs)
         {
-            case OutputTarget.CoreAudio:
-                backend = Backend.CoreAudio;
-                break;
-            case OutputTarget.Alsa:
-                backend = Backend.Alsa;
-                break;
-            case OutputTarget.Oss:
-                backend = Backend.Oss;
-                break;
-            case OutputTarget.Wasapi:
-                backend = Backend.Wasapi;
-                break;
-            case OutputTarget.Asio:
-                backend = Backend.Asio;
-                break;
-            default:
-                return;
+            if (output == config.Output)
+                backend = listed;
         }
+        if (backend is null)
+            return;
         numbered = selector.Length > 0 && selector.All(char.IsAsciiDigit);
-        id = config.Output == OutputTarget.Alsa && !numbered ? selector : FindDevice(backend, selector, numbered);
+        id = config.Output == OutputTarget.Alsa && !numbered ? selector : FindDevice(backend.Value, selector, numbered);
         switch (config.Output)
         {
             case OutputTarget.CoreAudio:
@@ -188,7 +255,7 @@ public static class Actions
             if (device.Backend != backend)
             {
                 string other = device.Backend.ToString().ToLowerInvariant();
-                throw new PlayerException($"device {selector} of -l is a {other} device: use {other}:{selector}");
+                throw new PlayerException($"device {selector} of -l is a {other} device: use {selector} or {other}:{selector}");
             }
             return device.Id;
         }

@@ -112,7 +112,35 @@ public sealed class ActionsTests
         string backend = first.Backend.ToString().ToLowerInvariant();
         AppConfig mismatched = new AppConfig { Output = other, OutputDevice = "1" };
         PlayerException error = Assert.Throws<PlayerException>(() => Actions.ResolveOutput(mismatched));
-        Assert.Equal($"device 1 of -l is a {backend} device: use {backend}:1", error.Message);
+        Assert.Equal($"device 1 of -l is a {backend} device: use 1 or {backend}:1", error.Message);
+    }
+
+    /// <summary>
+    /// Without a prefix, the <c>-l</c> device a selector names gives the output: by its ID, its number or a name of
+    /// one backend; a name of devices of several backends asks for the number or the prefix
+    /// </summary>
+    [Fact]
+    public void TheListedDeviceGivesTheOutputOfASelectorWithoutPrefix()
+    {
+        Device[] devices =
+        [
+            new Device(Backend.Wasapi, "{0.0.0.00000000}.{a}", "Speakers (USB DAC)", null),
+            new Device(Backend.Wasapi, "{0.0.0.00000000}.{b}", "USB DAC", null),
+            new Device(Backend.Asio, "{12345678-1234-1234-1234-123456789ABC}", "USB DAC", null),
+            new Device(Backend.Asio, "{87654321-1234-1234-1234-123456789ABC}", "Other ASIO", null),
+        ];
+
+        Assert.Equal(OutputTarget.Asio, Actions.OutputOf(devices, "3"));
+        Assert.Equal(OutputTarget.Wasapi, Actions.OutputOf(devices, "1"));
+        Assert.Equal(OutputTarget.Asio, Actions.OutputOf(devices, "{87654321-1234-1234-1234-123456789ABC}"));
+        Assert.Equal(OutputTarget.Asio, Actions.OutputOf(devices, "Other ASIO"));
+        Assert.Equal(OutputTarget.Wasapi, Actions.OutputOf(devices, "Speakers (USB DAC)"));
+        PlayerException several = Assert.Throws<PlayerException>(() => Actions.OutputOf(devices, "USB DAC"));
+        Assert.StartsWith("\"USB DAC\" names devices of several backends; use the number, or the prefix of the backend:", several.Message);
+        Assert.Contains("  2 - USB DAC [wasapi]", several.Message);
+        Assert.Contains("  3 - USB DAC [asio]", several.Message);
+        PlayerException unknown = Assert.Throws<PlayerException>(() => Actions.OutputOf(devices, "5"));
+        Assert.Equal("no output device has the name, number or ID \"5\"; -l lists the output devices", unknown.Message);
     }
 
     /// <summary>

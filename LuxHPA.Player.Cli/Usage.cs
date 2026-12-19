@@ -48,18 +48,11 @@ public static class Usage
         StringBuilder usage = new StringBuilder(
             $"luxplayer {Version} - network audio player for LuxDSP\n\nUsage: luxplayer [options]\n");
 
-        if (windows)
-        {
-            AppendOption(usage, "-o, --output <device>",
-                "Specify output device, default \"default\" (the WASAPI default endpoint), - = output to stdout; " +
-                "otherwise wasapi:<device> or asio:<device>, where <device> is the name or number shown by -l or the full ID");
-        }
-        else
-        {
-            AppendOption(usage, "-o, --output <device>",
-                "Specify output device, default \"default\", - = output to stdout; otherwise the name or number " +
-                "shown by -l, or the full device ID");
-        }
+        AppendOption(usage, "-o, --output <device>",
+            $"Specify output device, default \"default\"{(windows ? " (the WASAPI default endpoint)" : "")}, - = output " +
+            "to stdout; otherwise [<backend>:]<device>, where <device> is the name or number shown by -l or the full " +
+            "device ID and <backend> the backend -l shows for it; the backend is optional, and a name that devices " +
+            "of several backends share needs it, or the number");
         AppendOption(usage, "-l, --list-devices", "List output devices, numbered, with name and backend");
         if (linux)
             AppendOption(usage, "-L, --list-mixers", "List volume controls for the output device given with -o");

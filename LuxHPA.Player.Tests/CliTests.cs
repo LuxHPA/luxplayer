@@ -296,15 +296,22 @@ public sealed class CliTests
     }
 
     /// <summary>
-    /// Outside Windows the <c>wasapi:</c> prefix is part of the device name
+    /// The prefix of a backend of the build selects it on every OS, a prefix of a backend outside the build is
+    /// refused, and a device whose colon follows no backend name keeps it
     /// </summary>
     [Fact]
-    public void PureParserTakesWasapiPrefixAsDeviceOffWindows()
+    public void PureParserTakesTheBackendPrefixOnEveryOs()
     {
-        // Outside Windows a single native backend needs no prefix: the value is a device
-        if (OperatingSystem.IsWindows())
-            return;
-        Assert.Equal("wasapi:id", ParsedConfig("-o", "wasapi:id").OutputDevice);
+        Backend backend = NativeOutput.Backends[0];
+        string name = backend.ToString().ToLowerInvariant();
+        AppConfig prefixed = ParsedConfig("-o", $"{name}:22");
+        Assert.Equal(name, prefixed.Output.ToString().ToLowerInvariant());
+        Assert.Equal("22", prefixed.OutputDevice);
+
+        if (!NativeOutput.Backends.Contains(Backend.Wasapi))
+            AssertParseError("wasapi output is not available in this build", "-o", "wasapi:id");
+        if (NativeOutput.Backends.Count == 1)
+            Assert.Equal("hw:CARD=AUDIO,DEV=0", ParsedConfig("-o", "hw:CARD=AUDIO,DEV=0").OutputDevice);
     }
 
     /// <summary>
@@ -353,10 +360,6 @@ public sealed class CliTests
         Assert.Equal(Access.Exclusive, dop.Access);
         Assert.Equal(DsdFormat.DopPacked24Le, dop.Wasapi.Dop);
 
-        AssertParseError(
-            "-o takes default, -, or wasapi:<device> or asio:<device> with the name or number shown by -l, or the " +
-            "full device ID",
-            "-o", "endpoint-id");
         AssertParseError("-a WASAPI sample format must be 16, 24 or 32", "-a", "::8");
         AssertParseError("-a WASAPI latency must be positive and fit signed 100ns units", "-a", "0");
         AssertParseError("-a WASAPI latency must be positive and fit signed 100ns units", "-a", "922337203685478");
@@ -429,10 +432,9 @@ public sealed class CliTests
         {
             AssertParseError("-p sets the ALSA output thread priority and requires Linux", "-p", "50");
         }
-        string outputError = OperatingSystem.IsWindows()
-            ? "-o takes default, -, or wasapi:<device> or asio:<device> with the name or number shown by -l, or the full device ID"
-            : "-o takes default, -, or the name or number shown by -l, or the full device ID";
-        AssertParseError(outputError, "-o", "a\0b");
+        AssertParseError(
+            "-o takes default, -, or [<backend>:]<device>, where <device> is the name or number shown by -l or the full device ID",
+            "-o", "a\0b");
 
         AppConfig rates = ParsedConfig("-o", "-", "-r", "48000:", "-D", "12:");
         Assert.Equal(0u, rates.RateDelayMs);
