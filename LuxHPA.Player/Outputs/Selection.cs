@@ -367,16 +367,13 @@ internal sealed class Selection
         switch (config.Output)
         {
             case OutputTarget.Alsa:
-            {
                 samples = config.Alsa.Pcm is { } alsaPcm
                     ? [alsaPcm]
                     : [PcmFormat.S32Le, PcmFormat.S24In32Le, PcmFormat.S24PackedLe, PcmFormat.S16Le];
                 access = config.Access == Access.Exclusive ? Access.Exclusive : null;
-                DsdFormat? storage = config.Alsa.Bitstream ?? DeclaredStorage(device, access);
-                dsd = storage is { } taken ? Bitstream.Of(taken) : Bitstream.None;
-                mode = storage?.Mode;
+                dsd = config.Alsa.Bitstream is { } storage ? Bitstream.Of(storage) : Bitstream.None;
+                mode = config.Alsa.Bitstream?.Mode;
                 break;
-            }
             case OutputTarget.Oss:
                 samples = config.Oss.Pcm is { } ossPcm ? [ossPcm] : [PcmFormat.S32Le, PcmFormat.S24PackedLe, PcmFormat.S16Le];
                 dsd = new Bitstream(samples.Where(sample => sample == PcmFormat.S32Le || sample == PcmFormat.S24PackedLe).ToArray(), null, 0);
@@ -477,60 +474,6 @@ internal sealed class Selection
     #region Private methods
 
     /// <summary>
-    /// The storage of the native DSD word <paramref name="query"/> declares for <paramref name="access"/>, or for any
-    /// access when null, that <c>-D :native</c> takes: the word that reaches the highest DSD rate, then the one with
-    /// the most rates, then the widest, then the first the query lists. Only the rates that hold whole words count.
-    /// </summary>
-    /// <param name="query">What the device takes</param>
-    /// <param name="access">The access the open asks for, null for any</param>
-    /// <returns>The storage, null when the device declares no native DSD</returns>
-    private static DsdFormat? DeclaredStorage(DeviceQuery query, Access? access)
-    {
-        DsdFormat? best = null;
-        uint bestBits = 0;
-        uint bestHighest = 0;
-        int bestCount = 0;
-
-        foreach (Support support in query.Supports)
-        {
-            uint bits;
-            uint highest;
-            int count;
-
-            if (support.Kind != SupportKind.NativeDsd || (access is not null && support.Access != Access.Any && support.Access != access))
-                continue;
-            DsdFormat? word = (DsdWord)support.Format switch
-            {
-                DsdWord.U8 => DsdFormat.U8,
-                DsdWord.U16Le => DsdFormat.U16Le,
-                DsdWord.U16Be => DsdFormat.U16Be,
-                DsdWord.U32Le => DsdFormat.U32Le,
-                DsdWord.U32Be => DsdFormat.U32Be,
-                _ => null,
-            };
-            if (word is not { } storage)
-                continue;
-            bits = Bitstream.Of(storage).Bits;
-            highest = 0;
-            count = 0;
-            foreach (uint rate in support.Rates)
-            {
-                if (rate == 0 || rate % bits != 0)
-                    continue;
-                highest = Math.Max(highest, rate);
-                count++;
-            }
-            if (count == 0 || (highest, count, bits).CompareTo((bestHighest, bestCount, bestBits)) <= 0)
-                continue;
-            best = storage;
-            bestBits = bits;
-            bestHighest = highest;
-            bestCount = count;
-        }
-        return best;
-    }
-
-    /// <summary>
     /// DSD bit rates per channel, DSD64 and higher on the 44.1 and 48 kHz families
     /// </summary>
     /// <returns>The rates, the 44.1 kHz family first, each lowest first</returns>
@@ -598,7 +541,8 @@ internal static class Endpoints
     /// <summary>
     /// One read of the device of <paramref name="config"/>, which keeps nothing open.
     /// Stdout has no device. On Android the PCM rates above the maximum rate are dropped, with the
-    /// PCM supports left without a rate.
+    /// PCM supports left without a rate. With ALSA and <c>-D :native</c>, the DSD storage of
+    /// <paramref name="config"/> becomes the one of the native word the read declares.
     /// </summary>
     /// <param name="config">The configuration</param>
     /// <param name="query">What the device takes, null on an error</param>
@@ -634,7 +578,63 @@ internal static class Endpoints
             }
             query = query with { Supports = [.. supports] };
         }
+        if (config.Output == OutputTarget.Alsa && config.Alsa.NativeDsd)
+            config.Alsa.Bitstream = DeclaredStorage(query!, config.Access == Access.Exclusive ? Access.Exclusive : null);
         return null;
+    }
+
+    /// <summary>
+    /// The storage of the native DSD word <paramref name="query"/> declares for <paramref name="access"/>, or for any
+    /// access when null, that <c>-D :native</c> takes: the word that reaches the highest DSD rate, then the one with
+    /// the most rates, then the widest, then the first the query lists. Only the rates that hold whole words count.
+    /// </summary>
+    /// <param name="query">What the device takes</param>
+    /// <param name="access">The access the open asks for, null for any</param>
+    /// <returns>The storage, null when the device declares no native DSD</returns>
+    internal static DsdFormat? DeclaredStorage(DeviceQuery query, Access? access)
+    {
+        DsdFormat? best = null;
+        uint bestBits = 0;
+        uint bestHighest = 0;
+        int bestCount = 0;
+
+        foreach (Support support in query.Supports)
+        {
+            uint bits;
+            uint highest;
+            int count;
+
+            if (support.Kind != SupportKind.NativeDsd || (access is not null && support.Access != Access.Any && support.Access != access))
+                continue;
+            DsdFormat? word = (DsdWord)support.Format switch
+            {
+                DsdWord.U8 => DsdFormat.U8,
+                DsdWord.U16Le => DsdFormat.U16Le,
+                DsdWord.U16Be => DsdFormat.U16Be,
+                DsdWord.U32Le => DsdFormat.U32Le,
+                DsdWord.U32Be => DsdFormat.U32Be,
+                _ => null,
+            };
+            if (word is not { } storage)
+                continue;
+            bits = Bitstream.Of(storage).Bits;
+            highest = 0;
+            count = 0;
+            foreach (uint rate in support.Rates)
+            {
+                if (rate == 0 || rate % bits != 0)
+                    continue;
+                highest = Math.Max(highest, rate);
+                count++;
+            }
+            if (count == 0 || (highest, count, bits).CompareTo((bestHighest, bestCount, bestBits)) <= 0)
+                continue;
+            best = storage;
+            bestBits = bits;
+            bestHighest = highest;
+            bestCount = count;
+        }
+        return best;
     }
 
     /// <summary>
@@ -677,7 +677,7 @@ internal static class Endpoints
         }
         OutputConfig device = OutputConfig(config);
         NativeRequests requests = new NativeRequests(
-            (uint)(device.PcmFormat ?? 0), device.DsdFormat, config.Access, config.Volume,
+            (uint)(device.PcmFormat ?? 0), device.DsdFormat ?? DsdFormat.DopS32LeftLe, config.Access, config.Volume,
             config.Output);
         NativeOwner owner = new NativeOwner(new NativeDevice(device), requests, NativeLimits.Default, reactor, out ports);
         run = () => owner.Run(clock);

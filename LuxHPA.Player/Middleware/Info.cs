@@ -241,7 +241,7 @@ internal static class Info
                     _ => OutputIo.Auto,
                 };
                 priority = alsa.Priority;
-                dsd = alsa.Bitstream is { } storage ? DsdStorage(storage) : new DsdOutput.Native { Word = null };
+                dsd = alsa.Bitstream is { } storage ? DsdStorage(storage) : null;
                 break;
             }
             case OutputTarget.Oss:
@@ -264,10 +264,10 @@ internal static class Info
                 break;
             case OutputTarget.Asio:
                 mixer = config.Asio.VolumeEndpoint is { } endpoint ? Text(endpoint) : null;
-                // Native DSD in the word the driver declares
+                // The binding takes the DSD bytes of the driver in 32-bit words, in time order
                 dsd = config.Asio.DsdMode == BitstreamMode.Dop
                     ? new DsdOutput.Dop { Carrier = null }
-                    : new DsdOutput.Native { Word = null };
+                    : new DsdOutput.Native { Word = DsdWord.U32Be };
                 break;
         }
         return new StartOptions

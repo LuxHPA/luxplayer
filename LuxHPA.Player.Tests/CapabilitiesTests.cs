@@ -157,7 +157,6 @@ public class CapabilitiesTests
     public void AlsaNativeTakesTheWordTheDeviceDeclares()
     {
         AppConfig config = Config(OutputTarget.Alsa, true);
-        config.Alsa.Bitstream = null;
         Support pcm = new Support(SupportKind.Pcm, (uint)PcmFormat.S32Le, Access.Any, [44_100u], 0, 0);
         DeviceQuery words = new DeviceQuery(null, null,
         [
@@ -165,6 +164,12 @@ public class CapabilitiesTests
             new Support(SupportKind.NativeDsd, (uint)DsdWord.U8, Access.Any, [2_822_400u, 5_644_800u, 11_289_600u], 0, 0),
             new Support(SupportKind.NativeDsd, (uint)DsdWord.U32Be, Access.Any, [2_822_400u, 5_644_800u, 11_289_600u, 22_579_200u], 0, 0),
         ], false, null, null);
+        DeviceQuery pcmOnly = new DeviceQuery(null, null, [pcm], false, null, null);
+
+        Assert.Equal(DsdFormat.U32Be, Endpoints.DeclaredStorage(words, null));
+        Assert.Null(Endpoints.DeclaredStorage(pcmOnly, null));
+
+        config.Alsa.Bitstream = DsdFormat.U32Be;
         Selection selection = Selection.Read(config, words);
         Capabilities capabilities = Capabilities(config, selection);
 
@@ -172,7 +177,8 @@ public class CapabilitiesTests
         Assert.Equal(22_579_200u, DsdRates(capabilities).Max());
         AssertEveryAdvertisedFormatBinds(selection, capabilities);
 
-        Selection none = Selection.Read(config, new DeviceQuery(null, null, [pcm], false, null, null));
+        config.Alsa.Bitstream = null;
+        Selection none = Selection.Read(config, pcmOnly);
         Assert.Null(none.DsdMode);
         Assert.Empty(DsdRates(Capabilities(config, none)));
     }

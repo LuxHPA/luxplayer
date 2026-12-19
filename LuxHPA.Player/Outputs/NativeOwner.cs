@@ -42,14 +42,13 @@ internal enum Progress
 /// </summary>
 /// <param name="Pcm">The PCM format to open in; 0 tries the backend's order. Android, whose drivers take one exact
 /// representation, asks for each of <see cref="AndroidSettings.PcmOrder"/> until one opens.</param>
-/// <param name="Dsd">The DSD storage a bitstream opens in; null, for <c>-D :native</c>, asks for each native storage
-/// of the word width of the binding until one opens, the device declaring the words it takes</param>
+/// <param name="Dsd">The DSD storage a bitstream opens in</param>
 /// <param name="Access">The access the configuration asks for</param>
 /// <param name="Volume">Who applies the volume</param>
 /// <param name="Backend">The backend of the output: ALSA and Android hold two device buffers of
 /// content before starting, ASIO two driver buffers, the others none, and each drains before a
 /// format change in its own way.</param>
-internal readonly record struct NativeRequests(uint Pcm, DsdFormat? Dsd, Access Access, VolumeMode Volume, OutputTarget Backend);
+internal readonly record struct NativeRequests(uint Pcm, DsdFormat Dsd, Access Access, VolumeMode Volume, OutputTarget Backend);
 
 /// <summary>
 /// Bounds of the native owner loop
@@ -453,16 +452,6 @@ internal sealed class NativeStream
 /// </summary>
 internal sealed class NativeOwner
 {
-    #region Static fields
-
-    /// <summary>
-    /// The native DSD storages <c>-D :native</c> asks for, a word width at a time
-    /// </summary>
-    private static readonly DsdFormat[] s_nativeStorages =
-        [DsdFormat.U8, DsdFormat.U16Le, DsdFormat.U16Be, DsdFormat.U32Le, DsdFormat.U32Be];
-
-    #endregion
-
     #region Fields
 
     /// <summary>
@@ -754,8 +743,6 @@ internal sealed class NativeOwner
     {
         OutputFailure? openFailure = null;
         IAudioOutput? output = null;
-        SampleKind kind;
-        uint[] formats;
         OutputRepresentation? representation = null;
         EndpointError? refused = null;
         OpenedOutput opened;
@@ -764,31 +751,28 @@ internal sealed class NativeOwner
         StreamEncoding encoding;
         ulong startFrames;
 
-        if (binding.AsBitstream is { } bitstream)
+        if (binding.IsBitstream)
         {
-            kind = SampleKind.Dsd;
-            formats = this._requests.Dsd is { } storage
-                ? [(uint)storage]
-                : [.. s_nativeStorages.Where(native => native.Mode == bitstream.Mode).Select(native => (uint)native)];
+            openFailure = this._device.Open(new OutputRequest(binding.ClientRate, SampleKind.Dsd, (uint)this._requests.Dsd, 0), out output);
         }
         else
         {
-            kind = SampleKind.Pcm;
-            formats = this._requests.Backend == OutputTarget.Android
-                ? [.. AndroidSettings.PcmOrder.Select(sample => (uint)sample)]
-                : [this._requests.Pcm];
-        }
-        // The first format that opens; else the last failure other than a refusal, or the refusal
-        foreach (uint format in formats)
-        {
-            OutputFailure? attempt = this._device.Open(new OutputRequest(binding.ClientRate, kind, format, 0), out output);
-            if (attempt is null)
+            PcmFormat[] samples = this._requests.Backend == OutputTarget.Android
+                ? AndroidSettings.PcmOrder
+                : [(PcmFormat)this._requests.Pcm];
+            // The first sample that opens; else the last failure other than a refusal,
+            // or the refusal
+            foreach (PcmFormat sample in samples)
             {
-                openFailure = null;
-                break;
+                OutputFailure? attempt = this._device.Open(new OutputRequest(binding.ClientRate, SampleKind.Pcm, (uint)sample, 0), out output);
+                if (attempt is null)
+                {
+                    openFailure = null;
+                    break;
+                }
+                if (openFailure is null || attempt.Value.Status != OutputStatus.Refused)
+                    openFailure = attempt;
             }
-            if (openFailure is null || attempt.Value.Status != OutputStatus.Refused)
-                openFailure = attempt;
         }
         if (openFailure is { } failed)
             return this.Emit(EndpointEvent.OpenFailed(EndpointError.FromNative(failed)));

@@ -722,7 +722,7 @@ internal sealed class Client
         {
             Log.Write(LogComponent.Middleware, LogLevel.Info, $"-D with software volume: DSD is not announced, the server sends PCM");
         }
-        else if (config.Dop && config.Output == OutputTarget.Alsa && config.Alsa.Bitstream is null && selection.DsdMode is null)
+        else if (config.Dop && config.Output == OutputTarget.Alsa && config.Alsa.NativeDsd && config.Alsa.Bitstream is null)
         {
             Log.Write(LogComponent.Middleware, LogLevel.Warn, $"-D :native: the device declares no native DSD; DSD is not announced");
         }

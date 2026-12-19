@@ -619,6 +619,7 @@ public static class Options
             switch (this._config.Output)
             {
                 case OutputTarget.Alsa:
+                    this._config.Alsa.NativeDsd = format == "native";
                     this._config.Alsa.Bitstream = format switch
                     {
                         "dop" => DsdFormat.DopS32LeftLe,
