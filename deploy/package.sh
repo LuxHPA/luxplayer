@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 # Builds the LuxPlayer archive of one platform, on a host of that platform, in <artifacts>:
-#   luxplayer-<platform>.tar.gz, or luxplayer-windows-x64.zip, with one folder luxplayer/ holding
+#   luxplayer-<platform>.tar.gz, or luxplayer-windows-<arch>.zip, with one folder luxplayer/ holding
 #     luxplayer[.exe]   the player, published self-contained as one executable;
 #     the output library next to it: libluxoutput.so, libluxoutput.dylib or luxoutput.dll;
 #     on FreeBSD, the libunwind libraries of the build host next to it, which the player finds through its
@@ -14,13 +14,13 @@
 # <work> holds the build.
 #
 # <sources> holds the clones of luxplayer, luxoutput and luxprotocol side by side. The output library is built by
-# cargo for the host: Linux builds in the Debian bullseye container of deploy/linux/Dockerfile, so the library asks
-# for the glibc of bullseye. Windows builds in the MSYS2 bash of a Visual Studio developer
-# shell and adds ASIO.
+# cargo for the host, or for Intel on an Apple Silicon Mac: Linux builds in the Debian bullseye container of
+# deploy/linux/Dockerfile, so the library asks for the glibc of bullseye. Windows builds in the MSYS2 bash of a
+# Visual Studio developer shell of its processor and adds ASIO.
 #
 # Usage: deploy/package.sh <sources> <work> <artifacts> <version> <rid>
-#   rid: linux-x64 linux-arm64 osx-arm64 win-x64 freebsd.15-x64
-# Environment, on win-x64:
+#   rid: linux-x64 linux-arm64 osx-arm64 osx-x64 win-x64 win-arm64 freebsd.15-x64
+# Environment, on Windows:
 #   ASIO_SDK_ROOT  the Steinberg ASIO SDK folder, the one holding common/asio.h
 set -euo pipefail
 
@@ -52,22 +52,39 @@ case "$rid" in
   linux-x64)      platform=linux-x64;   archive=tar.gz; library=libluxoutput.so;    service=linux ;;
   linux-arm64)    platform=linux-arm64; archive=tar.gz; library=libluxoutput.so;    service=linux ;;
   osx-arm64)      platform=macos-arm64; archive=tar.gz; library=libluxoutput.dylib; service=macos ;;
+  osx-x64)        platform=macos-x64;   archive=tar.gz; library=libluxoutput.dylib; service=macos ;;
   freebsd.15-x64) platform=freebsd-x64; archive=tar.gz; library=libluxoutput.so;    service=freebsd ;;
-  win-x64)        platform=windows-x64; archive=zip;    library=luxoutput.dll;      service= ;;
+  win-x64)        platform=windows-x64;   archive=zip; library=luxoutput.dll;     service= ;;
+  win-arm64)      platform=windows-arm64; archive=zip; library=luxoutput.dll;     service= ;;
   *) echo "unknown runtime identifier: $rid" >&2; exit 2 ;;
 esac
 
+# The Rust target of the output library when it is not the processor of the host.
+cargo_target=
+if [ "$rid" = osx-x64 ]; then
+  cargo_target=x86_64-apple-darwin
+  # The cargo of the rustup toolchain, which holds the standard library of the target, before any other cargo.
+  command -v rustup >/dev/null || { echo "missing: rustup" >&2; exit 1; }
+  rustup target list --installed | grep -qx "$cargo_target" || { echo "missing rust target: $cargo_target" >&2; exit 1; }
+  PATH="$(dirname "$(rustup which cargo)"):$PATH"
+fi
+
 asio=false
-if [ "$rid" = win-x64 ]; then
+case "$rid" in
+  win-x64)   msvc_arch=x64;   msvc_host=Hostx64;   linker_variable=CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER ;;
+  win-arm64) msvc_arch=arm64; msvc_host=Hostarm64; linker_variable=CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER ;;
+  *)         msvc_arch= ;;
+esac
+if [ -n "$msvc_arch" ]; then
   # The ASIO shim compiles with the compiler of the developer shell and links the static C++ runtime, as the Rust
   # code links the static C runtime.
   [ -f "${ASIO_SDK_ROOT:-}/common/asio.h" ] || { echo "ASIO_SDK_ROOT does not name the ASIO SDK" >&2; exit 1; }
   [ -n "${VCToolsInstallDir:-}" ] || { echo "run from a Visual Studio developer shell" >&2; exit 1; }
   export CXX=cl.exe AR=lib.exe
   # The linker of Visual Studio by its path: the link of MSYS2 comes first on the PATH of bash.
-  export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER="${VCToolsInstallDir}bin\\Hostx64\\x64\\link.exe"
+  export "$linker_variable=${VCToolsInstallDir}bin\\$msvc_host\\$msvc_arch\\link.exe"
   # The flags are separated by the unit separator: the path of Visual Studio holds spaces.
-  export CARGO_ENCODED_RUSTFLAGS=$'-Ctarget-feature=+crt-static\x1f-L\x1fnative='"${VCToolsInstallDir}lib\\x64"
+  export CARGO_ENCODED_RUSTFLAGS=$'-Ctarget-feature=+crt-static\x1f-L\x1fnative='"${VCToolsInstallDir}lib\\$msvc_arch"
   asio=true
 fi
 
@@ -91,7 +108,8 @@ if [ "$rid" = freebsd.15-x64 ]; then
   host=(-p:SingleFileHostSourcePath="$work/host/singlefilehost")
 fi
 dotnet publish "$repo/LuxHPA.Player.Cli/LuxHPA.Player.Cli.csproj" -nodeReuse:false -c Release -r "$rid" --self-contained \
-  -p:Version="$version" -p:DebugType=embedded -p:LuxOutputAsio="$asio" ${host[@]+"${host[@]}"} \
+  -p:Version="$version" -p:DebugType=embedded -p:LuxOutputAsio="$asio" -p:LuxOutputTarget="$cargo_target" \
+  ${host[@]+"${host[@]}"} \
   --artifacts-path "$work/artifacts" -o "$root"
 [ -f "$root/$library" ] || { echo "missing $library in the publish" >&2; exit 1; }
 
@@ -106,7 +124,7 @@ mkdir -p "$root/doc/licenses/luxplayer" "$root/doc/licenses/dotnet"
 cp "$repo/docs/luxplayer.1" "$repo/docs/luxplayer.pdf" "$root/doc/"
 cp "$repo/LICENSE" "$root/doc/licenses/luxplayer/LICENSE"
 cp "$notices/LICENSE.TXT" "$notices/THIRD-PARTY-NOTICES.TXT" "$root/doc/licenses/dotnet/"
-if [ "$rid" = win-x64 ]; then
+if [ "$asio" = true ]; then
   mkdir -p "$root/doc/licenses/asio"
   cp "$ASIO_SDK_ROOT/LICENSE.txt" "$root/doc/licenses/asio/LICENSE.txt"
 fi
