@@ -107,6 +107,20 @@ public sealed class NativeOwnerTests
     }
 
     /// <summary>
+    /// ASIO holds two driver buffers of content before starting: its periods, of a ring of several
+    /// </summary>
+    [Fact]
+    public void AsioStartsOnTwoDriverBuffers()
+    {
+        WithFixture(false, (owner, ports, _, _, _) =>
+        {
+            EndpointEvent opened = OpenedEvent(owner, ports);
+            Assert.Null(opened.Failure);
+            Assert.Equal(OutputFrames.Pcm(new PcmFrames(2 * FakeOutput.PeriodFrames)), opened.Opened!.StartFrames);
+        }, backend: OutputTarget.Asio);
+    }
+
+    /// <summary>
     /// An output lost while it plays closes and returns the executor with a failure that reopens
     /// </summary>
     [Fact]
@@ -361,8 +375,9 @@ public sealed class NativeOwnerTests
     /// <param name="refuses">Whether the device refuses every open</param>
     /// <param name="test">The test</param>
     /// <param name="frames">The frames of content</param>
-    private static void WithFixture(bool refuses, Fixture test, int frames = 1) =>
-        WithStream(refuses, (owner, ports, device, control, parked, _) => test(owner, ports, device, control, parked), frames, true);
+    /// <param name="backend">The backend the owner drives</param>
+    private static void WithFixture(bool refuses, Fixture test, int frames = 1, OutputTarget backend = OutputTarget.Alsa) =>
+        WithStream(refuses, (owner, ports, device, control, parked, _) => test(owner, ports, device, control, parked), frames, true, backend);
 
     /// <summary>
     /// Runs <paramref name="test"/> on an owner over a fake device and a renderer that holds
@@ -372,7 +387,9 @@ public sealed class NativeOwnerTests
     /// <param name="test">The test</param>
     /// <param name="frames">The frames of content</param>
     /// <param name="finish">Whether the content is finished before the test</param>
-    private static void WithStream(bool refuses, StreamFixture test, int frames, bool finish = false)
+    /// <param name="backend">The backend the owner drives</param>
+    private static void WithStream(
+        bool refuses, StreamFixture test, int frames, bool finish = false, OutputTarget backend = OutputTarget.Alsa)
     {
         Assert.Null(new PoolLayout(
             new SlotCount(2), new StorageBytes(32), new SegmentCount(1), new RecordCount(1), new RecordCount(4),
@@ -413,7 +430,7 @@ public sealed class NativeOwnerTests
         }
         FakeDevice device = new FakeDevice(refuses);
         NativeOwner owner = new NativeOwner(
-            device, new NativeRequests((uint)PcmFormat.S32Le, DsdFormat.DopS32LeftLe, Access.Shared, VolumeMode.Software, OutputTarget.Alsa),
+            device, new NativeRequests((uint)PcmFormat.S32Le, DsdFormat.DopS32LeftLe, Access.Shared, VolumeMode.Software, backend),
             new NativeLimits(8, TimeSpan.FromMilliseconds(1), TimeSpan.FromSeconds(2)), () => { }, out EndpointPorts? ports);
         test(owner, ports, device, control, parked, new Source(producer, renderStorage));
         if (!finish)
@@ -519,6 +536,11 @@ public sealed class NativeOwnerTests
         /// </summary>
         public const ulong BufferFrames = 8;
 
+        /// <summary>
+        /// The frames of a period
+        /// </summary>
+        public const ulong PeriodFrames = 2;
+
         #endregion
 
         #region Fields
@@ -611,7 +633,7 @@ public sealed class NativeOwnerTests
 
         /// <inheritdoc/>
         public OpenedOutput Opened { get; } = new OpenedOutput(
-            1, BufferFrames, 2, SampleKind.Pcm, (uint)PcmFormat.S32Le, 8, Access.Shared, false, 0, false, null, 0);
+            1, BufferFrames, PeriodFrames, SampleKind.Pcm, (uint)PcmFormat.S32Le, 8, Access.Shared, false, 0, false, null, 0);
 
         /// <summary>
         /// The frames written into the ring

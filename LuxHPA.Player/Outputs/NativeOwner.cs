@@ -46,8 +46,8 @@ internal enum Progress
 /// <param name="Access">The access the configuration asks for</param>
 /// <param name="Volume">Who applies the volume</param>
 /// <param name="Backend">The backend of the output: ALSA and Android hold two device buffers of
-/// content before starting, the others none, and each drains before a format change in its own
-/// way.</param>
+/// content before starting, ASIO two driver buffers, the others none, and each drains before a
+/// format change in its own way.</param>
 internal readonly record struct NativeRequests(uint Pcm, DsdFormat Dsd, Access Access, VolumeMode Volume, OutputTarget Backend);
 
 /// <summary>
@@ -749,7 +749,7 @@ internal sealed class NativeOwner
         OpenedEndpoint endpoint;
         OutputRepresentation played;
         StreamEncoding encoding;
-        ulong startBuffers;
+        ulong startFrames;
 
         if (binding.IsBitstream)
         {
@@ -799,9 +799,15 @@ internal sealed class NativeOwner
             output.Dispose();
             return this.Emit(EndpointEvent.OpenFailed(openError));
         }
-        // ALSA and Android buffer two device buffers of content before starting
-        startBuffers = this._requests.Backend == OutputTarget.Alsa || this._requests.Backend == OutputTarget.Android ? 2UL : 0UL;
-        endpoint = new OpenedEndpoint(binding, binding.Frames(opened.BufferFrames * startBuffers), opened);
+        // ALSA and Android buffer two device buffers of content before starting, ASIO two driver
+        // buffers, which are its periods
+        if (this._requests.Backend == OutputTarget.Alsa || this._requests.Backend == OutputTarget.Android)
+            startFrames = 2 * opened.BufferFrames;
+        else if (this._requests.Backend == OutputTarget.Asio)
+            startFrames = 2 * opened.PeriodFrames;
+        else
+            startFrames = 0;
+        endpoint = new OpenedEndpoint(binding, binding.Frames(startFrames), opened);
         played = representation!.Value;
         this._stream = new NativeStream(output, endpoint, played, this._limits, this._requests.Backend);
         switch (played.Kind)
