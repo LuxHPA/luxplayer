@@ -191,16 +191,12 @@ internal static class Info
         };
     }
 
-    #endregion
-
-    #region Private methods
-
     /// <summary>
     /// The start options of <paramref name="config"/> that shape the output
     /// </summary>
     /// <param name="config">The configuration the player started with</param>
     /// <returns>The start options</returns>
-    private static StartOptions Options(AppConfig config)
+    public static StartOptions Options(AppConfig config)
     {
         DeviceSample? pcmSample = null;
         string? mixer = null;
@@ -288,6 +284,10 @@ internal static class Info
             DsdSwitchDelayMs = config.DsdDelayMs,
         };
     }
+
+    #endregion
+
+    #region Private methods
 
     /// <summary>
     /// What <paramref name="device"/> takes, as the output library read it

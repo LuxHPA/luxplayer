@@ -109,12 +109,25 @@ internal sealed class OutputRun
     /// <returns>A <c>Prepare</c> in a format the kept read does not offer, for a new read; null otherwise</returns>
     public ControlMessage.Prepare? Run(ControlMessage.Prepare prepare)
     {
+        Declared declared = this._client.Declared;
+        // The selection of the last read serves while it offers this format
+        Selection? cached = declared.Selection;
+        EndpointError? failure = null;
+        DeviceQuery? query = null;
         RunEnd end;
 
+        declared.Selection = null;
+        if (cached is not null && (AudioStreams.CanonicalFormat(prepare.Format, out CanonicalAudioFormat format) is not null
+                                   || cached.BindingFor(format, new EndpointEpoch(2)) is null))
+            cached = null;
+        // A new read comes before the output, which opens what the read resolved
+        if (cached is null)
+            failure = Endpoints.QueryDevice(this._config, out query);
         try
         {
             this.CreateOutput(out EndpointPorts ports, out Parked parked);
-            if (this.SetUp(prepare, ports, parked, out Selection selection, out PcmBinding binding) is { } setupFailure)
+            if (this.SetUp(cached, failure, query, ports, parked, out Selection selection, out PcmBinding binding)
+                is { } setupFailure)
             {
                 this.Abort(ports, parked);
                 end = new RunEnd(prepare.Epoch, setupFailure, null, null);
@@ -412,39 +425,26 @@ internal sealed class OutputRun
     }
 
     /// <summary>
-    /// Takes the selection for <paramref name="prepare"/>: that of the last read while it offers the format, else a new
-    /// read, whose formats and device are declared again when they changed. Then sets the engine up on it
+    /// Takes the selection: <paramref name="cached"/> when there is one, else that of the new read, whose formats and
+    /// device are declared again when they changed. Then sets the engine up on it
     /// </summary>
-    /// <param name="prepare">The first epoch to play</param>
+    /// <param name="cached">The selection of the last read, null when the run read the device again</param>
+    /// <param name="failure">How the new read failed, if it did</param>
+    /// <param name="query">What the new read found</param>
     /// <param name="ports">The ports of the output owner</param>
     /// <param name="parked">The parked executor</param>
     /// <param name="selection">The selection taken</param>
     /// <param name="binding">The binding the engine starts with</param>
     /// <returns>The error of the setup, null when the engine is set up</returns>
     private ClientException? SetUp(
-        ControlMessage.Prepare prepare, EndpointPorts ports, Parked parked, out Selection selection, out PcmBinding binding)
+        Selection? cached, EndpointError? failure, DeviceQuery? query, EndpointPorts ports, Parked parked,
+        out Selection selection, out PcmBinding binding)
     {
-        Declared declared = this._client.Declared;
-        // The selection of the last read serves while it offers this format
-        Selection? cached = declared.Selection;
-        EndpointError? failure = null;
-        DeviceQuery? query = null;
-
         binding = default;
-        declared.Selection = null;
-        if (cached is not null && (AudioStreams.CanonicalFormat(prepare.Format, out CanonicalAudioFormat format) is not null
-                                   || cached.BindingFor(format, new EndpointEpoch(2)) is null))
-            cached = null;
         if (cached is not null)
-        {
             selection = cached;
-        }
-        else
-        {
-            failure = Endpoints.QueryDevice(this._config, out query);
-            if (Client.QualifySelection(this._config, ports, failure, query, out selection) is { } refused)
-                return ClientException.Prepare(refused);
-        }
+        else if (Client.QualifySelection(this._config, ports, failure, query, out selection) is { } refused)
+            return ClientException.Prepare(refused);
         try
         {
             if (cached is null)
@@ -459,7 +459,8 @@ internal sealed class OutputRun
     }
 
     /// <summary>
-    /// Declares the formats a new read found, and the device as it found it, when they replace what was declared
+    /// Declares the formats a new read found, and the device as it found it, when they replace what was declared;
+    /// and the DSD output of the start options, when the read resolved another word
     /// </summary>
     /// <param name="selection">The selection of the read</param>
     /// <param name="failure">How the device read failed, if it did</param>
@@ -468,19 +469,26 @@ internal sealed class OutputRun
     {
         Declared declared = this._client.Declared;
         SessionId session = this._link.Session;
-        DeviceInfo device;
+        PlayerInfo info = declared.Info with
+        {
+            Options = declared.Info.Options with { Dsd = Info.Options(this._config).Dsd },
+        };
 
-        if (Client.Capabilities(this._config, selection, out Capabilities accepted) is not null
-            || accepted == declared.Capabilities)
+        if (Client.Capabilities(this._config, selection, out Capabilities accepted) is null
+            && accepted != declared.Capabilities)
+        {
+            declared.Capabilities = accepted;
+            this._link.Send(new ControlMessage.CapabilitiesChanged { Session = session, Capabilities = accepted });
+            // The device as that read found it, with the buffer of the last open
+            info = info with
+            {
+                Device = Info.Device(this._config, failure, query) with { Applied = declared.Info.Device.Applied },
+            };
+        }
+        if (info == declared.Info)
             return;
-        declared.Capabilities = accepted;
-        this._link.Send(new ControlMessage.CapabilitiesChanged { Session = session, Capabilities = accepted });
-        // The device as that read found it, with the buffer of the last open
-        device = Info.Device(this._config, failure, query) with { Applied = declared.Info.Device.Applied };
-        if (device == declared.Info.Device)
-            return;
-        declared.Info = declared.Info with { Device = device };
-        this._link.Send(new ControlMessage.PlayerInfoChanged { Session = session, Info = declared.Info });
+        declared.Info = info;
+        this._link.Send(new ControlMessage.PlayerInfoChanged { Session = session, Info = info });
     }
 
     /// <summary>
