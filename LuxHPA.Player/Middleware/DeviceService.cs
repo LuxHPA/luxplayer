@@ -323,6 +323,9 @@ internal sealed class DeviceService : IDisposable
             else
             {
                 failure = Endpoints.QueryDevice(config, out query);
+                if (failure is { } firstFailure)
+                    Log.Write(LogComponent.Output, LogLevel.Warn,
+                        $"device {device.Id ?? "default"}: the {probe.Access.ToString().ToLowerInvariant()} read failed: {firstFailure}");
                 // The supports of the second read that the first lacks join it; when the second read fails, the first
                 // stands alone
                 if (failure is null && s_secondReads.TryGetValue(device.Backend.Kind, out (DeviceAccess Access, DsdChoice Dsd) second)
