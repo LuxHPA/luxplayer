@@ -86,8 +86,8 @@ internal static class Discovery
     #region Private methods
 
     /// <summary>
-    /// Sends a request and collects the answers for 1 s, one for each server: a server reached through several
-    /// interfaces answers each request
+    /// Sends a request and collects the answers for 1 s, one for each server, known by its name and its port: a server
+    /// reached through several interfaces answers each request, from the address of each, and the first one counts
     /// </summary>
     /// <returns>The servers that answered</returns>
     private static List<Found> Ask()
@@ -130,7 +130,7 @@ internal static class Discovery
             if (DiscoverAnswer.Read(buffer.AsSpan(0, received)) is not { } answer)
                 continue;
             string address = answer.Address ?? ((IPEndPoint)sender).Address.ToString();
-            if (!found.Any(known => known.Address == address && known.Answer.Port == answer.Port))
+            if (!found.Any(known => known.Answer.Name == answer.Name && known.Answer.Port == answer.Port))
                 found.Add(new Found(answer, address));
         }
         return found;
