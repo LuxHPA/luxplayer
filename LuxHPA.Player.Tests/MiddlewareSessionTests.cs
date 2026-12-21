@@ -74,7 +74,7 @@ public sealed class MiddlewareSessionTests
     [Fact]
     public void SessionPlaysEpochsAndReconnectsUntilRefused()
     {
-        using FakeServer server = FakeServer.Start("middleware-session", "--rates", "44100,48000", "-d", "middleware=info");
+        using FakeServer server = FakeServer.Start(Stdout(44_100, 48_000), "-d", "middleware=info");
         ControlMessage.Hello hello = server.Handshake();
         ControlMessage.Prepared prepared;
         ControlMessage.PrepareFailed failed;
@@ -83,13 +83,12 @@ public sealed class MiddlewareSessionTests
         ControlMessage.Heartbeat beat;
         ControlMessage.Hello again;
 
-        Assert.Equal("middleware-session", hello.PlayerId);
-        Assert.Equal("middleware-session", hello.Name);
+        Assert.Matches("^luxplayer-[0-9a-f]{16}$", hello.PlayerId);
         Assert.Equal(ProtocolVersion.Current, hello.ProtocolVersion);
-        Assert.Contains(Pcm(48_000), hello.Capabilities!.Formats.AsSpan().ToArray());
-        Assert.Contains(Pcm(44_100), hello.Capabilities.Formats.AsSpan().ToArray());
-        Assert.DoesNotContain(hello.Capabilities.Formats.AsSpan().ToArray(), format => format is AudioFormat.Opus);
-        Assert.Null(hello.Info.Device!.Capabilities);
+        Assert.Contains(Pcm(48_000), server.Capabilities!.Formats.AsSpan().ToArray());
+        Assert.Contains(Pcm(44_100), server.Capabilities.Formats.AsSpan().ToArray());
+        Assert.DoesNotContain(server.Capabilities.Formats.AsSpan().ToArray(), format => format is AudioFormat.Opus);
+        Assert.Null(server.Info!.Device!.Capabilities);
 
         // Between epochs: the lines the player logs come unasked, the level of the log applies at once, and the heartbeat
         Assert.Equal(LogLevel.Info, server.ExpectLog(line => line.Message.Contains("ready on")).Level);
@@ -160,10 +159,10 @@ public sealed class MiddlewareSessionTests
         // A broken connection is reconnected, a duplicate player ID is retried, and another refusal ends the player
         server.Disconnect();
         again = server.AcceptHello();
-        Assert.Equal("middleware-session", again.PlayerId);
+        Assert.Equal(hello.PlayerId, again.PlayerId);
         server.Send(new ControlMessage.Reject { Code = RejectCode.DuplicatePlayerId, Message = "taken" });
         again = server.AcceptHello();
-        Assert.Equal("middleware-session", again.PlayerId);
+        Assert.Equal(hello.PlayerId, again.PlayerId);
         server.Send(new ControlMessage.Reject { Code = RejectCode.IdentityCollision, Message = "collides" });
         Assert.Equal(1, server.WaitForExit());
         Assert.Contains("middleware rejected player (DuplicatePlayerId): taken; retrying in", server.Errors);
@@ -179,7 +178,7 @@ public sealed class MiddlewareSessionTests
     [Fact]
     public void ALostLinkResumesTheSession()
     {
-        using FakeServer server = FakeServer.Start("middleware-resume", "--rates", "48000");
+        using FakeServer server = FakeServer.Start(Stdout(48_000));
         ControlMessage.Hello hello;
         SessionResume resume;
         ulong next;
@@ -241,7 +240,7 @@ public sealed class MiddlewareSessionTests
     [InlineData("1", 1_600, false)]
     public void AnEmptiedPoolRefillsToTheStartNeedBeforePlaying(string idleSeconds, int heldMs, bool resumesAtTheHold)
     {
-        using FakeServer server = FakeServer.Start("middleware-refill", "--rates", "48000", "-b", ":256", "--idle-seconds", idleSeconds);
+        using FakeServer server = FakeServer.Start(Stdout(48_000) with { OutputBufferKib = 256, IdleCloseSeconds = uint.Parse(idleSeconds) });
         ulong need = StdoutStartFrames / BlockUnits;
         ulong sent = need;
         ControlMessage.PlaybackStatus held;
@@ -284,7 +283,7 @@ public sealed class MiddlewareSessionTests
     [Fact]
     public void AStreamShorterThanTheStartNeedPlaysToItsEnd()
     {
-        using FakeServer server = FakeServer.Start("middleware-short", "--rates", "48000");
+        using FakeServer server = FakeServer.Start(Stdout(48_000));
         ulong sent = StdoutStartFrames / BlockUnits / 2;
         ControlMessage.PlaybackStatus ended;
 
@@ -311,7 +310,7 @@ public sealed class MiddlewareSessionTests
     [Fact]
     public void ALinkLostWithAFullPoolResumesAtOnce()
     {
-        using FakeServer server = FakeServer.Start("middleware-full", "--rates", "48000", "-b", ":256");
+        using FakeServer server = FakeServer.Start(Stdout(48_000) with { OutputBufferKib = 256 });
         ulong window;
         ulong blocks;
         long lost;
@@ -345,12 +344,77 @@ public sealed class MiddlewareSessionTests
     }
 
     /// <summary>
+    /// A player the server configures starts with no output and refuses every epoch until the server sends one. It
+    /// lists its devices without stdout, refuses an output it cannot take and stays as it was, applies the first one in
+    /// the same session and declares it, declares again the one it plays with, and for another output connects again
+    /// with a client built anew, whose volume starts at the minimum
+    /// </summary>
+    [Fact]
+    public void TheServerConfiguresTheOutput()
+    {
+        using FakeServer server = FakeServer.Start(Stdout(48_000));
+        ControlMessage.Hello hello = server.AcceptHello();
+        ControlMessage.OutputConfigApplied refused;
+        ControlMessage.Devices devices;
+
+        Assert.Equal(ConfigSource.Server, hello.ConfigSource);
+        Assert.Matches("^luxplayer-[0-9a-f]{16}$", hello.PlayerId);
+        Assert.Null(hello.Name);
+        Assert.Null(hello.Capabilities);
+        Assert.Null(hello.Info.Options);
+        Assert.Null(hello.Info.Device);
+        server.Open(false);
+
+        // No output yet: nothing plays
+        server.Send(Prepare(s_session, 1, Pcm(48_000)));
+        Assert.Equal(ErrorCode.UnsupportedFormat, server.Expect<ControlMessage.PrepareFailed>().Code);
+
+        server.Send(new ControlMessage.ListDevices { Session = s_session, RequestId = 100 });
+        devices = server.Expect<ControlMessage.Devices>();
+        Assert.Equal(new WireU64(100), devices.RequestId);
+        Assert.DoesNotContain(OutputBackend.Stdout, devices.Backends.AsSpan().ToArray());
+
+        refused = server.SetOutput(Stdout(48_000) with { Dsd = DsdChoice.U8 });
+        Assert.Equal(ConfigResult.Rejected, refused.Result);
+        Assert.Equal(ConfigError.InvalidValue, refused.Code);
+        refused = server.SetOutput(Stdout(48_000) with { Device = new DeviceRef { Backend = OutputBackend.CoreAudio } });
+        Assert.Equal(ConfigResult.Rejected, refused.Result);
+        Assert.Equal(ConfigError.BackendUnavailable, refused.Code);
+        server.Send(Prepare(s_session, 2, Pcm(48_000)));
+        Assert.Equal(ErrorCode.UnsupportedFormat, server.Expect<ControlMessage.PrepareFailed>().Code);
+
+        server.Configure(Stdout(48_000));
+        Assert.Equal([Pcm(48_000)], server.Capabilities!.Formats.AsSpan().ToArray());
+        Assert.Equal(OutputBackend.Stdout, server.Info!.Device!.Backend);
+        server.Configure(Stdout(48_000));
+
+        // An epoch at unity gain is heard
+        server.PrepareEpoch(3, Pcm(48_000));
+        server.SetVolume(3, UnityGain);
+        PlayToTheEnd(server, 3);
+        Assert.True(server.Audible(4 * BlockBytes) > 0);
+
+        // Another output: the player connects again, without resuming, and declares it in the new session
+        Assert.Equal(ConfigResult.Applied, server.SetOutput(Stdout(44_100, 48_000)).Result);
+        Assert.Null(server.AcceptHello().Resume);
+        server.Open(false);
+        server.Configure(Stdout(44_100, 48_000));
+        Assert.Contains(Pcm(44_100), server.Capabilities!.Formats.AsSpan().ToArray());
+
+        // The client built anew has no volume until the server sends one
+        server.ResetOutput();
+        server.PrepareEpoch(4, Pcm(48_000));
+        PlayToTheEnd(server, 4);
+        Assert.Equal(0, server.Audible(4 * BlockBytes));
+    }
+
+    /// <summary>
     /// A server silent for two heartbeats has lost the link: the player resumes the session
     /// </summary>
     [Fact]
     public void ASilentServerIsLostAfterTwoHeartbeats()
     {
-        using FakeServer server = FakeServer.Start("middleware-silent");
+        using FakeServer server = FakeServer.Start(Stdout());
         long silent;
         ControlMessage.Hello hello;
 
@@ -367,7 +431,7 @@ public sealed class MiddlewareSessionTests
     [Fact]
     public void WelcomeOfAnotherProtocolVersionEndsThePlayer()
     {
-        using FakeServer server = FakeServer.Start("middleware-welcome-version");
+        using FakeServer server = FakeServer.Start(Stdout());
 
         server.AcceptHello();
         server.Send(new ControlMessage.Welcome
@@ -388,7 +452,7 @@ public sealed class MiddlewareSessionTests
     [Fact]
     public void ProtocolVersionRefusalEndsThePlayer()
     {
-        using FakeServer server = FakeServer.Start("middleware-version");
+        using FakeServer server = FakeServer.Start(Stdout());
         const string reason = "Update LuxPlayer: LuxPlayer protocol 0, LuxDSP protocol 1";
 
         server.AcceptHello();
@@ -404,13 +468,13 @@ public sealed class MiddlewareSessionTests
     [Fact]
     public void UpgradeRefusedForASessionEndsThePlayer()
     {
-        using (FakeServer server = FakeServer.Start("middleware-unauthorized"))
+        using (FakeServer server = FakeServer.Start(Stdout()))
         {
             server.Refuse(PlayerPaths.Control, HttpStatusCode.Unauthorized);
             Assert.Equal(1, server.WaitForExit());
             Assert.Contains("server requires a session", server.Errors);
         }
-        using (FakeServer server = FakeServer.Start("middleware-forbidden"))
+        using (FakeServer server = FakeServer.Start(Stdout()))
         {
             server.AcceptHello();
             server.Send(new ControlMessage.Welcome
@@ -570,7 +634,7 @@ public sealed class MiddlewareSessionTests
     [Fact]
     public void FiniteControlsReportTheirPhasesUntilStopSupersedesThem()
     {
-        using FakeServer server = FakeServer.Start("middleware-controls", "--rates", "48000");
+        using FakeServer server = FakeServer.Start(Stdout(48_000));
         ControlMessage.ControlResult result;
         ControlMessage.VolumeApplied volume;
         Dictionary<ulong, List<ControlPhase>> phases;
@@ -646,7 +710,7 @@ public sealed class MiddlewareSessionTests
     [Fact]
     public void FailedEpochAnswersItsStopAndTheNextEpochPlays()
     {
-        using FakeServer server = FakeServer.Start("middleware-failure", "--rates", "48000");
+        using FakeServer server = FakeServer.Start(Stdout(48_000));
         ControlMessage.Error error;
         ControlMessage.PlaybackStatus failedStatus;
         ControlMessage.Stopped stopped;
@@ -709,6 +773,37 @@ public sealed class MiddlewareSessionTests
         {
             SampleType = PcmSampleType.SignedInteger, ValidBits = 32, SlotBits = 32, Endianness = Endianness.Little,
             SampleRateHz = rate, Channels = 2,
+        };
+    }
+
+    /// <summary>
+    /// Plays the four blocks of <paramref name="epoch"/>, prepared, to its end, and stops it
+    /// </summary>
+    /// <param name="server">The server</param>
+    /// <param name="epoch">The epoch</param>
+    private static void PlayToTheEnd(FakeServer server, ulong epoch)
+    {
+        for (ulong block = 0; block < 4; block++)
+            server.SendAudio(epoch, block, block * BlockUnits);
+        server.Send(new ControlMessage.EndOfStream { Session = s_session, Epoch = epoch, NextSequence = 4, EndPosition = 4 * BlockUnits });
+        server.Send(new ControlMessage.Start { Session = s_session, Epoch = epoch });
+        server.ExpectStatus(PlaybackState.Ended);
+        server.Send(new ControlMessage.Stop { Session = s_session, Epoch = epoch });
+        Assert.Equal(new WireU64(epoch), server.Expect<ControlMessage.Stopped>().Epoch);
+    }
+
+    /// <summary>
+    /// The output configuration of the server for the stdout output at <paramref name="rates"/>, with software volume
+    /// </summary>
+    /// <param name="rates">The rates, none for the default of stdout</param>
+    /// <returns>The configuration</returns>
+    private static OutputConfig Stdout(params uint[] rates)
+    {
+        return new OutputConfig
+        {
+            Device = new DeviceRef { Backend = OutputBackend.Stdout }, Volume = VolumeControl.Software, Access = DeviceAccess.Shared,
+            RatesHz = rates.Length == 0 ? null : [.. rates], AlsaDoubleOpen = false, AlsaPcmBridge = false, RateChangeDelayMs = 0,
+            DsdSwitchDelayMs = 0,
         };
     }
 
@@ -788,6 +883,21 @@ public sealed class MiddlewareSessionTests
         /// <summary>Set while the drain reads stdout</summary>
         private readonly ManualResetEventSlim _draining = new ManualResetEventSlim(true);
 
+        /// <summary>The state directory of the player, where it keeps its id, removed with the server</summary>
+        private readonly string _state = Directory.CreateTempSubdirectory("luxplayer-session-").FullName;
+
+        /// <summary>The output configuration the server sends at each handshake</summary>
+        private readonly OutputConfig _output;
+
+        /// <summary>The bytes the player wrote to stdout</summary>
+        private long _written;
+
+        /// <summary>The bytes the player wrote to stdout that are not zero</summary>
+        private long _audible;
+
+        /// <summary>The last request of the server</summary>
+        private ulong _request;
+
         /// <summary>The control lane</summary>
         private Lane? _control;
 
@@ -805,14 +915,15 @@ public sealed class MiddlewareSessionTests
         #region Constructor
 
         /// <summary>
-        /// Listens on loopback and starts the player against it
+        /// Listens on loopback and starts the player against it, on stdout and with a state directory of its own
         /// </summary>
-        /// <param name="playerId">The ID of the player</param>
+        /// <param name="output">The output configuration the server sends at each handshake</param>
         /// <param name="options">The other options of the player</param>
-        private FakeServer(string playerId, string[] options)
+        private FakeServer(OutputConfig output, string[] options)
         {
             ProcessStartInfo start;
 
+            this._output = output;
             this._listener = new TcpListener(IPAddress.Loopback, 0);
             this._listener.Start();
             start = new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, OperatingSystem.IsWindows() ? "luxplayer.exe" : "luxplayer"))
@@ -821,9 +932,10 @@ public sealed class MiddlewareSessionTests
                 RedirectStandardError = true,
                 UseShellExecute = false,
             };
-            foreach (string argument in (string[])
-                     ["--middleware", $"127.0.0.1:{((IPEndPoint)this._listener.LocalEndpoint).Port}", "--player-id", playerId,
-                      "--stdout", "--volume", "software"])
+            // The id of the player lives in the state directory of the user: in the Library of HOME on macOS
+            start.Environment["HOME"] = this._state;
+            start.Environment["XDG_STATE_HOME"] = this._state;
+            foreach (string argument in (string[])["--middleware", $"127.0.0.1:{((IPEndPoint)this._listener.LocalEndpoint).Port}", "--stdout"])
                 start.ArgumentList.Add(argument);
             foreach (string option in options)
                 start.ArgumentList.Add(option);
@@ -844,12 +956,12 @@ public sealed class MiddlewareSessionTests
         /// <summary>
         /// Starts a player against a new server
         /// </summary>
-        /// <param name="playerId">The ID of the player</param>
+        /// <param name="output">The output configuration the server sends at each handshake</param>
         /// <param name="options">The other options of the player</param>
         /// <returns>The server</returns>
-        public static FakeServer Start(string playerId, params string[] options)
+        public static FakeServer Start(OutputConfig output, params string[] options)
         {
-            return new FakeServer(playerId, options);
+            return new FakeServer(output, options);
         }
 
         /// <summary>
@@ -864,7 +976,8 @@ public sealed class MiddlewareSessionTests
         }
 
         /// <summary>
-        /// Opens the session: <c>Hello</c>, <c>Welcome</c>, the audio lane and <c>SessionReady</c>
+        /// Opens the session and configures the player: <c>Hello</c>, <c>Welcome</c>, the audio lane,
+        /// <c>SessionReady</c> and the output configuration of the server
         /// </summary>
         /// <param name="heartbeatMs">The heartbeat interval of the session</param>
         /// <returns>The <c>Hello</c> of the player</returns>
@@ -872,8 +985,63 @@ public sealed class MiddlewareSessionTests
         {
             ControlMessage.Hello hello = this.AcceptHello();
 
+            Assert.Equal(ConfigSource.Server, hello.ConfigSource);
             this.Open(false, heartbeatMs);
+            this.Configure(this._output);
             return hello;
+        }
+
+        /// <summary>
+        /// Sends <paramref name="output"/>, which the player must apply and declare: <c>output_config_applied</c>
+        /// first, then its formats and its information
+        /// </summary>
+        /// <param name="output">The output configuration</param>
+        public void Configure(OutputConfig output)
+        {
+            Assert.Equal(ConfigResult.Applied, this.SetOutput(output).Result);
+            this.Capabilities = this.Expect<ControlMessage.CapabilitiesChanged>().Capabilities;
+            this.Info = this.Expect<ControlMessage.PlayerInfoChanged>().Info;
+        }
+
+        /// <summary>
+        /// Sends <paramref name="output"/> and reads the answer
+        /// </summary>
+        /// <param name="output">The output configuration</param>
+        /// <returns>The answer</returns>
+        public ControlMessage.OutputConfigApplied SetOutput(OutputConfig output)
+        {
+            ControlMessage.OutputConfigApplied applied;
+
+            this.Send(new ControlMessage.SetOutputConfig { Session = s_session, RequestId = ++this._request, Config = output });
+            applied = this.Expect<ControlMessage.OutputConfigApplied>();
+            Assert.Equal(new WireU64(this._request), applied.RequestId);
+            return applied;
+        }
+
+        /// <summary>
+        /// Counts again from zero what the player writes to stdout
+        /// </summary>
+        public void ResetOutput()
+        {
+            Interlocked.Exchange(ref this._written, 0);
+            Interlocked.Exchange(ref this._audible, 0);
+        }
+
+        /// <summary>
+        /// Waits up to 10 s for the player to write <paramref name="bytes"/> to stdout since <see cref="ResetOutput"/>
+        /// </summary>
+        /// <param name="bytes">The bytes</param>
+        /// <returns>The bytes of them that are not zero</returns>
+        public long Audible(long bytes)
+        {
+            long deadline = Stopwatch.GetTimestamp() + 10 * Stopwatch.Frequency;
+
+            while (Interlocked.Read(ref this._written) < bytes)
+            {
+                Assert.True(Stopwatch.GetTimestamp() < deadline, "the player did not write the audio");
+                Thread.Sleep(10);
+            }
+            return Interlocked.Read(ref this._audible);
         }
 
         /// <summary>
@@ -1199,6 +1367,7 @@ public sealed class MiddlewareSessionTests
             this._draining.Dispose();
             this._player.Dispose();
             this._listener.Stop();
+            Directory.Delete(this._state, true);
         }
 
         #endregion
@@ -1215,9 +1384,14 @@ public sealed class MiddlewareSessionTests
 
             while (true)
             {
+                int read;
+
                 this._draining.Wait();
-                if (output.Read(buffer, 0, buffer.Length) == 0)
+                read = output.Read(buffer, 0, buffer.Length);
+                if (read == 0)
                     return;
+                Interlocked.Add(ref this._audible, buffer.AsSpan(0, read).Length - buffer.AsSpan(0, read).Count((byte)0));
+                Interlocked.Add(ref this._written, read);
             }
         }
 
@@ -1306,6 +1480,16 @@ public sealed class MiddlewareSessionTests
         #endregion
 
         #region Properties
+
+        /// <summary>
+        /// The formats the player declared at the last configuration
+        /// </summary>
+        public Capabilities? Capabilities { get; private set; }
+
+        /// <summary>
+        /// The information the player declared at the last configuration
+        /// </summary>
+        public PlayerInfo? Info { get; private set; }
 
         /// <summary>
         /// What the player wrote to stderr

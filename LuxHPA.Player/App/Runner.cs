@@ -4,6 +4,7 @@
 using LuxHPA.Player.Configuration;
 using LuxHPA.Player.Middleware;
 using LuxHPA.Player.Platform;
+using LuxHPA.Protocol.Messages;
 
 namespace LuxHPA.Player.App;
 
@@ -43,7 +44,7 @@ public static class Runner
         config.PlayerId = PlayerIdentity.Load(PlayerIdentity.StateDirectory());
         using IDisposable? pidFile = config.PidFile is { } pid ? ProcessFiles.WritePid(pid) : null;
         using Signals signals = Signals.Install();
-        Client.Run(config, null);
+        Client.Run(config, null, ConfigSource.Server);
     }
 
     #endregion

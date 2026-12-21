@@ -138,7 +138,7 @@ internal sealed class Link : IDisposable
 
     /// <summary>
     /// Follows the link at each turn: a server silent for two heartbeats, or a reconnection the application asked for,
-    /// suspends it; a suspended link starts the next attempt to resume when it is due, and takes the new lanes of an
+    /// suspends it, and a link that is up sends what the service of the devices has ready; a suspended link starts the next attempt to resume when it is due, and takes the new lanes of an
     /// attempt that resumed. A server that does not resume the session ends it
     /// </summary>
     public void Turn()
@@ -151,6 +151,8 @@ internal sealed class Link : IDisposable
                 this.Lose("reconnection requested");
             else if (Client.Passed(this.Deadline))
                 this.Lose("middleware heartbeat timeout");
+            else
+                this._client.ServeDevices(this);
             return;
         }
         if (Client.TakeReconnect())
@@ -200,7 +202,8 @@ internal sealed class Link : IDisposable
         Log.Write(LogComponent.Middleware, LogLevel.Info,
             $"session {this._session} resumed after {(long)Stopwatch.GetElapsedTime(this._lostAt).TotalMilliseconds} ms");
         // The server may have missed the levels the application reported while the link was down
-        this._client.Declared.VolumeReported = false;
+        if (this._client.Declared is { } declared)
+            declared.VolumeReported = false;
         if (this._client.Config.FollowsMusicServer)
             this._client.Config.EmbedderVolume?.Connected();
         this.Send(new ControlMessage.ClockStatus { Session = this._session, PlayerJiffies = this._client.Clock.Now().WireJiffies().Value });
@@ -447,8 +450,8 @@ internal sealed class Link : IDisposable
     }
 
     /// <summary>
-    /// Answers a control message between epochs: the Stop or Flush of the failed epoch, the log level,
-    /// a heartbeat and the return of the volume. The Stop, Flush or Prepare of the epoch that closed last, which a
+    /// Answers a control message between epochs: the Stop or Flush of the failed epoch, the log level, the requests
+    /// about the devices, a heartbeat and the return of the volume. The Stop, Flush or Prepare of the epoch that closed last, which a
     /// session resumed since its answer repeats when the answer was lost, gets the answer again; anything else that
     /// belongs to an epoch that ended is dropped
     /// </summary>
@@ -485,6 +488,8 @@ internal sealed class Link : IDisposable
             this.Send(reply);
             return null;
         }
+        if (this._client.Request(message, this))
+            return null;
         switch (message)
         {
             case ControlMessage.Prepare prepare:
@@ -504,7 +509,8 @@ internal sealed class Link : IDisposable
 
     /// <summary>
     /// Admits the epoch of <paramref name="prepare"/>, or answers it with <c>PrepareFailed</c>: an epoch of another
-    /// session, or in a format the player did not advertise, which also ends it
+    /// session, or in a format the player did not advertise, which also ends it. A player the server has not
+    /// configured advertises none
     /// </summary>
     /// <param name="prepare">The <c>Prepare</c></param>
     /// <returns>The <c>Prepare</c>, null when it failed</returns>
@@ -519,7 +525,7 @@ internal sealed class Link : IDisposable
             });
             return null;
         }
-        if (!this._client.Declared.Capabilities.Formats.AsSpan().Contains(prepare.Format))
+        if (this._client.Declared?.Capabilities.Formats.AsSpan().Contains(prepare.Format) != true)
         {
             Log.Write(LogComponent.Middleware, LogLevel.Warn, $"rejected epoch {prepare.Epoch.Value}: format {prepare.Format} was not advertised");
             this.Send(new ControlMessage.PrepareFailed

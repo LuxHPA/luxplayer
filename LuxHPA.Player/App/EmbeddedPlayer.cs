@@ -177,7 +177,7 @@ public sealed class EmbeddedPlayer : IDisposable
         try
         {
             Actions.ResolveOutput(this._config);
-            Client.Run(this._config, this._log);
+            Client.Run(this._config, this._log, ConfigSource.Player);
         }
         catch (Exception error)
         {

@@ -34,6 +34,11 @@ public sealed partial class AppConfig
     /// </summary>
     private const ulong SLOT_BYTES = 8 * Block;
 
+    /// <summary>
+    /// The largest output budget: whole slots, whose twice the payload plus 16 fits the 32-bit buffer field of the status
+    /// </summary>
+    internal const ulong MaxOutputBytes = (uint.MaxValue - 16) / (2 * SLOT_BYTES) * SLOT_BYTES;
+
     #endregion
 
     #region Internal methods
@@ -98,11 +103,10 @@ public sealed partial class AppConfig
         if (this.Name is not null && this.Name.Any(char.IsControl))
             return (ConfigError.InvalidValue, "name must contain no control characters");
 
-        // One slot at least, and twice the payload plus 16 must fit the 32-bit buffer field of the status
         ulong slots = this.OutputBytes / SLOT_BYTES;
         if (slots < 1)
             return (ConfigError.InvalidValue, "output budget must hold one block of 16 KiB");
-        if ((UInt128)slots * SLOT_BYTES * 2 + 16 > uint.MaxValue)
+        if (slots * SLOT_BYTES > MaxOutputBytes)
             return (ConfigError.InvalidValue, "output budget exceeds wire capacity");
         return null;
     }

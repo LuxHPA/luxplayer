@@ -27,6 +27,7 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -39,13 +40,15 @@ MAGIC = b"LUXH"
 HEADER = struct.Struct(">4sHI")
 CONTROL = 1
 AUDIO = 2
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
 CONTROL_PATH = "/player/control"
 AUDIO_PATH = "/player/audio"
 UNITS = 1024
 UNITY = 65_536
 BLOCK_BYTES = UNITS * 8
 MAX_CAPTURE_BYTES = 8 * 1024 * 1024
+# The directory of the state directories of the players of the run
+STATE_ROOT = ""
 # PCM silence, and the DSD silence of the u8 container.
 SILENCE = re.compile(rb"[\x00\x69]{16,}")
 PCM = {
@@ -326,33 +329,31 @@ def wait_status(sock: Lane, expected_state: str) -> dict[str, object]:
             raise AssertionError(f"player error before status {expected_state}: {message!r}")
 
 
-def spawn_player(
-    binary: Path,
-    control_port: int,
-    player_id: str,
-    *,
-    dsd: bool = False,
-    output_buffer_kib: int | None = None,
-) -> subprocess.Popen[bytes]:
-    # DSD64 in u8 takes one byte per channel at 352.8 kHz.
-    argv = [
-        str(binary),
-        "--middleware",
-        f"127.0.0.1:{control_port}",
-        "--player-id",
-        player_id,
-        "--stdout",
-        "--volume",
+def output_config(*, dsd: bool = False, output_buffer_kib: int | None = None) -> dict[str, object]:
+    """The output configuration the server sends: stdout at 48 kHz, or with DSD64 in u8, which
+    takes one byte per channel at 352.8 kHz."""
+    return {
+        "device": {"backend": "stdout"},
         # The player declares DSD only with a volume it does not apply itself
-        "fixed" if dsd else "software",
-        "--rates",
-        "48000,352800" if dsd else "48000",
-    ]
-    if dsd:
-        argv.extend(("--dsd", ":u8"))
-    if output_buffer_kib is not None:
-        argv.extend(("--buffers", f":{output_buffer_kib}"))
-    return subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        "volume": "fixed" if dsd else "software",
+        "dsd": "u8" if dsd else None,
+        "access": "shared",
+        "rates_hz": [48_000, 352_800] if dsd else [48_000],
+        "output_buffer_kib": output_buffer_kib,
+        "alsa_double_open": False,
+        "alsa_pcm_bridge": False,
+        "rate_change_delay_ms": 0,
+        "dsd_switch_delay_ms": 0,
+    }
+
+
+def spawn_player(binary: Path, control_port: int) -> subprocess.Popen[bytes]:
+    """Starts a player on stdout, with a state directory of its own under the one of the run:
+    its id lives under XDG_STATE_HOME on Linux and FreeBSD, and under HOME on macOS."""
+    state = tempfile.mkdtemp(dir=STATE_ROOT)
+    environment = dict(os.environ, HOME=state, XDG_STATE_HOME=state)
+    argv = [str(binary), "--middleware", f"127.0.0.1:{control_port}", "--stdout"]
+    return subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=environment)
 
 
 def drain_process_stdout(player: subprocess.Popen[bytes], output: OutputCapture) -> threading.Thread:
@@ -373,15 +374,15 @@ def handshake(
     *,
     session: str,
     token: str,
+    output: dict[str, object] | None = None,
     expected_format: dict[str, object] | None = None,
 ) -> tuple[Lane, Lane, dict[str, object]]:
+    """Opens the session and configures the player, which answers the configuration before it
+    declares its formats and its information."""
     control_socket = listener.accept(CONTROL_PATH)
     control_socket.settimeout(5)
     hello = read_control(control_socket, "hello")
-    capabilities = hello["capabilities"]
-    assert isinstance(capabilities, dict)
-    if expected_format is not None:
-        assert expected_format in capabilities["formats"], capabilities
+    assert hello["config_source"] == "server" and "capabilities" not in hello, hello
     control_socket.sendall(
         control(
             {
@@ -403,6 +404,22 @@ def handshake(
     assert attach["session"] == session and attach["audio_token"] == token
     audio_socket.sendall(control({"type": "audio_attached", "session": session}))
     control_socket.sendall(control({"type": "session_ready", "session": session}))
+    control_socket.sendall(
+        control(
+            {
+                "type": "set_output_config",
+                "session": session,
+                "request_id": "1",
+                "config": {key: value for key, value in (output or output_config()).items() if value is not None},
+            }
+        )
+    )
+    applied = wait_message(control_socket, "output_config_applied")
+    assert applied["request_id"] == "1" and applied["result"] == "applied", applied
+    capabilities = wait_message(control_socket, "capabilities_changed")["capabilities"]
+    assert isinstance(capabilities, dict)
+    assert (expected_format or PCM) in capabilities["formats"], capabilities
+    wait_message(control_socket, "player_info_changed")
     return control_socket, audio_socket, hello
 
 
@@ -560,7 +577,7 @@ def run_stale_epoch_case(binary: Path) -> None:
     listener = Listener()
     session = "0123456789abcdef0123456789abcdef"
     token = "abcdefabcdefabcdefabcdefabcdefab"
-    player = spawn_player(binary, listener.port, "middleware-stale-test")
+    player = spawn_player(binary, listener.port)
     output = OutputCapture()
     stdout_thread = drain_process_stdout(player, output)
     control_socket: Lane | None = None
@@ -617,17 +634,12 @@ def run_slow_consumer_case(binary: Path) -> None:
     listener = Listener()
     session = "0123456789abcdef0123456789abcdef"
     token = "abcdefabcdefabcdefabcdefabcdefab"
-    player = spawn_player(
-        binary,
-        listener.port,
-        "middleware-slow-test",
-        output_buffer_kib=128,
-    )
+    player = spawn_player(binary, listener.port)
     control_socket: Lane | None = None
     audio_socket: Lane | None = None
     try:
         control_socket, audio_socket, _ = handshake(
-            listener, session=session, token=token
+            listener, session=session, token=token, output=output_config(output_buffer_kib=128)
         )
 
         granted = prepare_start(control_socket, session, 1, PCM)
@@ -676,7 +688,7 @@ def run_prestart_burst_case(binary: Path) -> None:
     listener = Listener()
     session = "0123456789abcdef0123456789abcdef"
     token = "abcdefabcdefabcdefabcdefabcdefab"
-    player = spawn_player(binary, listener.port, "middleware-prestart-test")
+    player = spawn_player(binary, listener.port)
     output = OutputCapture()
     stdout_thread = drain_process_stdout(player, output)
     control_socket: Lane | None = None
@@ -764,12 +776,7 @@ def run_dsd_case(binary: Path, *, bit_order: str = "msb_first") -> None:
     listener = Listener()
     session = "0123456789abcdef0123456789abcdef"
     token = "abcdefabcdefabcdefabcdefabcdefab"
-    player = spawn_player(
-        binary,
-        listener.port,
-        "middleware-dsd-test",
-        dsd=True,
-    )
+    player = spawn_player(binary, listener.port)
     output = OutputCapture()
     stdout_thread = drain_process_stdout(player, output)
     control_socket: Lane | None = None
@@ -787,6 +794,7 @@ def run_dsd_case(binary: Path, *, bit_order: str = "msb_first") -> None:
             listener,
             session=session,
             token=token,
+            output=output_config(dsd=True),
             expected_format=dsd,
         )
         prepare_start(control_socket, session, 1, dsd, gain_q16_16=UNITY)
@@ -829,7 +837,7 @@ def run_finite_controls_case(binary: Path) -> None:
     listener = Listener()
     session = "0123456789abcdef0123456789abcdef"
     token = "abcdefabcdefabcdefabcdefabcdefab"
-    player = spawn_player(binary, listener.port, "middleware-finite-controls")
+    player = spawn_player(binary, listener.port)
     output = OutputCapture()
     stdout_thread = drain_process_stdout(player, output)
     control_socket: Lane | None = None
@@ -981,7 +989,7 @@ def run_zero_command_case(binary: Path) -> None:
     listener = Listener()
     session = "fedcba9876543210fedcba9876543210"
     token = "1234567890abcdef1234567890abcdef"
-    player = spawn_player(binary, listener.port, "middleware-zero-command")
+    player = spawn_player(binary, listener.port)
     stdout_thread = drain_process_stdout(player, OutputCapture())
     control_socket: Lane | None = None
     audio_socket: Lane | None = None
@@ -1028,7 +1036,7 @@ def run_zero_duration_case(binary: Path) -> None:
     listener = Listener()
     session = "00112233445566778899aabbccddeeff"
     token = "ffeeddccbbaa99887766554433221100"
-    player = spawn_player(binary, listener.port, "middleware-zero-duration")
+    player = spawn_player(binary, listener.port)
     stdout_thread = drain_process_stdout(player, OutputCapture())
     control_socket: Lane | None = None
     audio_socket: Lane | None = None
@@ -1066,7 +1074,7 @@ def run_deferred_terminal_case(binary: Path, terminal: str) -> None:
     listener = Listener()
     session = "abcdef0123456789abcdef0123456789"
     token = "fedcba9876543210fedcba9876543210"
-    player = spawn_player(binary, listener.port, f"middleware-{terminal}-deferred")
+    player = spawn_player(binary, listener.port)
     stdout_thread = drain_process_stdout(player, OutputCapture())
     control_socket: Lane | None = None
     audio_socket: Lane | None = None
@@ -1161,7 +1169,7 @@ def run_sigterm_case(binary: Path) -> None:
     listener = Listener()
     session = "0123456789abcdef0123456789abcdef"
     token = "abcdef0123456789abcdef0123456789"
-    player = spawn_player(binary, listener.port, "middleware-sigterm")
+    player = spawn_player(binary, listener.port)
     stdout_thread = drain_process_stdout(player, OutputCapture())
     control_socket: Lane | None = None
     audio_socket: Lane | None = None
@@ -1194,6 +1202,13 @@ def main() -> None:
         default="full",
     )
     args = parser.parse_args()
+    global STATE_ROOT
+    # The state directories of the players, removed with the run
+    with tempfile.TemporaryDirectory(prefix="luxplayer-e2e-") as STATE_ROOT:
+        run_case(args)
+
+
+def run_case(args: argparse.Namespace) -> None:
     if args.case == "stale":
         run_stale_epoch_case(args.binary)
         return
@@ -1230,22 +1245,7 @@ def main() -> None:
     listener = Listener()
     session = "0123456789abcdef0123456789abcdef"
     token = "abcdefabcdefabcdefabcdefabcdefab"
-    player = subprocess.Popen(
-        [
-            str(args.binary),
-            "--middleware",
-            f"127.0.0.1:{listener.port}",
-            "--player-id",
-            "middleware-transport-test",
-            "--stdout",
-            "--volume",
-            "software",
-            "--rates",
-            "48000",
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
+    player = spawn_player(args.binary, listener.port)
     output = OutputCapture()
 
     stdout_thread = drain_process_stdout(player, output)

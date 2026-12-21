@@ -109,7 +109,7 @@ internal sealed class OutputRun
     /// <returns>A <c>Prepare</c> in a format the kept read does not offer, for a new read; null otherwise</returns>
     public ControlMessage.Prepare? Run(ControlMessage.Prepare prepare)
     {
-        Declared declared = this._client.Declared;
+        Declared declared = this._client.Declared!;
         // The selection of the last read serves while it offers this format
         Selection? cached = declared.Selection;
         EndpointError? failure = null;
@@ -122,7 +122,16 @@ internal sealed class OutputRun
             cached = null;
         // A new read comes before the output, which opens what the read resolved
         if (cached is null)
+        {
             failure = Endpoints.QueryDevice(this._config, out query);
+            if (this._client.Missing(failure))
+            {
+                this._client.LoseDevice(this._link);
+                throw ClientException.Prepare("the device of the output is missing");
+            }
+            if (failure is null)
+                declared.Query = query;
+        }
         try
         {
             this.CreateOutput(out EndpointPorts ports, out Parked parked);
@@ -271,7 +280,7 @@ internal sealed class OutputRun
     /// </summary>
     public void ReportApplied()
     {
-        Declared declared = this._client.Declared;
+        Declared declared = this._client.Declared!;
 
         if (this._coordinator.Opened is not { } opened
             || Info.Applied(opened, this._config.Output, declared.Info.Device!.Applied) is not { } applied
@@ -467,7 +476,7 @@ internal sealed class OutputRun
     /// <param name="query">What the device read found</param>
     private void DeclareRead(Selection selection, EndpointError? failure, DeviceQuery? query)
     {
-        Declared declared = this._client.Declared;
+        Declared declared = this._client.Declared!;
         SessionId session = this._link.Session;
         PlayerInfo info = declared.Info with
         {
@@ -608,7 +617,7 @@ internal sealed class OutputRun
     private Epoch OpenEpoch(ControlMessage.Prepare prepare, PlaybackEpoch playback, ulong underrunsBefore)
     {
         SessionId session = this._link.Session;
-        Declared declared = this._client.Declared;
+        Declared declared = this._client.Declared!;
         TimeSpan? changeDelay;
         WireLayout wire;
         OpenedEndpoint opened;
@@ -706,7 +715,7 @@ internal sealed class OutputRun
         uint millis = 0;
         string kind = "rate change";
 
-        if (this._client.Declared.Binding is not { } previous)
+        if (this._client.Declared!.Binding is not { } previous)
             return null;
         if (previous.IsBitstream != binding.IsBitstream)
         {
@@ -895,7 +904,7 @@ internal sealed class OutputRun
                 failureText = "output owner did not return Parked";
             }
         }
-        this._client.Declared.ClosedAt = Stopwatch.GetTimestamp();
+        this._client.Declared!.ClosedAt = Stopwatch.GetTimestamp();
         this._worker.Join();
         if (this._worker.Crashed)
             joined = "output worker panicked";
@@ -909,7 +918,7 @@ internal sealed class OutputRun
         (returned ?? this._coordinator.IntoParked())?.Dispose();
         // An output that failed or vanished is read again at the next epoch
         if (terminal is null && failureText is null && !lost)
-            this._client.Declared.Selection = this._kept;
+            this._client.Declared!.Selection = this._kept;
         if (closing.Epoch is not { } closed || stoppedPosition is not { } stopped)
         {
             if (failureText is not null)

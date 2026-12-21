@@ -30,7 +30,15 @@ internal static class Info
     /// <param name="failure">The cause of a failed read of the device, null when the read succeeded</param>
     /// <param name="query">What the read of the device found</param>
     /// <returns>The information of the player</returns>
-    public static PlayerInfo PlayerInfo(AppConfig config, EndpointError? failure, DeviceQuery? query)
+    public static PlayerInfo PlayerInfo(AppConfig config, EndpointError? failure, DeviceQuery? query) =>
+        Player() with { Options = Options(config), Device = Device(config, failure, query) };
+
+    /// <summary>
+    /// The version and the platform of the player, without options and device: those of a player the LuxDSP server
+    /// has not configured yet
+    /// </summary>
+    /// <returns>The information of the player</returns>
+    public static PlayerInfo Player()
     {
         HostSystem host = Host.System();
 
@@ -47,8 +55,8 @@ internal static class Info
                 Arch = Host.Arch,
                 HostName = host.HostName is null ? null : Text(host.HostName),
             },
-            Options = Options(config),
-            Device = Device(config, failure, query),
+            Options = null,
+            Device = null,
         };
     }
 
@@ -285,6 +293,26 @@ internal static class Info
         };
     }
 
+    /// <summary>
+    /// <paramref name="value"/> as information text: without control characters, trimmed, and cut to
+    /// <see cref="ProtocolLimits.MaxInfoText"/> bytes
+    /// </summary>
+    /// <param name="value">The text to clean</param>
+    /// <returns>The information text, null when nothing is left</returns>
+    public static string? Text(string value)
+    {
+        StringBuilder clean = new StringBuilder(value.Length);
+        string text;
+
+        foreach (Rune rune in value.EnumerateRunes())
+            if (!Rune.IsControl(rune))
+                clean.Append(rune.ToString());
+        text = clean.ToString().Trim();
+        while (Encoding.UTF8.GetByteCount(text) > ProtocolLimits.MaxInfoText)
+            text = Diagnostics.Log.Cut(text, ProtocolLimits.MaxInfoText).TrimEnd();
+        return text.Length == 0 ? null : text;
+    }
+
     #endregion
 
     #region Private methods
@@ -343,26 +371,6 @@ internal static class Info
             }
         }
         return new DeviceCapabilities { Pcm = [.. pcm], NativeDsd = [.. native], Dop = [.. dop] };
-    }
-
-    /// <summary>
-    /// <paramref name="value"/> as information text: without control characters, trimmed, and cut to
-    /// <see cref="ProtocolLimits.MaxInfoText"/> bytes
-    /// </summary>
-    /// <param name="value">The text to clean</param>
-    /// <returns>The information text, null when nothing is left</returns>
-    private static string? Text(string value)
-    {
-        StringBuilder clean = new StringBuilder(value.Length);
-        string text;
-
-        foreach (Rune rune in value.EnumerateRunes())
-            if (!Rune.IsControl(rune))
-                clean.Append(rune.ToString());
-        text = clean.ToString().Trim();
-        while (Encoding.UTF8.GetByteCount(text) > ProtocolLimits.MaxInfoText)
-            text = Diagnostics.Log.Cut(text, ProtocolLimits.MaxInfoText).TrimEnd();
-        return text.Length == 0 ? null : text;
     }
 
     /// <summary>

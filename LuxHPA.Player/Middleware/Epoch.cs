@@ -362,8 +362,8 @@ internal sealed class Epoch
     #region Private methods
 
     /// <summary>
-    /// Takes a control the server sent: the log level is answered by the journal, the rest reduced on the epoch. An
-    /// audio block on the control lane is dropped
+    /// Takes a control the server sent: the log level is answered by the journal, the requests about the devices go to
+    /// the client, the rest is reduced on the epoch. An audio block on the control lane is dropped
     /// </summary>
     /// <param name="frame">The frame received</param>
     /// <param name="sampledAt">When the turn sampled the clock</param>
@@ -376,6 +376,8 @@ internal sealed class Epoch
             this._link.Send(reply);
             return;
         }
+        if (this._client.Request(frame.Control!, this._link))
+            return;
         this.ReduceControl(this._client.ApplyMusicServerVolume(frame.Control!), sampledAt, false);
     }
 

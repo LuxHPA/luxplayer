@@ -32,6 +32,11 @@ internal enum ClientErrorKind
     Prepare,
     /// <summary>Output or engine fault during the epoch: the track fails and the player stays</summary>
     Playback,
+    /// <summary>
+    /// The server changed the output of a configured player: the epoch closes, and the client is built again on the
+    /// new configuration and connects again at once
+    /// </summary>
+    Reconfigure,
 }
 
 /// <summary>
@@ -113,6 +118,11 @@ internal sealed class ClientException : Exception
     /// The server answered the upgrade with 401 or 403, for <see cref="ClientErrorKind.Rejected"/>
     /// </summary>
     public bool SessionRefused { get; init; }
+
+    /// <summary>
+    /// The configuration the client is built again on, for <see cref="ClientErrorKind.Reconfigure"/>
+    /// </summary>
+    public OutputCheck? Next { get; init; }
 
     #endregion
 }

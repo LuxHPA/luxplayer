@@ -539,10 +539,8 @@ internal static class Endpoints
     #region Public methods
 
     /// <summary>
-    /// One read of the device of <paramref name="config"/>, which keeps nothing open.
-    /// Stdout has no device. On Android the PCM rates above the maximum rate are dropped, with the
-    /// PCM supports left without a rate. With ALSA and native DSD, the DSD storage of
-    /// <paramref name="config"/> becomes the one of the native word the read declares.
+    /// One read of the device of <paramref name="config"/>, which keeps nothing open, as <see cref="Adopt"/> takes it.
+    /// Stdout has no device.
     /// </summary>
     /// <param name="config">The configuration</param>
     /// <param name="query">What the device takes, null on an error</param>
@@ -552,13 +550,29 @@ internal static class Endpoints
         query = null;
         if (config.Output == OutputTarget.Stdout)
             return EndpointError.Of(EndpointErrorKind.InvalidInput);
-        if (new NativeDevice(OutputConfig(config)).Query(out query) is { } failure)
+        if (new NativeDevice(OutputConfig(config)).Query(out DeviceQuery? read) is { } failure)
             return EndpointError.FromNative(failure);
+        query = Adopt(config, read!);
+        return null;
+    }
+
+    /// <summary>
+    /// <paramref name="read"/> as <paramref name="config"/> takes it: on Android without the PCM rates above the
+    /// maximum rate, with the PCM supports left without a rate dropped; with ALSA and native DSD, the DSD storage of
+    /// <paramref name="config"/> becomes the one of the native word the read declares
+    /// </summary>
+    /// <param name="config">The configuration</param>
+    /// <param name="read">What the read of the device found</param>
+    /// <returns>What the device takes for <paramref name="config"/></returns>
+    public static DeviceQuery Adopt(AppConfig config, DeviceQuery read)
+    {
+        DeviceQuery query = read;
+
         if (config.Output == OutputTarget.Android && config.Android.MaxRate is { } maxRate)
         {
             List<Support> supports = new List<Support>();
 
-            foreach (Support support in query!.Supports)
+            foreach (Support support in query.Supports)
             {
                 List<uint> rates;
 
@@ -579,8 +593,8 @@ internal static class Endpoints
             query = query with { Supports = [.. supports] };
         }
         if (config.Output == OutputTarget.Alsa && config.Alsa.NativeDsd)
-            config.Alsa.Bitstream = DeclaredStorage(query!, config.Access == Access.Exclusive ? Access.Exclusive : null);
-        return null;
+            config.Alsa.Bitstream = DeclaredStorage(query, config.Access == Access.Exclusive ? Access.Exclusive : null);
+        return query;
     }
 
     /// <summary>

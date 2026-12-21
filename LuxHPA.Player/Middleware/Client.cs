@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 using LuxHPA.Output;
+using LuxHPA.Player.App;
 using LuxHPA.Player.Configuration;
 using LuxHPA.Player.Diagnostics;
 using LuxHPA.Player.Domain;
@@ -13,6 +14,7 @@ using LuxHPA.Protocol.Messages;
 using System.Diagnostics;
 using System.Net;
 using LogLevel = LuxHPA.Output.LogLevel;
+using OutputConfig = LuxHPA.Protocol.Messages.OutputConfig;
 
 namespace LuxHPA.Player.Middleware;
 
@@ -73,6 +75,12 @@ internal sealed class Declared
     /// </summary>
     public bool VolumeReported { get; set; }
 
+    /// <summary>
+    /// The last read of the device that succeeded: what the player answers for its device while the output is open,
+    /// whose exclusive access a new read would not get past
+    /// </summary>
+    public DeviceQuery? Query { get; set; }
+
     #endregion
 }
 
@@ -94,7 +102,8 @@ internal sealed class Gains
 
 /// <summary>
 /// The middleware client: reads the output, advertises its formats to the LuxDSP server, then plays each epoch the
-/// server prepares, reporting status, credit and control results
+/// server prepares, reporting status, credit and control results. A player the server configures starts with no
+/// output, lists and reads its devices for the server, and takes the output the server sends
 /// </summary>
 internal sealed class Client
 {
@@ -131,6 +140,9 @@ internal sealed class Client
     /// <summary>1 when the application asked to reconnect, until the client takes the request</summary>
     private static int s_reconnect;
 
+    /// <summary>How often the player looks again for a device that went missing</summary>
+    private static readonly TimeSpan s_search = TimeSpan.FromSeconds(5);
+
     #endregion
 
     #region Fields
@@ -145,23 +157,43 @@ internal sealed class Client
     /// <summary>The pause before the next reconnection</summary>
     private TimeSpan _backoff;
 
+    /// <summary>The lists, the reads and the checks of the devices; null for a player that configures its own output</summary>
+    private readonly DeviceService? _devices;
+
+    /// <summary>The output configuration of the server the player plays with, null until it has one</summary>
+    private OutputConfig? _applied;
+
+    /// <summary>The configuration whose device went missing, which the player looks for</summary>
+    private Kept? _kept;
+
+    /// <summary>Whether a search for the missing device is under way</summary>
+    private bool _searching;
+
+    /// <summary>When the next search for the missing device starts, as a <see cref="Stopwatch"/> timestamp</summary>
+    private long _searchAt;
+
     #endregion
 
     #region Constructor
 
     /// <summary>
-    /// The client of a player whose output was read
+    /// The client of a player whose output was read, or of a player the server configures
     /// </summary>
     /// <param name="config">The configuration of the player</param>
     /// <param name="clock">The clock of the player</param>
     /// <param name="journal">The log lines on their way to the server</param>
-    /// <param name="declared">What the player declares in <c>Hello</c></param>
-    private Client(AppConfig config, IClockPort clock, Journal journal, Declared declared)
+    /// <param name="declared">What the player declares, null while the server has not configured it</param>
+    /// <param name="applied">The output configuration of the server, null for a player that configures its own
+    /// output or has none yet</param>
+    /// <param name="devices">The service of the devices of a player the server configures, null otherwise</param>
+    private Client(AppConfig config, IClockPort clock, Journal journal, Declared? declared, OutputConfig? applied, DeviceService? devices)
     {
         this.Config = config;
         this.Clock = clock;
         this.Journal = journal;
         this.Declared = declared;
+        this._applied = applied;
+        this._devices = devices;
     }
 
     #endregion
@@ -202,11 +234,13 @@ internal sealed class Client
     /// <summary>
     /// Runs the player in middleware mode until a termination signal or a fatal error, which it throws as a
     /// <see cref="PlayerException"/>. A lost connection resumes its session; a session that ends is opened again with
-    /// a backoff doubling from 250 ms up to 10 s
+    /// a backoff doubling from 250 ms up to 10 s. A player the server configures is built again on each output the
+    /// server changes, and connects again at once
     /// </summary>
     /// <param name="config">The configuration of the player</param>
     /// <param name="sink">Receives the log, or null for stderr</param>
-    public static void Run(AppConfig config, Action<LogRecord>? sink)
+    /// <param name="source">Who configures the output: the player, from <paramref name="config"/>, or the server</param>
+    public static void Run(AppConfig config, Action<LogRecord>? sink, ConfigSource source)
     {
         Services services;
         IOException? written = null;
@@ -243,11 +277,20 @@ internal sealed class Client
         journal = new Journal(services, clock, config.LogLevelChanged);
         try
         {
-            Client client = Start(config, clock, journal);
+            using DeviceService? devices = source == ConfigSource.Server ? new DeviceService() : null;
+            Client client = devices is null ? Start(config, clock, journal) : new Client(config, clock, journal, null, null, devices);
             Uri address = ControlAddress(config.Middleware!);
 
-            LogDevice(client.Declared.Info.Device!);
-            client.Serve(address);
+            if (client.Declared is { } declared)
+                LogDevice(declared.Info.Device!);
+            else
+                Log.Write(LogComponent.Middleware, LogLevel.Info, $"no output yet: the LuxDSP server configures it");
+            while (client.Serve(address) is { } next)
+            {
+                Log.Write(LogComponent.Middleware, LogLevel.Info, $"output changed by the server: connecting again");
+                client = new Client(next.Config!, clock, journal, next.Declared, next.Output, devices);
+                LogDevice(next.Declared!.Info.Device!);
+            }
         }
         finally
         {
@@ -341,13 +384,14 @@ internal sealed class Client
     /// <param name="returns">Whether the volume of the player returns to the music server</param>
     public void ReportDeviceVolume(Link link, bool returns)
     {
-        if (this.Declared.VolumeReported || !returns || !this.FollowsDevice || NativeOutput.DeviceVolume() is not { } level)
+        if (this.Declared is not { } declared || declared.VolumeReported || !returns || !this.FollowsDevice
+            || NativeOutput.DeviceVolume() is not { } level)
             return;
         this._deviceRange = new DeviceRange(level.MinimumCentiDb, level.MaximumCentiDb);
         SendDeviceVolume(link, level);
         this.Gains.Left = level.LeftGain;
         this.Gains.Right = level.RightGain;
-        this.Declared.VolumeReported = true;
+        declared.VolumeReported = true;
     }
 
     /// <summary>
@@ -534,6 +578,166 @@ internal sealed class Client
     }
 
     /// <summary>
+    /// Takes a request of the server about the devices and the output: the list and the reads go to the service of
+    /// the devices, a configuration to the check of its device unless it is the one the player plays with, which is
+    /// declared again at once. A player that configures its own output refuses them
+    /// </summary>
+    /// <param name="message">The control message</param>
+    /// <param name="link">The connection to the server</param>
+    /// <returns>Whether the message was a request about the devices</returns>
+    public bool Request(ControlMessage message, Link link)
+    {
+        (SessionId Session, WireU64 RequestId)? request = message switch
+        {
+            ControlMessage.ListDevices list => (list.Session, list.RequestId),
+            ControlMessage.QueryDevice query => (query.Session, query.RequestId),
+            ControlMessage.SetOutputConfig set => (set.Session, set.RequestId),
+            _ => null,
+        };
+
+        if (request is not { } asked)
+            return false;
+        if (asked.Session != link.Session)
+            return true;
+        if (this._devices is not { } devices)
+        {
+            link.Send(new ControlMessage.OutputConfigApplied
+            {
+                Session = link.Session, RequestId = asked.RequestId, Result = ConfigResult.Rejected,
+                Code = ConfigError.NotConfigurable, Message = "the player configures its own output",
+            });
+            return true;
+        }
+        Log.Write(LogComponent.Middleware, LogLevel.Debug, $"{message}");
+        switch (message)
+        {
+            case ControlMessage.ListDevices:
+                devices.List(link.Session, asked.RequestId);
+                break;
+            case ControlMessage.QueryDevice query:
+                devices.Query(link.Session, asked.RequestId, query.Device, this.Config, this.OpenRead(query.Device));
+                break;
+            case ControlMessage.SetOutputConfig set when this.Declared is { } declared && set.Config == this._applied:
+                link.Send(new ControlMessage.OutputConfigApplied
+                {
+                    Session = link.Session, RequestId = asked.RequestId, Result = ConfigResult.Applied,
+                });
+                Declare(link, declared);
+                break;
+            case ControlMessage.SetOutputConfig set:
+                devices.Check(link.Session, asked.RequestId, set.Config, this.Config, this.Declared is null, this.OpenRead(set.Config.Device));
+                break;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Sends what the service of the devices has ready, and starts the search for a device that went missing when
+    /// it is due. A configuration that changes the output of a configured player ends the client with
+    /// <see cref="ClientErrorKind.Reconfigure"/>
+    /// </summary>
+    /// <param name="link">The connection to the server</param>
+    public void ServeDevices(Link link)
+    {
+        if (this._devices is not { } devices)
+            return;
+        while (devices.Take() is { } outcome)
+        {
+            switch (outcome)
+            {
+                case DeviceReply reply when reply.Session == link.Session:
+                    Log.Write(LogComponent.Middleware, LogLevel.Debug, $"{reply.Message}");
+                    link.Send(reply.Message);
+                    break;
+                case OutputCheck { RequestId: { } requestId } check when check.Session == link.Session:
+                    link.Send(new ControlMessage.OutputConfigApplied
+                    {
+                        Session = link.Session, RequestId = requestId, Result = check.Result, Code = check.Code,
+                        Message = check.Message,
+                    });
+                    if (check.Result == ConfigResult.Rejected)
+                    {
+                        Log.Write(LogComponent.Middleware, LogLevel.Warn, $"output configuration refused ({check.Code}): {check.Message}");
+                    }
+                    else if (check.Result == ConfigResult.DeviceAbsent)
+                    {
+                        this.Keep(new Kept(check.Config!, check.Output));
+                    }
+                    else
+                    {
+                        this.Adopt(check, link);
+                    }
+                    break;
+                case OutputCheck { RequestId: null } search:
+                    this._searching = false;
+                    this._searchAt = After(s_search);
+                    if (search.Result == ConfigResult.Applied && ReferenceEquals(search.Config, this._kept?.Config))
+                        this.Adopt(search, link);
+                    break;
+            }
+        }
+        if (this._kept is { } kept && this.Declared is null && !this._searching && Passed(this._searchAt))
+        {
+            this._searching = true;
+            devices.Search(kept.Output, kept.Config);
+        }
+    }
+
+    /// <summary>
+    /// Whether the device of the output configuration of the server is missing at a new read: a device the server
+    /// named is no longer listed, or the system default did not read
+    /// </summary>
+    /// <param name="failure">How the read of the device failed, if it did</param>
+    /// <returns>Whether the device is missing</returns>
+    public bool Missing(EndpointError? failure)
+    {
+        if (this._applied is not { } applied || applied.Device.Backend.Kind == OutputBackendKind.Stdout)
+            return false;
+        return applied.Device.Id is null ? failure is not null : !DeviceService.Listed(applied.Device);
+    }
+
+    /// <summary>
+    /// Tells the server the device of its configuration is missing, declares nothing until it returns and looks for
+    /// it every 5 s
+    /// </summary>
+    /// <param name="link">The connection to the server</param>
+    public void LoseDevice(Link link)
+    {
+        OutputConfig applied = this._applied!;
+
+        link.Send(new ControlMessage.DeviceAbsent { Session = link.Session, Device = applied.Device });
+        this.Keep(new Kept(this.Config, applied));
+    }
+
+    /// <summary>
+    /// The formats the player advertises for <paramref name="selection"/>, logging why it announces no DSD when its
+    /// configuration asks for DSD
+    /// </summary>
+    /// <param name="config">The configuration of the player</param>
+    /// <param name="selection">The selection of the output</param>
+    /// <param name="capabilities">The formats, null on an error</param>
+    /// <returns>The error, null when the formats are valid</returns>
+    public static string? Advertise(AppConfig config, Selection selection, out Capabilities capabilities)
+    {
+        // The DSD output keeps the representation it requests: an output that takes it at no rate announces no DSD, and the
+        // player keeps running
+        if (config.Dop && !config.DeclaresDsd)
+        {
+            Log.Write(LogComponent.Middleware, LogLevel.Info, $"DSD with software volume: DSD is not announced, the server sends PCM");
+        }
+        else if (config.Dop && config.Output == OutputTarget.Alsa && config.Alsa.NativeDsd && config.Alsa.Bitstream is null)
+        {
+            Log.Write(LogComponent.Middleware, LogLevel.Warn, $"native DSD: the device declares no native DSD; DSD is not announced");
+        }
+        else if (config.Dop && !selection.HasBitstream)
+        {
+            Log.Write(LogComponent.Middleware, LogLevel.Warn,
+                $"DSD: the output takes no DSD at the rates [{string.Join(", ", selection.PcmRates)}]; DSD is not announced");
+        }
+        return Capabilities(config, selection, out capabilities);
+    }
+
+    /// <summary>
     /// The epoch a control message belongs to
     /// </summary>
     /// <param name="message">The control message</param>
@@ -695,7 +899,7 @@ internal sealed class Client
             throw new PlayerException("output preflight panicked");
         if (worker.Error is { } ownerError)
             throw new PlayerException($"output preflight: {ownerError}");
-        return new Client(config, clock, journal, new Declared(capabilities, info, selection));
+        return new Client(config, clock, journal, new Declared(capabilities, info, selection) { Query = query }, null, null);
     }
 
     /// <summary>
@@ -716,22 +920,7 @@ internal sealed class Client
 
         if (QualifySelection(config, ports, failure, query, out selection) is { } refused)
             throw new PlayerException(refused);
-        // The DSD output keeps the representation it requests: an output that takes it at no rate announces no DSD, and the
-        // player keeps running
-        if (config.Dop && !config.DeclaresDsd)
-        {
-            Log.Write(LogComponent.Middleware, LogLevel.Info, $"DSD with software volume: DSD is not announced, the server sends PCM");
-        }
-        else if (config.Dop && config.Output == OutputTarget.Alsa && config.Alsa.NativeDsd && config.Alsa.Bitstream is null)
-        {
-            Log.Write(LogComponent.Middleware, LogLevel.Warn, $"native DSD: the device declares no native DSD; DSD is not announced");
-        }
-        else if (config.Dop && !selection.HasBitstream)
-        {
-            Log.Write(LogComponent.Middleware, LogLevel.Warn,
-                $"DSD: the output takes no DSD at the rates [{string.Join(", ", selection.PcmRates)}]; DSD is not announced");
-        }
-        if (Capabilities(config, selection, out capabilities) is { } invalid)
+        if (Advertise(config, selection, out capabilities) is { } invalid)
             throw new PlayerException(invalid);
         deadline = After(OutputTimeout);
         if (!ports.TrySend(EndpointCommand.Of(EndpointCommandKind.Shutdown)))
@@ -776,12 +965,13 @@ internal sealed class Client
 
     /// <summary>
     /// Serves the sessions of the server at <paramref name="address"/>, reconnecting after each that ends with the
-    /// backoff, until a termination signal. A refusal of the server ends the player, except
-    /// <see cref="RejectCode.DuplicatePlayerId"/>: another client holds a session with the same player id, so the
-    /// player retries with the backoff
+    /// backoff, until a termination signal or an output the server changed. A refusal of the server ends the player,
+    /// except <see cref="RejectCode.DuplicatePlayerId"/>: another client holds a session with the same player id, so
+    /// the player retries with the backoff
     /// </summary>
     /// <param name="address">The URL of the control lane</param>
-    private void Serve(Uri address)
+    /// <returns>The configuration the client is built again on, null at a termination signal</returns>
+    private OutputCheck? Serve(Uri address)
     {
         this._backoff = s_reconnectFirst;
         while (true)
@@ -794,10 +984,12 @@ internal sealed class Client
             {
                 long retry;
 
+                if (ended.Kind == ClientErrorKind.Reconfigure)
+                    return ended.Next;
                 if (ended.Kind == ClientErrorKind.Shutdown)
                 {
                     Log.Write(LogComponent.Middleware, LogLevel.Info, $"middleware client stopped: shutdown");
-                    return;
+                    return null;
                 }
                 if (ended.Kind == ClientErrorKind.Rejected && ended.Rejection != RejectCode.DuplicatePlayerId)
                 {
@@ -820,7 +1012,7 @@ internal sealed class Client
                 if (Shutdown.Stopping)
                 {
                     Log.Write(LogComponent.Middleware, LogLevel.Info, $"middleware client stopped: shutdown");
-                    return;
+                    return null;
                 }
                 this._backoff = this._backoff == TimeSpan.Zero
                     ? s_reconnectFirst
@@ -836,8 +1028,9 @@ internal sealed class Client
     /// <param name="address">The URL of the control lane</param>
     private void RunSession(Uri address)
     {
-        // The credit window of an epoch, the pool or the Opus queue with one block more, bounded by the output budget
-        ulong window = Math.Max(this.Config.OutputBytes, OpusStream.QUEUE_BYTES) + RawStream.BlockBytes;
+        // The credit window of an epoch, the pool or the Opus queue with one block more, for the largest output budget:
+        // the lanes outlive an output the server changes, and the pipes take memory only for what arrives
+        ulong window = Math.Max(AppConfig.MaxOutputBytes, OpusStream.QUEUE_BYTES) + RawStream.BlockBytes;
         Connection? control = null;
         Connection? audio = null;
         ControlMessage.Welcome welcome;
@@ -872,7 +1065,8 @@ internal sealed class Client
         // A reconnection asked for before the session was ready is served by this one
         TakeReconnect();
         Log.Write(LogComponent.Middleware, LogLevel.Info, $"session {session} ready on {address}");
-        this.Declared.VolumeReported = false;
+        if (this.Declared is { } declared)
+            declared.VolumeReported = false;
         // The server of a new session holds none of the levels the application reported: the latest goes again
         if (this.Config.FollowsMusicServer)
             this.Config.EmbedderVolume?.Connected();
@@ -883,6 +1077,7 @@ internal sealed class Client
             ControlMessage.Prepare prepare = next ?? link.NextPrepare(null);
 
             next = null;
+            this.OutputInUse = true;
             try
             {
                 next = new OutputRun(this, link).Run(prepare);
@@ -892,25 +1087,32 @@ internal sealed class Client
                 // The output did not set up for the epoch it was prepared for
                 link.CloseEpochFailed(prepare.Epoch, failed);
             }
+            finally
+            {
+                this.OutputInUse = false;
+            }
         }
     }
 
     /// <summary>
-    /// The <c>Hello</c> that introduces the player, resuming a session with <paramref name="resume"/>
+    /// The <c>Hello</c> that introduces the player, resuming a session with <paramref name="resume"/>. A player the
+    /// server configures has no name of its own, and declares its output only when it resumes a session with one:
+    /// on a new session the server sends the configuration first
     /// </summary>
     /// <param name="resume">What the player holds of the session it resumes, null for a new session</param>
     /// <returns>The <c>Hello</c></returns>
     public ControlMessage.Hello Hello(SessionResume? resume)
     {
         string playerId = this.Config.PlayerId!;
+        Declared? declared = this._devices is null || resume is not null ? this.Declared : null;
 
         return new ControlMessage.Hello
         {
             PlayerId = playerId,
-            ConfigSource = ConfigSource.Player,
-            Name = string.IsNullOrEmpty(this.Config.Name) ? playerId : this.Config.Name,
-            Info = this.Declared.Info,
-            Capabilities = this.Declared.Capabilities,
+            ConfigSource = this._devices is null ? ConfigSource.Player : ConfigSource.Server,
+            Name = this._devices is not null ? null : string.IsNullOrEmpty(this.Config.Name) ? playerId : this.Config.Name,
+            Info = declared?.Info ?? Info.Player(),
+            Capabilities = declared?.Capabilities,
             PlayerJiffies = this.Clock.Now().WireJiffies().Value,
             ProtocolVersion = ProtocolVersion.Current,
             Resume = resume,
@@ -956,6 +1158,70 @@ internal sealed class Client
     public static bool TakeReconnect()
     {
         return Interlocked.Exchange(ref s_reconnect, 0) == 1;
+    }
+
+    /// <summary>
+    /// Declares the output of <paramref name="declared"/>: its formats, then the information of the player with its
+    /// options and its device
+    /// </summary>
+    /// <param name="link">The connection to the server</param>
+    /// <param name="declared">What the player declares</param>
+    private static void Declare(Link link, Declared declared)
+    {
+        link.Send(new ControlMessage.CapabilitiesChanged { Session = link.Session, Capabilities = declared.Capabilities });
+        link.Send(new ControlMessage.PlayerInfoChanged { Session = link.Session, Info = declared.Info });
+    }
+
+    /// <summary>
+    /// Takes the configuration <paramref name="check"/> gives: a player without an output plays with it from now on,
+    /// in this session; the one it plays with is declared again; another output ends the client with
+    /// <see cref="ClientErrorKind.Reconfigure"/>, which builds it again on the new configuration
+    /// </summary>
+    /// <param name="check">The configuration, checked on its device</param>
+    /// <param name="link">The connection to the server</param>
+    private void Adopt(OutputCheck check, Link link)
+    {
+        if (this.Declared is not null)
+        {
+            if (check.Output != this._applied)
+                throw new ClientException(ClientErrorKind.Reconfigure, "the server changed the output") { Next = check };
+            Declare(link, this.Declared);
+            return;
+        }
+        this.Config = check.Config!;
+        this.Declared = check.Declared!;
+        this._applied = check.Output;
+        this._kept = null;
+        LogDevice(this.Declared.Info.Device!);
+        Declare(link, this.Declared);
+    }
+
+    /// <summary>
+    /// Keeps the configuration whose device is missing, declares no output and looks for the device every 5 s
+    /// </summary>
+    /// <param name="kept">The configuration</param>
+    private void Keep(Kept kept)
+    {
+        Log.Write(LogComponent.Middleware, LogLevel.Warn,
+            $"device {kept.Output.Device.Id ?? "default"} ({kept.Output.Device.Backend}) is missing: looking for it every {s_search.TotalSeconds:0} s");
+        this.Declared = null;
+        this._applied = null;
+        this._kept = kept;
+        this._searchAt = After(s_search);
+    }
+
+    /// <summary>
+    /// The last read of <paramref name="device"/> while the output open plays on it, null otherwise
+    /// </summary>
+    /// <param name="device">The device</param>
+    /// <returns>The read</returns>
+    private DeviceQuery? OpenRead(DeviceRef device)
+    {
+        if (!this.OutputInUse || this._applied?.Device is not { } open || open.Backend.Kind != device.Backend.Kind)
+            return null;
+        if (open.Id is null || device.Id is null ? open.Id != device.Id : !Actions.SameId(open.Id, device.Id))
+            return null;
+        return this.Declared?.Query;
     }
 
     /// <summary>
@@ -1142,7 +1408,7 @@ internal sealed class Client
     /// <summary>
     /// The configuration of the player
     /// </summary>
-    public AppConfig Config { get; }
+    public AppConfig Config { get; private set; }
 
     /// <summary>
     /// The clock of the player
@@ -1155,9 +1421,14 @@ internal sealed class Client
     public Journal Journal { get; }
 
     /// <summary>
-    /// What the player last declared
+    /// What the player last declared, null while a player the server configures has no output
     /// </summary>
-    public Declared Declared { get; }
+    public Declared? Declared { get; private set; }
+
+    /// <summary>
+    /// Whether an output runs the epochs: its device is open, or held open between them
+    /// </summary>
+    private bool OutputInUse { get; set; }
 
     /// <summary>
     /// The volume starts at the minimum: nothing plays until the server sends one
@@ -1182,6 +1453,13 @@ internal sealed class Client
     /// <param name="MinimumCentiDb">The bottom of the range</param>
     /// <param name="MaximumCentiDb">The top of the range</param>
     private readonly record struct DeviceRange(int MinimumCentiDb, int MaximumCentiDb);
+
+    /// <summary>
+    /// A configuration whose device is missing
+    /// </summary>
+    /// <param name="Config">The configuration of the player</param>
+    /// <param name="Output">The output configuration of the server it came from</param>
+    private sealed record Kept(AppConfig Config, OutputConfig Output);
 
     #endregion
 }

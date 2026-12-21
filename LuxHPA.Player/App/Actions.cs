@@ -51,20 +51,8 @@ public static class Actions
         StringBuilder listing = new StringBuilder();
         if (config.Output == OutputTarget.Alsa)
         {
-            // The control device of the PCM, the card that the mixer of the output opens: hw:CARD=X for a CARD
-            // argument, hw:N for a card number
-            string pcm = config.Alsa.Device;
-            int colon = pcm.IndexOf(':');
-            string? card = pcm.Split(':', ',').FirstOrDefault(arg => arg.StartsWith("CARD=", StringComparison.Ordinal));
-            string number = colon < 0 ? "" : pcm.Substring(colon + 1).Split(',')[0];
-            string control;
-            if (card is not null)
-                control = $"hw:{card}";
-            else if (number.Length > 0 && number.All(char.IsAsciiDigit))
-                control = $"hw:{number}";
-            else
-                control = pcm;
             IReadOnlyList<MixerControl> mixers;
+            string control = AlsaControl(config.Alsa.Device);
             try
             {
                 mixers = NativeOutput.Mixers(new OutputConfig { Backend = Backend.Alsa, Device = control });
@@ -92,6 +80,25 @@ public static class Actions
     #endregion
 
     #region Internal methods
+
+    /// <summary>
+    /// The control device of the ALSA PCM <paramref name="pcm"/>, the card whose controls the mixer of the output
+    /// opens: <c>hw:CARD=X</c> for a CARD argument, <c>hw:N</c> for a card number, the PCM itself otherwise
+    /// </summary>
+    /// <param name="pcm">The ALSA PCM</param>
+    /// <returns>The control device</returns>
+    internal static string AlsaControl(string pcm)
+    {
+        int colon = pcm.IndexOf(':');
+        string? card = pcm.Split(':', ',').FirstOrDefault(arg => arg.StartsWith("CARD=", StringComparison.Ordinal));
+        string number = colon < 0 ? "" : pcm.Substring(colon + 1).Split(',')[0];
+
+        if (card is not null)
+            return $"hw:{card}";
+        if (number.Length > 0 && number.All(char.IsAsciiDigit))
+            return $"hw:{number}";
+        return pcm;
+    }
 
     /// <summary>
     /// The output and the device of a <c>-L</c> value that starts with the prefix of a backend, as <c>-l</c> shows
@@ -205,6 +212,32 @@ public static class Actions
         config.Validate();
     }
 
+    /// <summary>
+    /// Whether a device ID is the one a selector names: Windows IDs compare ignoring the case of ASCII letters only,
+    /// the others exactly
+    /// </summary>
+    /// <param name="id">The ID of a listed device</param>
+    /// <param name="selector">The <c>-L</c> selector</param>
+    /// <returns>True when the selector is the ID</returns>
+    internal static bool SameId(string id, string selector)
+    {
+        if (id.Length != selector.Length)
+            return false;
+        bool windows = OperatingSystem.IsWindows();
+        for (int i = 0; i < id.Length; i++)
+        {
+            char left = id[i];
+            char right = selector[i];
+            if (windows && char.IsAsciiLetterUpper(left))
+                left = (char)(left | 0x20);
+            if (windows && char.IsAsciiLetterUpper(right))
+                right = (char)(right | 0x20);
+            if (left != right)
+                return false;
+        }
+        return true;
+    }
+
     #endregion
 
     #region Private methods
@@ -275,32 +308,6 @@ public static class Actions
         foreach (int index in named)
             message.Append('\n').Append(DeviceLine(index + 1, devices[index]));
         throw new PlayerException(message.ToString());
-    }
-
-    /// <summary>
-    /// Whether a device ID is the one a selector names: Windows IDs compare ignoring the case of ASCII letters only,
-    /// the others exactly
-    /// </summary>
-    /// <param name="id">The ID of a listed device</param>
-    /// <param name="selector">The <c>-L</c> selector</param>
-    /// <returns>True when the selector is the ID</returns>
-    private static bool SameId(string id, string selector)
-    {
-        if (id.Length != selector.Length)
-            return false;
-        bool windows = OperatingSystem.IsWindows();
-        for (int i = 0; i < id.Length; i++)
-        {
-            char left = id[i];
-            char right = selector[i];
-            if (windows && char.IsAsciiLetterUpper(left))
-                left = (char)(left | 0x20);
-            if (windows && char.IsAsciiLetterUpper(right))
-                right = (char)(right | 0x20);
-            if (left != right)
-                return false;
-        }
-        return true;
     }
 
     #endregion
