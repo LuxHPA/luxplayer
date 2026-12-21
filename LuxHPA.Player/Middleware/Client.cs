@@ -172,6 +172,12 @@ internal sealed class Client
     /// <summary>When the next search for the missing device starts, as a <see cref="Stopwatch"/> timestamp</summary>
     private long _searchAt;
 
+    /// <summary>
+    /// The configuration the client is built again on, set with <see cref="ClientErrorKind.Reconfigure"/>: held here,
+    /// since the epoch that closes on it may throw it again with the cause of a failed cleanup
+    /// </summary>
+    private OutputCheck? _next;
+
     #endregion
 
     #region Constructor
@@ -985,7 +991,7 @@ internal sealed class Client
                 long retry;
 
                 if (ended.Kind == ClientErrorKind.Reconfigure)
-                    return ended.Next;
+                    return this._next;
                 if (ended.Kind == ClientErrorKind.Shutdown)
                 {
                     Log.Write(LogComponent.Middleware, LogLevel.Info, $"middleware client stopped: shutdown");
@@ -1184,7 +1190,10 @@ internal sealed class Client
         if (this.Declared is not null)
         {
             if (check.Output != this._applied)
-                throw new ClientException(ClientErrorKind.Reconfigure, "the server changed the output") { Next = check };
+            {
+                this._next = check;
+                throw new ClientException(ClientErrorKind.Reconfigure, "the server changed the output");
+            }
             Declare(link, this.Declared);
             return;
         }

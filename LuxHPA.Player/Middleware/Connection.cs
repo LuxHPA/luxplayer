@@ -119,11 +119,6 @@ internal sealed class ClientException : Exception
     /// </summary>
     public bool SessionRefused { get; init; }
 
-    /// <summary>
-    /// The configuration the client is built again on, for <see cref="ClientErrorKind.Reconfigure"/>
-    /// </summary>
-    public OutputCheck? Next { get; init; }
-
     #endregion
 }
 

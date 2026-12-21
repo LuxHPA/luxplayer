@@ -346,8 +346,8 @@ public sealed class MiddlewareSessionTests
     /// <summary>
     /// A player the server configures starts with no output and refuses every epoch until the server sends one. It
     /// lists its devices without stdout, refuses an output it cannot take and stays as it was, applies the first one in
-    /// the same session and declares it, declares again the one it plays with, and for another output connects again
-    /// with a client built anew, whose volume starts at the minimum
+    /// the same session and declares it, declares again the one it plays with, and for another output, between epochs
+    /// or while one plays, connects again with a client built anew, whose volume starts at the minimum
     /// </summary>
     [Fact]
     public void TheServerConfiguresTheOutput()
@@ -406,6 +406,18 @@ public sealed class MiddlewareSessionTests
         server.PrepareEpoch(4, Pcm(48_000));
         PlayToTheEnd(server, 4);
         Assert.Equal(0, server.Audible(4 * BlockBytes));
+
+        // Another output while an epoch plays closes it, and the player connects again
+        server.PrepareEpoch(5, Pcm(48_000));
+        for (ulong block = 0; block < 4; block++)
+            server.SendAudio(5, block, block * BlockUnits);
+        server.Send(new ControlMessage.Start { Session = s_session, Epoch = 5 });
+        server.ExpectStatus(PlaybackState.Playing);
+        Assert.Equal(ConfigResult.Applied, server.SetOutput(Stdout(48_000)).Result);
+        Assert.Null(server.AcceptHello().Resume);
+        server.Open(false);
+        server.Configure(Stdout(48_000));
+        Assert.Equal([Pcm(48_000)], server.Capabilities!.Formats.AsSpan().ToArray());
     }
 
     /// <summary>
