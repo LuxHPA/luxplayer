@@ -60,6 +60,18 @@ internal sealed class DeviceService : IDisposable
         (Backend.Wasapi, OutputBackend.Wasapi), (Backend.Asio, OutputBackend.Asio),
     ];
 
+    /// <summary>
+    /// The second read of the backends whose read follows the access and DSD of the configuration: Core Audio and
+    /// WASAPI read exclusive access with DoP, which opens the device for DoP at each rate; ASIO reads native DSD,
+    /// which gives the DSD bit rates of its driver
+    /// </summary>
+    private static readonly Dictionary<OutputBackendKind, (DeviceAccess Access, DsdChoice Dsd)> s_secondReads = new()
+    {
+        [OutputBackendKind.CoreAudio] = (DeviceAccess.Exclusive, DsdChoice.Dop),
+        [OutputBackendKind.Wasapi] = (DeviceAccess.Exclusive, DsdChoice.Dop),
+        [OutputBackendKind.Asio] = (DeviceAccess.Shared, DsdChoice.Native),
+    };
+
     #endregion
 
     #region Fields
@@ -274,8 +286,8 @@ internal sealed class DeviceService : IDisposable
     }
 
     /// <summary>
-    /// What a device takes, read with the defaults of its backend, and whether it has the control hardware volume
-    /// would use
+    /// What a device takes, read with the defaults of its backend and, where the read follows the access and DSD, read
+    /// again with those of <see cref="s_secondReads"/>; and whether it has the control hardware volume would use
     /// </summary>
     /// <param name="session">The session of the request</param>
     /// <param name="requestId">The request</param>
@@ -305,9 +317,34 @@ internal sealed class DeviceService : IDisposable
             if (device.Id is not null && !Listed(device))
                 return answer with { Error = $"device {device.Id} is not connected" };
             if (open is { } kept)
+            {
                 query = Endpoints.Adopt(config, kept);
+            }
             else
+            {
                 failure = Endpoints.QueryDevice(config, out query);
+                // The supports of the second read that the first lacks join it; when the second read fails, the first
+                // stands alone
+                if (failure is null && s_secondReads.TryGetValue(device.Backend.Kind, out (DeviceAccess Access, DsdChoice Dsd) second)
+                    && local.With(probe with { Volume = VolumeControl.Fixed, Access = second.Access, Dsd = second.Dsd }, out _, out _)
+                        is { } wider)
+                {
+                    DeviceQuery first = query!;
+
+                    if (Endpoints.QueryDevice(wider, out DeviceQuery? more) is { } secondFailure)
+                        Log.Write(LogComponent.Output, LogLevel.Warn,
+                            $"device {device.Id ?? "default"}: the {second.Access.ToString().ToLowerInvariant()} read with DSD {second.Dsd.ToString().ToLowerInvariant()} failed, the {probe.Access.ToString().ToLowerInvariant()} read stands: {secondFailure}");
+                    else
+                        query = first with
+                        {
+                            Supports =
+                            [
+                                .. first.Supports, .. more!.Supports.Where(support => !first.Supports.Any(taken =>
+                                    taken.Kind == support.Kind && taken.Format == support.Format && taken.Access == support.Access)),
+                            ],
+                        };
+                }
+            }
         }
         return answer with
         {
