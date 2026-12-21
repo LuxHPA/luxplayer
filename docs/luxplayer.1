@@ -235,7 +235,12 @@ different player from the one of the service.
 .TP
 .B /etc/luxplayer/luxplayer.env
 The options of the Linux service, in
-.BR LUXPLAYER_OPTIONS .
+.BR LUXPLAYER_OPTIONS ,
+read when the file exists.
+The service needs it only for
+.BR \-w .
+The deb and rpm packages carry an example in
+.BR \%/usr/share/doc/luxplayer/luxplayer.env.example .
 .SH EXAMPLES
 Find LuxDSP on the local network and play:
 .PP
