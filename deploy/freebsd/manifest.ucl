@@ -6,9 +6,9 @@ version: "@VERSION@"
 origin: audio/luxplayer
 comment: "Network audio player for LuxDSP"
 desc: <<EOD
-LuxPlayer connects to a LuxDSP server, registers under a stable player ID
-and plays the PCM or DSD stream the server sends, bit-perfect, on an OSS
-output device.
+LuxPlayer finds LuxDSP on the local network, or connects to the server
+named with -w, and plays the PCM or DSD stream the server sends,
+bit-perfect, on an OSS output device. LuxDSP configures the output.
 EOD
 maintainer: "info@simonefilippini.it"
 www: "https://luxhpa.github.io"

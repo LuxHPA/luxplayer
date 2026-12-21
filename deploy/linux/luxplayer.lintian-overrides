@@ -2,3 +2,4 @@ luxplayer: dir-or-file-in-opt [opt/luxplayer/]
 luxplayer: dir-or-file-in-opt [opt/luxplayer/libluxoutput.so]
 luxplayer: dir-or-file-in-opt [opt/luxplayer/luxplayer]
 luxplayer: embedded-library zlib [opt/luxplayer/luxplayer]
+luxplayer: maintainer-script-calls-systemctl

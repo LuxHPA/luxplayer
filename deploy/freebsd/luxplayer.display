@@ -1,9 +1,11 @@
-The service luxplayer runs the player with the options of luxplayer_flags;
--w names the LuxDSP server, -I the player ID and -o the device of
-luxplayer -l. Write the options, enable the service at boot and start it:
+The service luxplayer finds LuxDSP on the network and takes its output from
+LuxDSP. Enable it at boot and start it:
 
-  sysrc luxplayer_flags="-w 192.168.1.10 -I office -o 1"
   sysrc luxplayer_enable=YES
   service luxplayer start
+
+To name the LuxDSP server, set -w in luxplayer_flags:
+
+  sysrc luxplayer_flags="-w 192.168.1.10"
 
 After an upgrade, service luxplayer restart runs the new version.

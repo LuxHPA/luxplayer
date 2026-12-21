@@ -4,7 +4,7 @@
 # nFPM configuration of the luxplayer deb and rpm packages. deploy/linux/packages.sh runs nFPM in a folder holding
 # the extracted archive as luxplayer/, the compressed manual page, the changelog and deploy/, a link to this folder,
 # and sets the two variables.
-# The unit is installed disabled: it starts once /etc/luxplayer/luxplayer.env names the server and the player ID.
+# The package enables and starts the unit; /etc/luxplayer/luxplayer.env optionally names the LuxDSP server with -w.
 name: luxplayer
 arch: ${PACKAGE_ARCH}
 platform: linux
@@ -18,9 +18,9 @@ homepage: https://luxhpa.github.io
 license: GPL-3.0-or-later
 description: |-
   Network audio player for LuxDSP
-  LuxPlayer connects to a LuxDSP server, registers under a stable player ID
-  and plays the PCM or DSD stream the server sends, bit-perfect, on an ALSA
-  output device.
+  LuxPlayer finds LuxDSP on the local network, or connects to the server
+  named with -w, and plays the PCM or DSD stream the server sends,
+  bit-perfect, on an ALSA output device. LuxDSP configures the output.
 changelog: changelog.yml
 # The libraries the player and the output library link, with their names from Debian 12 and Ubuntu 22.04 to
 # Debian 13 and Ubuntu 24.04; the C library floor is the one of the output library.
@@ -126,7 +126,8 @@ contents:
     file_info:
       mode: 0644
     packager: deb
-  # The program lives in /opt/luxplayer, and the .NET host inside the executable carries its own zlib.
+  # The program lives in /opt/luxplayer, the .NET host inside the executable carries its own zlib, and the scripts
+  # of the package run systemctl themselves.
   - src: deploy/luxplayer.lintian-overrides
     dst: /usr/share/lintian/overrides/luxplayer
     file_info:

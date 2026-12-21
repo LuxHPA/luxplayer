@@ -9,16 +9,18 @@ Type=simple
 User=luxplayer
 Group=luxplayer
 SupplementaryGroups=audio
-EnvironmentFile=/etc/luxplayer/luxplayer.env
+EnvironmentFile=-/etc/luxplayer/luxplayer.env
 ExecStart=/opt/luxplayer/luxplayer $LUXPLAYER_OPTIONS
 Restart=always
 RestartSec=5s
-# The output thread runs at the real-time priority of -p, 45 by default.
+# The output thread runs at the real-time priority LuxDSP sets for the player.
 LimitRTPRIO=99
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+# The player keeps its ID in /var/lib/luxplayer.
+StateDirectory=luxplayer
 
 [Install]
 WantedBy=multi-user.target

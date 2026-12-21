@@ -2,9 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
   LaunchAgent of LuxPlayer: launchd starts the player at login and starts it
-  again when it exits. ProgramArguments holds the options of luxplayer(1);
-  -w names the LuxDSP server and -I the stable player ID. StandardErrorPath
-  takes a full path, as launchd expands no ~: USER is the account name.
+  again when it exits. ProgramArguments holds the player, which finds LuxDSP
+  on the network; to name the LuxDSP server, add -w and its address, each in
+  its own string. StandardErrorPath takes a full path, as launchd expands
+  no ~: USER is the account name.
   Installed as ~/Library/LaunchAgents/io.github.luxhpa.luxplayer.plist and
   loaded with: launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.github.luxhpa.luxplayer.plist
 -->
@@ -15,10 +16,6 @@
 	<key>ProgramArguments</key>
 	<array>
 		<string>/usr/local/luxplayer/luxplayer</string>
-		<string>-w</string>
-		<string>192.168.1.10</string>
-		<string>-I</string>
-		<string>living-room</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>

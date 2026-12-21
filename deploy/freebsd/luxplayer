@@ -16,7 +16,7 @@
 # Variables of /etc/rc.conf:
 #   luxplayer_enable      YES starts LuxPlayer at boot (default NO)
 #   luxplayer_flags       the options of luxplayer(1); -w names the LuxDSP
-#                         server and -I the stable player ID
+#                         server, empty finds it on the network
 #   luxplayer_user        the user the player runs as (default luxplayer)
 #   luxplayer_executable  the player (default /usr/local/luxplayer/luxplayer)
 
