@@ -129,6 +129,12 @@ internal static class Discovery
             }
             if (DiscoverAnswer.Read(buffer.AsSpan(0, received)) is not { } answer)
                 continue;
+            // The control lane of a server found by IPv4 broadcast listens on IPv4
+            if (answer.Address is { } given && IPAddress.Parse(given).AddressFamily != AddressFamily.InterNetwork)
+            {
+                Log.Write(LogComponent.Middleware, LogLevel.Debug, $"discovery answer of {answer.Name} with the address {given} left out: not IPv4");
+                continue;
+            }
             string address = answer.Address ?? ((IPEndPoint)sender).Address.ToString();
             if (!found.Any(known => known.Answer.Name == answer.Name && known.Answer.Port == answer.Port))
                 found.Add(new Found(answer, address));
