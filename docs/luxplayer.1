@@ -1,31 +1,81 @@
-.TH LUXPLAYER 1 "December 13, 2026" "Lux High Precision Audio" "Lux High Precision Audio Manual"
+.TH LUXPLAYER 1 "December 21, 2026" "Lux High Precision Audio" "Lux High Precision Audio Manual"
 .SH NAME
 luxplayer \- network audio player for LuxDSP
 .SH SYNOPSIS
 .B luxplayer
-.B \-w
+.RB [ \-w
 .IR host [: port ]
-.B \-I
-.I id
-.RI [ options ]
+|
+.IR url ]
+.RB [ \-f
+.IR logfile ]
+.RB [ \-P
+.IR filename ]
+.RB [ \-d
+.IR log = level ]...\&
+.RB [ \-\-stdout ]
 .br
 .B luxplayer
 .BR \-l " | " \-t " | " \-h
 .br
 .B luxplayer
 .B \-L
-.RB [ \-o
-.IR device ]
+.I device
 .SH DESCRIPTION
 .B luxplayer
-connects to a LuxDSP server, registers under a stable player ID and plays
-the PCM or DSD stream the server sends, bit-perfect, on an output device or
-on standard output.
+connects to a LuxDSP server and plays the PCM or DSD stream the server sends,
+bit-perfect, on an output device or on standard output.
 The outputs are ALSA on Linux, CoreAudio on macOS, OSS on FreeBSD, WASAPI and
 ASIO on Windows.
 .PP
-At start the player reads which formats and rates the device takes and
-declares them to the server.
+LuxDSP configures the output of the player: its name, device, volume, DSD,
+sample rates and buffers, set in the Output dialog of the player in the
+LuxDSP admin (see
+.BR luxdsp (8)).
+The options of
+.B luxplayer
+cover the connection to LuxDSP, the log and the listings of the computer it
+runs on.
+.SS First start
+At its first start the player creates its ID,
+.B luxplayer\-
+and 16 hexadecimal digits, and keeps it in the file
+.B player\-id
+of its state folder (see
+.BR FILES ).
+LuxDSP and the music server know the player by its ID, so the same file finds
+the same player and the same settings at every start.
+A
+.B player\-id
+file that does not read as an ID stops the player with an error; without the
+file the player creates a new ID and is a new player.
+.PP
+A new player appears in LuxDSP as
+.IR "To activate" ,
+and opens no device until it is activated there with a name and a device.
+LuxDSP then sends its configuration at every connection: the player reads the
+formats and rates the device takes, declares them to the server and appears in
+the music server.
+.SS Discovery
+Without
+.B \-w
+the player looks for LuxDSP on the local network: it sends a request to UDP
+port 8790 from every active IPv4 interface, collects the answers for 1 s, and
+asks again every 5 s until one LuxDSP alone answers with the protocol version
+of the player.
+Several servers, or a server of another protocol version, are written to the
+log, and the player connects to none of them.
+When the connection to the LuxDSP it found ends, the player looks for LuxDSP
+again, so it follows a server that changes address.
+.SS Missing device
+When the configured device is missing as the player starts or as a track
+starts, the player reports it to LuxDSP, which shows the player as
+.IR "To configure \(md device not found" .
+The player looks for the device every 5 s and, when it returns, opens it and
+comes back to the music server with the same configuration.
+The player opens only the configured device; a configured system default
+device that does not open counts as missing.
+.SS Connection
 When the connection breaks, or the server stays silent for two heartbeats,
 the player keeps playing what it holds and resumes its session on a new
 connection: at once, then waiting 250 ms, doubled after each failure up to 2 s
@@ -39,19 +89,50 @@ player, and so does a 401 or 403 answer to the connection: through its
 reverse proxy LuxDSP takes only players with a session, which
 .B luxplayer
 does not open.
-.PP
+.SS Command line
 Each option is given once, except
 .BR \-d .
 .BR \-l ,
+.BR \-L ,
 .B \-t
 and
 .B \-h
-go alone,
-.B \-L
-alone or with
-.BR \-o .
+go alone.
 .B \-h
 lists only the options of the platform it runs on.
+.PP
+The player ignores every option and every word it does not know, and lists
+them in one line on standard error,
+.BI "luxplayer: ignored arguments: " arguments\fR,
+after
+.B \-f
+has redirected it.
+Option files written for earlier releases keep working.
+A mistyped
+.B \-w
+starts the discovery.
+A known option given twice, or with a missing or invalid value, stops the
+player with an error.
+.SS Custom ALSA PCMs
+A PCM of the ALSA configuration appears in
+.B \-l
+and in LuxDSP when its definition carries a hint with a description.
+The service runs as the user
+.BR luxplayer ,
+so the definition goes in
+.BR /etc/asound.conf :
+.PP
+.EX
+pcm.dac {
+    type hw
+    card DAC
+    device 0
+    hint {
+        show on
+        description "USB DAC, direct"
+    }
+}
+.EE
 .SH OPTIONS
 .TP
 \fB\-w\fR, \fB\-\-middleware\fR \fIhost\fR[:\fIport\fR] | \fIurl\fR
@@ -65,209 +146,50 @@ The player connects to the WebSockets
 .B /player/control
 and
 .B /player/audio
-of the server.
-Required, with
-.BR \-I .
-.TP
-\fB\-I\fR, \fB\-\-player\-id\fR \fIid\fR
-The stable player ID: 1 to 128 characters from [A\-Za\-z0\-9._\-].
-.TP
-\fB\-n\fR, \fB\-\-name\fR \fIname\fR
-The player name, cut to 64 bytes, with no control characters.
-Default: the player ID.
-.TP
-\fB\-o\fR, \fB\-\-output\fR \fIdevice\fR
-The output device:
-.B default
-(the default), the system default device;
-.BR \- ,
-standard output; otherwise [\fIbackend\fR:]\fIdevice\fR, where
-.I device
-is the name or number shown by
-.B \-l
-or the full device ID, and
-.I backend
-the backend
-.B \-l
-shows for it:
-.BR alsa ", " coreaudio ", " oss ", " wasapi " or " asio .
-The backend is optional: a number or an ID takes the backend of its device, and
-a name the backend of the devices that have it; a name that devices of several
-backends share, such as the same DAC on WASAPI and ASIO, needs the backend or
-the number.
-.TP
-.BR \-l ", " \-\-list\-devices
-List the output devices, numbered, with name and backend.
-.TP
-.BR \-L ", " \-\-list\-mixers
-On ALSA, list the volume controls of the
-.B \-o
-device; with an ASIO device, list the WASAPI endpoints
-.B \-V
-takes.
-.TP
-\fB\-a\fR, \fB\-\-output\-params\fR \fIparams\fR
-The output parameters, colon-separated fields by backend; an empty field keeps
-its default.
-.RS
-.TP
-ALSA \fIb\fP:\fIp\fP:\fIf\fP:\fIm\fP:\fIr\fP:\fIe\fP
-.I b
-buffer, ms below 500, frames otherwise (default 40 ms);
-.I p
-period, count below 50, frames otherwise (default 4);
-.I f
-sample format, 16, 24, 24_3 or 32 (default the first of 32, 24, 24_3, 16 that
-opens);
-.I m
-1 for mmap, 0 for read/write (default mmap, then read/write);
-.I r
-flags, 1 to open the device twice before playing, 2 to open PCM at 44.1 kHz
-before native DSD;
-.I e
-1 for exclusive access, which needs a PCM that opens the hardware directly.
-.TP
-CoreAudio \fIe\fP
-1 for exclusive access (hog mode).
-.TP
-OSS \fIb\fP:\fIf\fP:\fIe\fP
-.I b
-buffer in ms, as four fragments, 1 to 1000 (default 40);
-.I f
-sample format, 16, 24_3 or 32 (default the first of 32, 24_3, 16 that opens);
-.I e
-1 for exclusive access, which needs the sysctls
-.BI dev.pcm. N .bitperfect=1
-and
-.BI dev.pcm. N .play.vchans=0\fR.
-.TP
-WASAPI \fIl\fP:\fIe\fP:\fIf\fP
-.I l
-latency in ms on top of one device period (default one device period);
-.I e
-1 for exclusive access;
-.I f
-sample format, 16, 24 (packed) or 32 (default the first of 32, 24, 16 that
-opens).
-.TP
-ASIO \fIl\fP
-Latency in ms (default the largest buffer of the driver).
-.TP
-standard output \fIf\fP
-Sample format, 16, 24 (packed) or 32 (default 32), interleaved little endian.
-.RE
-.TP
-\fB\-b\fR, \fB\-\-buffers\fR :\fIoutput\fR
-The output buffer in KB, at least 16; default 4096.
-.TP
-\fB\-C\fR, \fB\-\-idle\-seconds\fR \fItimeout\fR
-Close the output device after
-.I timeout
-idle seconds.
-By default it stays open.
-.TP
-\fB\-d\fR, \fB\-\-log\fR \fIlog\fR=\fIlevel\fR
-The log level of
-.I log
-.RB ( all ", " output " or " middleware ),
-one of
-.BR error ", " warn ", " info " (default) or " debug .
+of the server, and reconnects to the same address.
+Without
+.B \-w
+the player finds LuxDSP on the local network (see
+.BR Discovery ).
 .TP
 \fB\-f\fR, \fB\-\-log\-file\fR \fIlogfile\fR
 Append standard error, with the log, to
 .IR logfile .
 If the file does not open, the log stays on standard error.
 .TP
-\fB\-p\fR, \fB\-\-priority\fR \fIpriority\fR
-Linux, ALSA: the real-time priority of the output thread, 1 to 99; default 45.
-.TP
 \fB\-P\fR, \fB\-\-pid\-file\fR \fIfilename\fR
 Linux and FreeBSD: write the process ID to
 .IR filename ,
 removed at exit.
 .TP
-\fB\-r\fR, \fB\-\-rates\fR \fIrates\fR[:\fIdelay\fR]
-The sample rates offered, among those the device takes:
-.I max
-or
-.IR min \- max ,
-taken from the standard rates 8000 to 1536000 Hz plus
-.IR max ;
-or a list
-.IR rate1 , rate2 ,...
-of at most 20.
-.I delay
-is a pause in ms when the rate changes.
-Default: every rate the device takes; 44100 on standard output.
+\fB\-d\fR, \fB\-\-log\fR \fIlog\fR=\fIlevel\fR
+The log level of
+.I log
+.RB ( all ", " output " or " middleware ),
+one of
+.BR error ", " warn ", " info " (default) or " debug ,
+until the player connects: from then on the player logs at the level LuxDSP
+sets for it.
 .TP
-\fB\-D\fR, \fB\-\-dsd\fR [\fIdelay\fR][:\fIformat\fR]
-The device takes DSD.
-The value is optional and is taken unless the next argument starts with
-.BR \- .
-.I delay
-is a pause in ms when switching between PCM and DSD.
-DSD is declared to the server only with
-.B \-g hardware
-or
-.BR fixed ;
-with software volume the server sends PCM.
-.I format
-by backend, the first being the default:
-.RS
+.BR \-l ", " \-\-list\-devices
+List the output devices, numbered, with name and backend: the devices LuxDSP
+offers for the player.
 .TP
-ALSA
-.BR dop ", " dop24 ", " dop24_3 ;
-.BR native ,
-native DSD in the word the device declares: of several, the one that reaches
-the highest DSD rate, then the one with the most rates, then the widest;
-or a native word,
-.BR u8 ", " u16le ", " u16be ", " u32le ", " u32be .
+\fB\-L\fR, \fB\-\-list\-mixers\fR \fIdevice\fR
+Linux: list the volume controls of an ALSA device,
+.B default
+or [\fIbackend\fR:]\fIdevice\fR, where
+.I device
+is the name or number shown by
+.B \-l
+or the full device ID.
+Windows: list the WASAPI endpoints with a hardware volume of the DAC of an
+ASIO device.
+They are the controls LuxDSP offers for hardware volume.
 .TP
-CoreAudio, OSS
-.BR dop .
-.TP
-WASAPI
-.BR dop " (32-bit) or " dop24 ;
-.B \-D
-needs exclusive access,
-.B \-a
-:1.
-.TP
-ASIO
-.BR dop " or " native
-(native DSD).
-.TP
-standard output
-.B dop
-in the
-.B \-a
-container, or native
-.BR u8 ", " u16le " or " u32le
-in a 32-bit container, aligned to its high end.
-.RE
-.TP
-\fB\-V\fR, \fB\-\-mixer\fR \fIcontrol\fR[,\fIindex\fR]
-Implies
-.BR "\-g hardware" .
-On ALSA, the volume control, index 0 by default; the output opens only on a
-card that has it, and at each open the other playback controls are unmuted
-and set to full volume.
-With an ASIO device,
-.I control
-is the WASAPI render endpoint of the same DAC, by name or ID.
-.TP
-\fB\-g\fR, \fB\-\-volume\fR \fBsoftware\fR|\fBhardware\fR|\fBfixed\fR
-Who sets the volume:
-.B software
-(default), the player on the samples;
-.BR hardware ,
-the device, through
-.B \-V
-on ALSA and ASIO;
-.BR fixed ,
-unity gain.
-Standard output does not take
-.BR hardware .
+.B \-\-stdout
+Write the audio to standard output instead of a device, for tests.
+LuxDSP configures the rest of the output as for any player.
 .TP
 .BR \-t ", " \-\-version
 Print the version and the license notice.
@@ -283,33 +205,54 @@ The action ended, or the player stopped on SIGINT, SIGTERM, SIGQUIT or SIGHUP
 1
 An error, printed on standard error as
 .BI "luxplayer: " error .
+.SH FILES
+.TP
+.B player\-id
+The player ID, in the state folder:
+.RS
+.TP
+Linux
+.BR /var/lib/luxplayer ,
+the folder of the service; for a user who cannot write there,
+.B $XDG_STATE_HOME/luxplayer
+.RB ( \(ti/.local/state/luxplayer ).
+.TP
+FreeBSD
+.BR /var/db/luxplayer ;
+for a user who cannot write there,
+.B $XDG_STATE_HOME/luxplayer
+.RB ( \(ti/.local/state/luxplayer ).
+.TP
+macOS
+.BR "\(ti/Library/Application Support/LuxPlayer" .
+.TP
+Windows
+.BR %ProgramData%\eLuxPlayer .
+.RE
+.IP
+On Linux and FreeBSD a player started by hand from a user account is a
+different player from the one of the service.
+.TP
+.B /etc/luxplayer/luxplayer.env
+The options of the Linux service, in
+.BR LUXPLAYER_OPTIONS .
 .SH EXAMPLES
+Find LuxDSP on the local network and play:
+.PP
+.EX
+luxplayer
+.EE
+.PP
+Connect to the LuxDSP server at 192.168.1.10:
+.PP
+.EX
+luxplayer \-w 192.168.1.10
+.EE
+.PP
 List the output devices:
 .PP
 .EX
 luxplayer \-l
-.EE
-.PP
-Play on device 2, at 44.1 to 384 kHz, with the ALSA control PCM for the
-volume and DSD as DoP:
-.PP
-.EX
-luxplayer \-w luxdsp.local \-I livingroom \-o 2 \-r 44100\-384000 \-V PCM \-D
-.EE
-.PP
-Play on an ASIO device, with the volume of the WASAPI endpoint of the same DAC
-and native DSD:
-.PP
-.EX
-luxplayer \-w 192.168.1.10 \-I studio \-o "asio:USB DAC ASIO" \e
-    \-V "Speakers (USB DAC)" \-D :native
-.EE
-.PP
-Write 24-bit samples at 44.1 kHz to standard output:
-.PP
-.EX
-luxplayer \-w 192.168.1.10 \-I pipe \-o \- \-a 24 \-r 44100 |
-    aplay \-t raw \-f S24_3LE \-c 2 \-r 44100
 .EE
 .SH SEE ALSO
 .BR luxdsp (8)
