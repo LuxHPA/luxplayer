@@ -64,8 +64,9 @@ public sealed class ServerOutputTests
     public void StdoutIsTheOnlyOutputOfTheTests()
     {
         Assert.Null(new AppConfig { StdoutOnly = true }.With(
-            Stdout() with { Device = new DeviceRef { Backend = OutputBackend.CoreAudio } }, out ConfigError? native, out _));
+            Stdout() with { Device = new DeviceRef { Backend = OutputBackend.CoreAudio } }, out ConfigError? native, out string? message));
         Assert.Equal(ConfigError.BackendUnavailable, native);
+        Assert.Equal("the Core Audio output is not available in this player", message);
         Assert.Null(new AppConfig().With(Stdout(), out ConfigError? stdout, out _));
         Assert.Equal(ConfigError.BackendUnavailable, stdout);
     }

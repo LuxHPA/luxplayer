@@ -49,7 +49,17 @@ public sealed partial class AppConfig
         if (message is null && !applied.Available())
         {
             error = ConfigError.BackendUnavailable;
-            message = $"the {config.Device.Backend} output is not available in this player";
+            string backend = config.Device.Backend.Kind switch
+            {
+                OutputBackendKind.Alsa => "ALSA",
+                OutputBackendKind.Oss => "OSS",
+                OutputBackendKind.CoreAudio => "Core Audio",
+                OutputBackendKind.Wasapi => "WASAPI",
+                OutputBackendKind.Asio => "ASIO",
+                OutputBackendKind.Stdout => "stdout",
+                _ => config.Device.Backend.Provider ?? "external",
+            };
+            message = $"the {backend} output is not available in this player";
         }
         if (message is not null)
             return null;
