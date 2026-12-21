@@ -382,7 +382,7 @@ def handshake(
     control_socket = listener.accept(CONTROL_PATH)
     control_socket.settimeout(5)
     hello = read_control(control_socket, "hello")
-    assert hello["config_source"] == "server" and "capabilities" not in hello, hello
+    assert hello["config_source"] == "server" and hello.get("capabilities") is None, hello
     control_socket.sendall(
         control(
             {
