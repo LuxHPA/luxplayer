@@ -74,7 +74,7 @@ public class CapabilitiesTests
 
         Assert.Equal([48_000u, 44_100u], PcmRates(capabilities));
         Assert.Empty(DsdRates(capabilities));
-        Assert.Null(Info.PlayerInfo(config, null, null).Options.Dsd);
+        Assert.Null(Info.PlayerInfo(config, null, null).Options!.Dsd);
     }
 
     /// <summary>
@@ -91,7 +91,7 @@ public class CapabilitiesTests
         config.Volume = volume;
 
         Assert.Equal([2_822_400u, 2_822_400u], DsdRates(Capabilities(config, selection)));
-        Assert.NotNull(Info.PlayerInfo(config, null, null).Options.Dsd);
+        Assert.NotNull(Info.PlayerInfo(config, null, null).Options!.Dsd);
     }
 
     /// <summary>

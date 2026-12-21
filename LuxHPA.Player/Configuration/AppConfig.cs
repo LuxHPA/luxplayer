@@ -5,15 +5,16 @@ using LuxHPA.Output;
 using LuxHPA.Player.Diagnostics;
 using LuxHPA.Protocol;
 using System.Text;
+using ConfigError = LuxHPA.Protocol.Messages.ConfigError;
 
 namespace LuxHPA.Player.Configuration;
 
 /// <summary>
-/// Everything the command line sets, and what an embedding application sets for an
-/// <see cref="App.EmbeddedPlayer"/>, which validates it at the start. The backend settings hold the options
+/// Everything the command line sets with the output the LuxDSP server gives, and what an embedding application sets
+/// for an <see cref="App.EmbeddedPlayer"/>, which validates it at the start. The backend settings hold the options
 /// of each output; the volume and access modes are shared by all of them.
 /// </summary>
-public sealed class AppConfig
+public sealed partial class AppConfig
 {
     #region Constants
 
@@ -24,7 +25,7 @@ public sealed class AppConfig
     internal const int Block = 2048;
 
     /// <summary>
-    /// Default output buffer size of <c>-b</c>, in KB
+    /// Default output buffer size, in KB
     /// </summary>
     internal const ulong DEFAULT_OUTPUT_KB = 4096;
 
@@ -46,61 +47,74 @@ public sealed class AppConfig
     internal VolumeReport? ReportedVolume() => this.FollowsMusicServer ? this.EmbedderVolume?.TakeReport() : null;
 
     /// <summary>
-    /// Checks the configuration against the platform and the combinations the options allow, including the
+    /// Whether <paramref name="id"/> is a player id: 1 to 128 ASCII letters, digits, <c>.</c>, <c>_</c> or <c>-</c>
+    /// </summary>
+    /// <param name="id">The id</param>
+    /// <returns>Whether it is valid</returns>
+    internal static bool IsPlayerId(string id) =>
+        id.Length > 0 && id.Length <= 128 && id.All(c => char.IsAsciiLetterOrDigit(c) || c == '.' || c == '_' || c == '-');
+
+    /// <summary>
+    /// Checks the configuration against the platform and the combinations the settings allow, including the
     /// settings of the selected output and the output buffer
     /// </summary>
-    /// <exception cref="PlayerException">The configuration is not valid</exception>
-    internal void Validate()
+    /// <returns>Null when the configuration is valid, otherwise why it is not</returns>
+    internal (ConfigError Code, string Message)? Check()
     {
         if (!OperatingSystem.IsLinux() && !OperatingSystem.IsFreeBSD() && this.PidFile is not null)
-            throw new PlayerException("-P requires Linux or FreeBSD");
+            return (ConfigError.InvalidValue, "-P requires Linux or FreeBSD");
         switch (this.Output)
         {
             case OutputTarget.Asio when this.Volume == VolumeMode.Hardware && this.Asio.VolumeEndpoint is null:
-                throw new PlayerException(
-                    "ASIO has no volume of its own: hardware volume requires -V <endpoint>, the WASAPI render " +
-                    "endpoint of the same DAC (-L lists the usable ones)");
+                return (ConfigError.InvalidValue,
+                    "ASIO has no volume of its own: hardware volume requires the WASAPI render endpoint of the same DAC");
             case OutputTarget.Alsa:
                 if ((this.Alsa.BufferMs == 0 && this.Alsa.BufferFrames == 0) || (this.Alsa.PeriodCount == 0 && this.Alsa.PeriodFrames == 0))
-                    throw new PlayerException("-a ALSA buffer and period must be greater than zero");
+                    return (ConfigError.InvalidValue, "ALSA buffer and period must be greater than zero");
                 if (this.Volume == VolumeMode.Hardware && this.Alsa.Mixer is null)
-                    throw new PlayerException("ALSA hardware volume requires -V <control>[,<index>]");
+                    return (ConfigError.InvalidValue, "ALSA hardware volume requires a mixer control");
                 break;
             case OutputTarget.Oss:
-                // The buffer is checked once -o is resolved into the device, when the configuration is checked again
-                if (this.OutputDevice is null && (this.Oss.BufferMs == 0 || this.Oss.BufferMs > 1000))
-                    throw new PlayerException("-a OSS buffer must be 1..1000 ms");
+                if (this.Oss.BufferMs == 0 || this.Oss.BufferMs > 1000)
+                    return (ConfigError.InvalidValue, "OSS buffer must be 1..1000 ms");
                 break;
             case OutputTarget.Android:
             {
                 if (this.Android.Driver is not { } driver || driver < Backend.AndroidUsb || driver > Backend.AndroidOpenSl
                     || string.IsNullOrEmpty(this.Android.OutputId))
-                    throw new PlayerException("the Android output needs the driver and the output it plays on");
+                    return (ConfigError.InvalidValue, "the Android output needs the driver and the output it plays on");
                 string? provider = this.Android.Name;
                 if (string.IsNullOrWhiteSpace(provider) || Encoding.UTF8.GetByteCount(provider) > ProtocolLimits.MaxInfoText
                     || provider.Any(char.IsControl))
-                    throw new PlayerException(
+                    return (ConfigError.InvalidValue,
                         $"the Android output name must have 1..{ProtocolLimits.MaxInfoText} bytes and no control characters");
                 break;
             }
         }
         if (this.Output == OutputTarget.Stdout && this.Volume == VolumeMode.Hardware)
-            throw new PlayerException("stdout supports software and fixed volume, not -g hardware");
-        if (this.Middleware is null != this.PlayerId is null)
-            throw new PlayerException("-w and -I are required: the player plays from the LuxDSP server");
-        if (this.PlayerId is not null
-            && (this.PlayerId.Length == 0 || this.PlayerId.Length > 128
-                || !this.PlayerId.All(c => char.IsAsciiLetterOrDigit(c) || c == '.' || c == '_' || c == '-')))
-            throw new PlayerException("player ID must be 1..128 ASCII characters from [A-Za-z0-9._-]");
+            return (ConfigError.InvalidValue, "stdout supports software and fixed volume, not hardware");
+        if (this.PlayerId is not null && !IsPlayerId(this.PlayerId))
+            return (ConfigError.InvalidValue, "player ID must be 1..128 ASCII characters from [A-Za-z0-9._-]");
         if (this.Name is not null && this.Name.Any(char.IsControl))
-            throw new PlayerException("name must contain no control characters");
+            return (ConfigError.InvalidValue, "name must contain no control characters");
 
         // One slot at least, and twice the payload plus 16 must fit the 32-bit buffer field of the status
         ulong slots = this.OutputBytes / SLOT_BYTES;
         if (slots < 1)
-            throw new PlayerException("output budget must hold one block of 16 KiB");
+            return (ConfigError.InvalidValue, "output budget must hold one block of 16 KiB");
         if ((UInt128)slots * SLOT_BYTES * 2 + 16 > uint.MaxValue)
-            throw new PlayerException("output budget exceeds wire capacity");
+            return (ConfigError.InvalidValue, "output budget exceeds wire capacity");
+        return null;
+    }
+
+    /// <summary>
+    /// Checks the configuration as <see cref="Check"/> does
+    /// </summary>
+    /// <exception cref="PlayerException">The configuration is not valid</exception>
+    internal void Validate()
+    {
+        if (this.Check() is { } invalid)
+            throw new PlayerException(invalid.Message);
     }
 
     #endregion
@@ -129,43 +143,53 @@ public sealed class AppConfig
     /// <summary>
     /// Log levels per component, from <c>-d</c>
     /// </summary>
-    public LogFilters Logs { get; } = new LogFilters();
+    public LogFilters Logs { get; private init; } = new LogFilters();
 
     /// <summary>
-    /// Volume mode, from <c>-g</c> and <c>-V</c>
+    /// Volume mode
     /// </summary>
     public VolumeMode Volume { get; set; }
 
     /// <summary>
-    /// Device access, from the exclusive field of <c>-a</c>
+    /// Device access
     /// </summary>
     public Access Access { get; set; } = Access.Shared;
 
     /// <summary>
-    /// Pause after a sample-rate change, in ms (<c>-r :&lt;delay&gt;</c>)
+    /// Pause after a sample-rate change, in ms
     /// </summary>
     public uint RateDelayMs { get; set; }
 
     /// <summary>
-    /// Pause after a switch between PCM and DSD, in ms (<c>-D &lt;delay&gt;</c>)
+    /// Pause after a switch between PCM and DSD, in ms
     /// </summary>
     public uint DsdDelayMs { get; set; }
 
     /// <summary>
-    /// Backend selected by <c>-o</c>
+    /// The backend of the output
     /// </summary>
     public OutputTarget Output { get; set; } = DefaultOutput;
 
     /// <summary>
-    /// The <c>-o</c> name, list number or ID, until it is resolved into the device of the backend. Null
+    /// The <c>-L</c> name, list number or ID, until it is resolved into the device of the backend. Null
     /// selects the default device or stdout.
     /// </summary>
     public string? OutputDevice { get; internal set; }
 
     /// <summary>
-    /// The Core Audio device UID once <c>-o</c> is resolved; null for the default device
+    /// The Core Audio device UID; null for the default device
     /// </summary>
     public string? CoreAudioDevice { get; internal set; }
+
+    /// <summary>
+    /// <c>--stdout</c>: the output of the server can only be stdout, so that a test never plays on a device
+    /// </summary>
+    public bool StdoutOnly { get; internal set; }
+
+    /// <summary>
+    /// The arguments the command line ignored: unknown options and words that are not the value of an option
+    /// </summary>
+    public IReadOnlyList<string> Ignored { get; internal set; } = [];
 
     /// <summary>
     /// Settings of the stdout output
@@ -198,17 +222,17 @@ public sealed class AppConfig
     public AndroidSettings Android { get; } = new AndroidSettings();
 
     /// <summary>
-    /// The <c>-r</c> rates in descending order; null reads them from the device
+    /// The rates the player declares, in descending order; null reads them from the device
     /// </summary>
     public IReadOnlyList<uint>? Rates { get; internal set; }
 
     /// <summary>
-    /// <c>-D</c> was given: the output carries DSD
+    /// The output carries DSD
     /// </summary>
     public bool Dop { get; set; }
 
     /// <summary>
-    /// Whether the player declares DSD to the LuxDSP server: with <c>-D</c> and a volume that is not software, since
+    /// Whether the player declares DSD to the LuxDSP server: with <see cref="Dop"/> and a volume that is not software, since
     /// the player cannot attenuate DSD. Hardware and fixed volume leave the level to the device, or to what
     /// follows it, and DSD plays at full scale.
     /// </summary>
@@ -227,17 +251,17 @@ public sealed class AppConfig
     public Func<IOpusDecoder>? OpusDecoders { get; set; }
 
     /// <summary>
-    /// The output buffer size of <c>-b</c>, in bytes; <see cref="DEFAULT_OUTPUT_KB"/> KB by default
+    /// The output buffer size, in bytes; <see cref="DEFAULT_OUTPUT_KB"/> KB by default
     /// </summary>
     public ulong OutputBytes { get; set; } = DEFAULT_OUTPUT_KB * 1024;
 
     /// <summary>
-    /// The <c>-C</c> idle time before the output closes, in seconds; zero keeps it open
+    /// The idle time before the output closes, in seconds; zero keeps it open
     /// </summary>
     public ulong IdleSeconds { get; set; }
 
     /// <summary>
-    /// <c>-n</c>: player name, which the command line cuts to 64 bytes of UTF-8 at a character boundary
+    /// The name of a player that configures itself, given by the embedding application
     /// </summary>
     public string? Name { get; set; }
 
@@ -259,7 +283,8 @@ public sealed class AppConfig
     public System.Net.Security.RemoteCertificateValidationCallback? CertificateCheck { get; set; }
 
     /// <summary>
-    /// <c>-I</c>: stable player ID
+    /// Stable player ID: the one of the state directory for the command line, the one of the embedding application
+    /// otherwise
     /// </summary>
     public string? PlayerId { get; set; }
 

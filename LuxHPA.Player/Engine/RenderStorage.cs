@@ -18,8 +18,8 @@ internal readonly record struct RenderLimits(PcmFrames StagingFrames, RecordCoun
 /// Pauses, in milliseconds, played around a format change: half before and half after
 /// it. Both default to zero.
 /// </summary>
-/// <param name="RateMs">Pause around a sample-rate change (<c>-r :&lt;delay&gt;</c>)</param>
-/// <param name="DsdMs">Pause around a switch between PCM and DSD (<c>-D &lt;delay&gt;</c>)</param>
+/// <param name="RateMs">Pause around a sample-rate change</param>
+/// <param name="DsdMs">Pause around a switch between PCM and DSD</param>
 internal readonly record struct DelayPolicy(uint RateMs, uint DsdMs);
 
 /// <summary>

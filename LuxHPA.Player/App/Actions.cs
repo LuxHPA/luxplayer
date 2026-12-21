@@ -8,14 +8,14 @@ using System.Text;
 namespace LuxHPA.Player.App;
 
 /// <summary>
-/// The listings of <c>-l</c> and <c>-L</c>, and the resolution of the <c>-o</c> device
+/// The listings of <c>-l</c> and <c>-L</c>, and the resolution of the <c>-L</c> device
 /// </summary>
 public static class Actions
 {
     #region Static fields
 
     /// <summary>
-    /// The backends <c>-o</c> names by their prefix, as <c>-l</c> shows them, with the output that plays on each
+    /// The backends <c>-L</c> names by their prefix, as <c>-l</c> shows them, with the output that plays on each
     /// </summary>
     private static readonly (Backend Backend, OutputTarget Output)[] s_outputs =
     [
@@ -28,7 +28,7 @@ public static class Actions
     #region Public methods
 
     /// <summary>
-    /// Prints the output devices of this build to stdout, numbered as <c>-o</c> takes them
+    /// Prints the output devices of this build to stdout, numbered as <c>-L</c> takes them
     /// </summary>
     public static void ListDevices()
     {
@@ -40,10 +40,10 @@ public static class Actions
     }
 
     /// <summary>
-    /// Prints the volume controls of the <c>-o</c> device. With ASIO, whose <c>-V</c> takes a WASAPI endpoint
+    /// Prints the volume controls of the <c>-L</c> device. With ASIO, whose hardware volume is a WASAPI endpoint
     /// of the same DAC, prints the endpoints that offer a hardware volume.
     /// </summary>
-    /// <param name="config">The configuration with the <c>-o</c> output</param>
+    /// <param name="config">The configuration with the <c>-L</c> output</param>
     /// <exception cref="PlayerException">The device does not resolve, or no card has its name</exception>
     public static void ListMixers(AppConfig config)
     {
@@ -82,7 +82,7 @@ public static class Actions
         }
         else
         {
-            listing.Append($"WASAPI endpoints with a hardware volume, for -V with ASIO {config.Asio.Clsid}\n");
+            listing.Append($"WASAPI endpoints with a hardware volume, for ASIO {config.Asio.Clsid}\n");
             foreach (MixerControl endpoint in NativeOutput.Mixers(new OutputConfig { Backend = Backend.Asio, Device = config.Asio.Clsid }))
                 listing.Append($"   {endpoint.Name} {endpoint.Id}\n");
         }
@@ -94,10 +94,10 @@ public static class Actions
     #region Internal methods
 
     /// <summary>
-    /// The output and the device of an <c>-o</c> value that starts with the prefix of a backend, as <c>-l</c> shows
+    /// The output and the device of a <c>-L</c> value that starts with the prefix of a backend, as <c>-l</c> shows
     /// it: <c>alsa:</c>, <c>coreaudio:</c>, <c>oss:</c>, <c>wasapi:</c> or <c>asio:</c>
     /// </summary>
-    /// <param name="value">The value of <c>-o</c></param>
+    /// <param name="value">The value of <c>-L</c></param>
     /// <returns>The output and the device after the prefix, null without a prefix</returns>
     /// <exception cref="PlayerException">The prefix names a backend outside this build</exception>
     internal static (OutputTarget Output, string Device)? Prefixed(string value)
@@ -118,11 +118,11 @@ public static class Actions
     }
 
     /// <summary>
-    /// The output of the device of <paramref name="devices"/>, the <c>-l</c> list, that answers to the <c>-o</c>
+    /// The output of the device of <paramref name="devices"/>, the <c>-l</c> list, that answers to the <c>-L</c>
     /// <paramref name="selector"/>: the full ID first, then the number, then the name
     /// </summary>
     /// <param name="devices">The output devices, in the order of <c>-l</c></param>
-    /// <param name="selector">The <c>-o</c> name, number or ID</param>
+    /// <param name="selector">The <c>-L</c> name, number or ID</param>
     /// <returns>The output that plays on the device</returns>
     /// <exception cref="PlayerException">No device answers to the selector, or devices of several backends
     /// do</exception>
@@ -161,7 +161,7 @@ public static class Actions
     }
 
     /// <summary>
-    /// Turns the <c>-o</c> name, number or ID into the device of the backend: the full ID first, then the
+    /// Turns the <c>-L</c> name, number or ID into the device of the backend: the full ID first, then the
     /// number of the <c>-l</c> list, then the name. Any ALSA PCM name is taken as it is.
     /// </summary>
     /// <param name="config">The configuration whose <see cref="AppConfig.OutputDevice"/> is resolved</param>
@@ -233,8 +233,8 @@ public static class Actions
     /// Finds the device of <paramref name="backend"/> that answers to <paramref name="selector"/> in the <c>-l</c>
     /// list: the full ID first, then the number, then the name
     /// </summary>
-    /// <param name="backend">The backend of the <c>-o</c> output</param>
-    /// <param name="selector">The <c>-o</c> name, number or ID</param>
+    /// <param name="backend">The backend of the <c>-L</c> output</param>
+    /// <param name="selector">The <c>-L</c> name, number or ID</param>
     /// <param name="numbered">Whether the selector is all decimal digits</param>
     /// <returns>The ID of the device</returns>
     /// <exception cref="PlayerException">The number is a device of another backend, or no device or several
@@ -282,7 +282,7 @@ public static class Actions
     /// the others exactly
     /// </summary>
     /// <param name="id">The ID of a listed device</param>
-    /// <param name="selector">The <c>-o</c> selector</param>
+    /// <param name="selector">The <c>-L</c> selector</param>
     /// <returns>True when the selector is the ID</returns>
     private static bool SameId(string id, string selector)
     {

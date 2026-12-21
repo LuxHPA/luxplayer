@@ -8,7 +8,7 @@ using LuxHPA.Player.Configuration;
 namespace LuxHPA.Player.Tests;
 
 /// <summary>
-/// The resolution of the <c>-o</c> device into the device of the backend, and the control device <c>-L</c> opens
+/// The resolution of the <c>-L</c> device into the device of the backend, and the control device <c>-L</c> opens
 /// for an ALSA PCM
 /// </summary>
 public sealed class ActionsTests
@@ -147,7 +147,7 @@ public sealed class ActionsTests
     /// <c>-L</c> opens the control device of the ALSA PCM: <c>hw:CARD=X</c> for a CARD argument, <c>hw:N</c> for a
     /// card number, else the PCM itself
     /// </summary>
-    /// <param name="pcm">The ALSA PCM of <c>-o</c></param>
+    /// <param name="pcm">The ALSA PCM of <c>-L</c></param>
     /// <param name="control">The control device <c>-L</c> opens</param>
     [Theory]
     [InlineData("hw:CARD=LuxNoSuchCard,0", "hw:CARD=LuxNoSuchCard")]
@@ -168,7 +168,7 @@ public sealed class ActionsTests
     #region Private methods
 
     /// <summary>
-    /// The <c>-o</c> backend of a device backend
+    /// The <c>-L</c> backend of a device backend
     /// </summary>
     /// <param name="backend">The backend of a listed device</param>
     /// <returns>The output target that plays on it</returns>
@@ -192,7 +192,7 @@ public sealed class ActionsTests
     }
 
     /// <summary>
-    /// The device <c>-o</c> resolved into, in the settings of the selected backend
+    /// The device <c>-L</c> resolved into, in the settings of the selected backend
     /// </summary>
     /// <param name="config">The resolved configuration</param>
     /// <returns>The device of the backend</returns>

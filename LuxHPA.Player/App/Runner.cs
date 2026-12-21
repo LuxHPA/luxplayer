@@ -16,8 +16,9 @@ public static class Runner
 
     /// <summary>
     /// Runs the player of <paramref name="config"/> until a termination signal or a fatal error, which it
-    /// throws as a <see cref="PlayerException"/>. Stderr goes to the <c>-f</c> log file, the <c>-P</c> PID
-    /// file lives as long as the run, and the first termination signal stops it cleanly.
+    /// throws as a <see cref="PlayerException"/>. Stderr goes to the <c>-f</c> log file, the player id comes from
+    /// the state directory, the <c>-P</c> PID file lives as long as the run, and the first termination signal stops
+    /// it cleanly.
     /// </summary>
     /// <param name="config">The validated configuration of the command line</param>
     public static void Run(AppConfig config)
@@ -37,9 +38,9 @@ public static class Runner
                 config.LogFile = null;
             }
         }
-        // The device of -o is resolved before any worker starts
-        Actions.ResolveOutput(config);
-        config.Validate();
+        if (config.Ignored.Count > 0)
+            Console.Error.Write($"luxplayer: ignored arguments: {string.Join(' ', config.Ignored)}\n");
+        config.PlayerId = PlayerIdentity.Load(PlayerIdentity.StateDirectory());
         using IDisposable? pidFile = config.PidFile is { } pid ? ProcessFiles.WritePid(pid) : null;
         using Signals signals = Signals.Install();
         Client.Run(config, null);

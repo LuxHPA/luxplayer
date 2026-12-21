@@ -47,7 +47,7 @@ internal sealed class Declared
     public Capabilities Capabilities { get; set; }
 
     /// <summary>
-    /// The information of the player
+    /// The information of the player, with its options and its device
     /// </summary>
     public PlayerInfo Info { get; set; }
 
@@ -136,7 +136,7 @@ internal sealed class Client
     #region Fields
 
     /// <summary>
-    /// The range of the latest level of the ALSA <c>-V</c> control the client read, in hundredths of a dB: the
+    /// The range of the latest level of the ALSA mixer control the client read, in hundredths of a dB: the
     /// device scale hardware volume maps the neutral volume of the music server onto. Null until the first read, and with
     /// the backends that report no level of their own
     /// </summary>
@@ -246,7 +246,7 @@ internal sealed class Client
             Client client = Start(config, clock, journal);
             Uri address = ControlAddress(config.Middleware!);
 
-            LogDevice(client.Declared.Info.Device);
+            LogDevice(client.Declared.Info.Device!);
             client.Serve(address);
         }
         finally
@@ -298,7 +298,7 @@ internal sealed class Client
 
     /// <summary>
     /// The formats the player advertises for <paramref name="selection"/>. Each rate is offered with stereo PCM at the
-    /// depth of the deepest sample the device takes at that rate, with <c>-D</c> raw stereo DSD in both bit orders
+    /// depth of the deepest sample the device takes at that rate, with DSD, raw stereo DSD in both bit orders
     /// at the rates the bitstream mode binds, and with <see cref="AppConfig.DecodesOpus"/> stereo Opus when the device
     /// plays PCM at 48 kHz
     /// </summary>
@@ -322,7 +322,7 @@ internal sealed class Client
     }
 
     /// <summary>
-    /// The latest level the ALSA <c>-V</c> control took outside the player, once; with hardware volume on ALSA only
+    /// The latest level the ALSA mixer control took outside the player, once; with hardware volume on ALSA only
     /// </summary>
     /// <returns>The level, null when there is none to take</returns>
     public FollowedVolume? FollowedVolume()
@@ -334,7 +334,7 @@ internal sealed class Client
     }
 
     /// <summary>
-    /// Once per session, when the volume returns to the music server, tells the server the level the ALSA <c>-V</c> control
+    /// Once per session, when the volume returns to the music server, tells the server the level the ALSA mixer control
     /// holds, once its card has been opened, and takes it as the volume of the player
     /// </summary>
     /// <param name="link">The connection to the server</param>
@@ -474,7 +474,7 @@ internal sealed class Client
     /// player keeps the gain it holds for the volume the server marks as the level it reported, and stays at unity for
     /// a fixed output level. Else it takes from the gains of the music server only gain 0, the music server muting the
     /// channel, and writes the level of the neutral volume on its device scale: from
-    /// <see cref="ProtocolLimits.SoftwareVolumeMinDb"/> to 0 dB with software volume, the range of the ALSA <c>-V</c>
+    /// <see cref="ProtocolLimits.SoftwareVolumeMinDb"/> to 0 dB with software volume, the range of the ALSA mixer
     /// control with hardware volume. A hardware control whose range the client has not read, before the first read or
     /// on a backend that reports no level, takes the gains of the music server.
     /// </summary>
@@ -716,20 +716,20 @@ internal sealed class Client
 
         if (QualifySelection(config, ports, failure, query, out selection) is { } refused)
             throw new PlayerException(refused);
-        // -D keeps the DSD representation it requests: an output that takes it at no rate announces no DSD, and the
+        // The DSD output keeps the representation it requests: an output that takes it at no rate announces no DSD, and the
         // player keeps running
         if (config.Dop && !config.DeclaresDsd)
         {
-            Log.Write(LogComponent.Middleware, LogLevel.Info, $"-D with software volume: DSD is not announced, the server sends PCM");
+            Log.Write(LogComponent.Middleware, LogLevel.Info, $"DSD with software volume: DSD is not announced, the server sends PCM");
         }
         else if (config.Dop && config.Output == OutputTarget.Alsa && config.Alsa.NativeDsd && config.Alsa.Bitstream is null)
         {
-            Log.Write(LogComponent.Middleware, LogLevel.Warn, $"-D :native: the device declares no native DSD; DSD is not announced");
+            Log.Write(LogComponent.Middleware, LogLevel.Warn, $"native DSD: the device declares no native DSD; DSD is not announced");
         }
         else if (config.Dop && !selection.HasBitstream)
         {
             Log.Write(LogComponent.Middleware, LogLevel.Warn,
-                $"-D: the output takes no DSD at the rates [{string.Join(", ", selection.PcmRates)}]; DSD is not announced");
+                $"DSD: the output takes no DSD at the rates [{string.Join(", ", selection.PcmRates)}]; DSD is not announced");
         }
         if (Capabilities(config, selection, out capabilities) is { } invalid)
             throw new PlayerException(invalid);
@@ -907,6 +907,7 @@ internal sealed class Client
         return new ControlMessage.Hello
         {
             PlayerId = playerId,
+            ConfigSource = ConfigSource.Player,
             Name = string.IsNullOrEmpty(this.Config.Name) ? playerId : this.Config.Name,
             Info = this.Declared.Info,
             Capabilities = this.Declared.Capabilities,
@@ -1164,7 +1165,7 @@ internal sealed class Client
     public Gains Gains { get; } = new Gains();
 
     /// <summary>
-    /// The player follows the level of the ALSA <c>-V</c> control: hardware volume on ALSA
+    /// The player follows the level of the ALSA mixer control: hardware volume on ALSA
     /// </summary>
     private bool FollowsDevice
     {

@@ -4,23 +4,23 @@
 namespace LuxHPA.Player.Configuration;
 
 /// <summary>
-/// ASIO output settings on Windows, from <c>-o</c>, <c>-a</c>, <c>-D</c> and <c>-V</c>
+/// ASIO output settings on Windows
 /// </summary>
 public sealed class AsioSettings
 {
     /// <summary>
-    /// The driver CLSID, braces included, once <c>-o</c> is resolved
+    /// The driver CLSID, braces included
     /// </summary>
     public string Clsid { get; internal set; } = "";
 
     /// <summary>
-    /// The WASAPI render endpoint of the same DAC whose volume <c>-V</c> controls; null without hardware
+    /// The WASAPI render endpoint of the same DAC whose volume the player controls; null without hardware
     /// volume
     /// </summary>
     public string? VolumeEndpoint { get; internal set; }
 
     /// <summary>
-    /// DSD mode, DoP by default; <c>:native</c> gives native DSD packed in 32-bit words
+    /// DSD mode, DoP by default; native DSD is packed in 32-bit words
     /// </summary>
     public BitstreamMode DsdMode { get; internal set; } = BitstreamMode.Dop;
 

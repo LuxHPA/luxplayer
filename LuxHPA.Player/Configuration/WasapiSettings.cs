@@ -6,17 +6,17 @@ using LuxHPA.Output;
 namespace LuxHPA.Player.Configuration;
 
 /// <summary>
-/// WASAPI output settings on Windows, from <c>-o</c>, <c>-a</c> and <c>-D</c>
+/// WASAPI output settings on Windows
 /// </summary>
 public sealed class WasapiSettings
 {
     /// <summary>
-    /// The endpoint ID once <c>-o</c> is resolved; null for the default endpoint
+    /// The endpoint ID; null for the default endpoint
     /// </summary>
     public string? Endpoint { get; internal set; }
 
     /// <summary>
-    /// Sample format of <c>-a</c>; null tries S32, S24 packed and S16 in this order
+    /// Sample format; null tries S32, S24 packed and S16 in this order
     /// </summary>
     public PcmFormat? Pcm { get; internal set; }
 

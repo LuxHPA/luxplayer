@@ -401,7 +401,7 @@ internal sealed class Link : IDisposable
     #region Private methods
 
     /// <summary>
-    /// A pass with nothing received. Between epochs the -V control is followed here: the server takes its level as the
+    /// A pass with nothing received. Between epochs the ALSA mixer control is followed here: the server takes its level as the
     /// volume of the player, stopped as while playing. The levels and the buttons of the application go out, the
     /// heartbeat goes when due, then the log lines, and the pass waits for the server, the application or the next
     /// deadline. While the link is down the levels, the buttons and the log lines wait for it

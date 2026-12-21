@@ -28,7 +28,7 @@ internal readonly record struct Projection(WireU64 Position, PositionQuality Qua
 
 /// <summary>
 /// Plays the epochs the server prepares on one output, which stays open from one epoch to the next: it reopens for
-/// another format, conversion or profile, closes after the <c>-C</c> idle time, and is torn down after a failure, a
+/// another format, conversion or profile, closes after the idle time, and is torn down after a failure, a
 /// lost device, a broken connection or a termination signal
 /// </summary>
 internal sealed class OutputRun
@@ -274,7 +274,7 @@ internal sealed class OutputRun
         Declared declared = this._client.Declared;
 
         if (this._coordinator.Opened is not { } opened
-            || Info.Applied(opened, this._config.Output, declared.Info.Device.Applied) is not { } applied
+            || Info.Applied(opened, this._config.Output, declared.Info.Device!.Applied) is not { } applied
             || ReferenceEquals(applied, declared.Info.Device.Applied))
             return;
         declared.Info = declared.Info with { Device = declared.Info.Device with { Applied = applied } };
@@ -471,7 +471,7 @@ internal sealed class OutputRun
         SessionId session = this._link.Session;
         PlayerInfo info = declared.Info with
         {
-            Options = declared.Info.Options with { Dsd = Info.Options(this._config).Dsd },
+            Options = declared.Info.Options! with { Dsd = Info.Options(this._config).Dsd },
         };
 
         if (Client.Capabilities(this._config, selection, out Capabilities accepted) is null
@@ -482,7 +482,7 @@ internal sealed class OutputRun
             // The device as that read found it, with the buffer of the last open
             info = info with
             {
-                Device = Info.Device(this._config, failure, query) with { Applied = declared.Info.Device.Applied },
+                Device = Info.Device(this._config, failure, query) with { Applied = declared.Info.Device!.Applied },
             };
         }
         if (info == declared.Info)
@@ -577,7 +577,7 @@ internal sealed class OutputRun
                 ? new ControlMessage.Flushed { Session = session, Epoch = epoch }
                 : new ControlMessage.Stopped { Session = session, Epoch = epoch, Position = position });
             this._link.CloseEpoch(epoch, null);
-            // Between epochs the output stays open, held, until the -C idle time closes it; a fault or a lost
+            // Between epochs the output stays open, held, until the idle time closes it; a fault or a lost
             // device tears it down
             try
             {
@@ -656,7 +656,7 @@ internal sealed class OutputRun
         this._stream = stream;
         this.OpenOutput(ClientException.Prepare);
         this._client.ReportDeviceVolume(this._link, this._link.VolumeReturns);
-        // A level the -V control took outside the player, while no epoch ran or since this one opened, replaces the
+        // A level the ALSA mixer control took outside the player, while no epoch ran or since this one opened, replaces the
         // last acknowledged volume before it is written again
         if (this._client.FollowedVolume() is { } followed)
         {

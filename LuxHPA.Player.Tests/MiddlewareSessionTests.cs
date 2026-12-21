@@ -86,10 +86,10 @@ public sealed class MiddlewareSessionTests
         Assert.Equal("middleware-session", hello.PlayerId);
         Assert.Equal("middleware-session", hello.Name);
         Assert.Equal(ProtocolVersion.Current, hello.ProtocolVersion);
-        Assert.Contains(Pcm(48_000), hello.Capabilities.Formats.AsSpan().ToArray());
+        Assert.Contains(Pcm(48_000), hello.Capabilities!.Formats.AsSpan().ToArray());
         Assert.Contains(Pcm(44_100), hello.Capabilities.Formats.AsSpan().ToArray());
         Assert.DoesNotContain(hello.Capabilities.Formats.AsSpan().ToArray(), format => format is AudioFormat.Opus);
-        Assert.Null(hello.Info.Device.Capabilities);
+        Assert.Null(hello.Info.Device!.Capabilities);
 
         // Between epochs: the lines the player logs come unasked, the level of the log applies at once, and the heartbeat
         Assert.Equal(LogLevel.Info, server.ExpectLog(line => line.Message.Contains("ready on")).Level);
@@ -823,7 +823,7 @@ public sealed class MiddlewareSessionTests
             };
             foreach (string argument in (string[])
                      ["--middleware", $"127.0.0.1:{((IPEndPoint)this._listener.LocalEndpoint).Port}", "--player-id", playerId,
-                      "--output", "-", "--volume", "software"])
+                      "--stdout", "--volume", "software"])
                 start.ArgumentList.Add(argument);
             foreach (string option in options)
                 start.ArgumentList.Add(option);

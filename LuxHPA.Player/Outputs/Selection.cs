@@ -541,7 +541,7 @@ internal static class Endpoints
     /// <summary>
     /// One read of the device of <paramref name="config"/>, which keeps nothing open.
     /// Stdout has no device. On Android the PCM rates above the maximum rate are dropped, with the
-    /// PCM supports left without a rate. With ALSA and <c>-D :native</c>, the DSD storage of
+    /// PCM supports left without a rate. With ALSA and native DSD, the DSD storage of
     /// <paramref name="config"/> becomes the one of the native word the read declares.
     /// </summary>
     /// <param name="config">The configuration</param>
@@ -585,7 +585,7 @@ internal static class Endpoints
 
     /// <summary>
     /// The storage of the native DSD word <paramref name="query"/> declares for <paramref name="access"/>, or for any
-    /// access when null, that <c>-D :native</c> takes: the word that reaches the highest DSD rate, then the one with
+    /// access when null, that native DSD takes: the word that reaches the highest DSD rate, then the one with
     /// the most rates, then the widest, then the first the query lists. Only the rates that hold whole words count.
     /// </summary>
     /// <param name="query">What the device takes</param>

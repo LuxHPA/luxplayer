@@ -6,7 +6,7 @@ using LuxHPA.Output;
 namespace LuxHPA.Player.Configuration;
 
 /// <summary>
-/// Settings of <c>-o -</c>: the sample format of <c>-a</c> and the DSD mode of <c>-D</c>
+/// Settings of the stdout output: the sample format and the DSD mode
 /// </summary>
 public sealed class StdoutSettings
 {

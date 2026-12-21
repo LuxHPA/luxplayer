@@ -4,7 +4,7 @@
 namespace LuxHPA.Player.Configuration;
 
 /// <summary>
-/// The backend selected by <c>-o</c>. The default is the native backend of the platform: ALSA on Linux, OSS
+/// The backend of the output. The default is the native backend of the platform: ALSA on Linux, OSS
 /// on FreeBSD, WASAPI on Windows, Core Audio otherwise.
 /// </summary>
 public enum OutputTarget
@@ -20,12 +20,12 @@ public enum OutputTarget
     Alsa,
 
     /// <summary>
-    /// WASAPI on Windows, also selected by the <c>wasapi:</c> prefix of <c>-o</c>
+    /// WASAPI on Windows
     /// </summary>
     Wasapi,
 
     /// <summary>
-    /// ASIO on Windows with a library built with ASIO, selected by the <c>asio:</c> prefix of <c>-o</c>
+    /// ASIO on Windows with a library built with ASIO
     /// </summary>
     Asio,
 
@@ -35,7 +35,7 @@ public enum OutputTarget
     Oss,
 
     /// <summary>
-    /// Raw samples written to standard output, selected by <c>-o -</c>
+    /// Raw samples written to standard output
     /// </summary>
     Stdout,
 
