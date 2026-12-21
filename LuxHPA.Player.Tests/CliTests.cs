@@ -54,7 +54,7 @@ public sealed class CliTests
     /// <summary>
     /// Unknown options and the words that are not the value of an option are ignored and kept in order for the
     /// warning of the run, without a list of the options the player dropped; a known option that repeats, misses its
-    /// value or comes with an action still fails
+    /// value or comes with an action still fails. Without <c>-w</c> the player looks for the server
     /// </summary>
     [Fact]
     public void UnknownArgumentsAreIgnoredAndKnownOptionsStillFail()
@@ -70,7 +70,7 @@ public sealed class CliTests
         AssertParseError("missing value: -w", "-w");
         AssertParseError("-?, -t and -l must be used alone", "-?", "-t");
         AssertParseError("-?, -t and -l must be used alone", "-l", "--stdout");
-        AssertParseError("-w is required: the player plays from the LuxDSP server", "-I", "room");
+        Assert.Null(Assert.IsType<CliAction.Run>(Options.Parse(["-I", "room"])).Config.Middleware);
         AssertRejected("-l", "-w", "127.0.0.1");
         AssertRejected("--stdout", "--stdout");
     }

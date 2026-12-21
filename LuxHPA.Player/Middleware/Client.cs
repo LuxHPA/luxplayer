@@ -240,8 +240,8 @@ internal sealed class Client
     /// <summary>
     /// Runs the player in middleware mode until a termination signal or a fatal error, which it throws as a
     /// <see cref="PlayerException"/>. A lost connection resumes its session; a session that ends is opened again with
-    /// a backoff doubling from 250 ms up to 10 s. A player the server configures is built again on each output the
-    /// server changes, and connects again at once
+    /// a backoff doubling from 250 ms up to 10 s. Without <c>-w</c> the server is looked for on the local network. A
+    /// player the server configures is built again on each output the server changes, and connects again at once
     /// </summary>
     /// <param name="config">The configuration of the player</param>
     /// <param name="sink">Receives the log, or null for stderr</param>
@@ -285,17 +285,21 @@ internal sealed class Client
         {
             using DeviceService? devices = source == ConfigSource.Server ? new DeviceService() : null;
             Client client = devices is null ? Start(config, clock, journal) : new Client(config, clock, journal, null, null, devices);
-            Uri address = ControlAddress(config.Middleware!);
 
             if (client.Declared is { } declared)
                 LogDevice(declared.Info.Device!);
             else
                 Log.Write(LogComponent.Middleware, LogLevel.Info, $"no output yet: the LuxDSP server configures it");
-            while (client.Serve(address) is { } next)
+            if ((config.Middleware is { } server ? ControlAddress(server) : Discovery.Find()) is not { } address)
+                Log.Write(LogComponent.Middleware, LogLevel.Info, $"middleware client stopped: shutdown");
+            else
             {
-                Log.Write(LogComponent.Middleware, LogLevel.Info, $"output changed by the server: connecting again");
-                client = new Client(next.Config!, clock, journal, next.Declared, next.Output, devices);
-                LogDevice(next.Declared!.Info.Device!);
+                while (client.Serve(ref address) is { } next)
+                {
+                    Log.Write(LogComponent.Middleware, LogLevel.Info, $"output changed by the server: connecting again");
+                    client = new Client(next.Config!, clock, journal, next.Declared, next.Output, devices);
+                    LogDevice(next.Declared!.Info.Device!);
+                }
             }
         }
         finally
@@ -971,13 +975,14 @@ internal sealed class Client
 
     /// <summary>
     /// Serves the sessions of the server at <paramref name="address"/>, reconnecting after each that ends with the
-    /// backoff, until a termination signal or an output the server changed. A refusal of the server ends the player,
-    /// except <see cref="RejectCode.DuplicatePlayerId"/>: another client holds a session with the same player id, so
-    /// the player retries with the backoff
+    /// backoff, until a termination signal or an output the server changed. A server found on the local network is
+    /// looked for again before each reconnection, since its address may have changed. A refusal of the server ends the
+    /// player, except <see cref="RejectCode.DuplicatePlayerId"/>: another client holds a session with the same player
+    /// id, so the player retries with the backoff
     /// </summary>
-    /// <param name="address">The URL of the control lane</param>
+    /// <param name="address">The URL of the control lane, the one of the server found again after a reconnection</param>
     /// <returns>The configuration the client is built again on, null at a termination signal</returns>
-    private OutputCheck? Serve(Uri address)
+    private OutputCheck? Serve(ref Uri address)
     {
         this._backoff = s_reconnectFirst;
         while (true)
@@ -1023,6 +1028,15 @@ internal sealed class Client
                 this._backoff = this._backoff == TimeSpan.Zero
                     ? s_reconnectFirst
                     : this._backoff * 2 < s_reconnectMax ? this._backoff * 2 : s_reconnectMax;
+                if (this.Config.Middleware is null)
+                {
+                    if (Discovery.Find() is not { } found)
+                    {
+                        Log.Write(LogComponent.Middleware, LogLevel.Info, $"middleware client stopped: shutdown");
+                        return null;
+                    }
+                    address = found;
+                }
             }
         }
     }

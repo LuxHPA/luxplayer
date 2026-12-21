@@ -46,8 +46,8 @@ public static class Usage
             $"luxplayer {Version} - network audio player for LuxDSP\n\nUsage: luxplayer [options]\n");
 
         AppendOption(usage, "-w, --middleware <host>[:<port>]|<url>",
-            "Connect to the LuxDSP server (port 8790 by default), or to a ws:// or wss:// URL; LuxDSP configures the " +
-            "output");
+            "Connect to the LuxDSP server (port 8790 by default), or to a ws:// or wss:// URL; without -w the player " +
+            "looks for LuxDSP on the local network. LuxDSP configures the output");
         AppendOption(usage, "-l, --list-devices", "List output devices, numbered, with name and backend");
         if (linux)
             AppendOption(usage, "-L, --list-mixers <device>",

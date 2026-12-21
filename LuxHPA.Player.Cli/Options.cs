@@ -166,8 +166,6 @@ public static class Options
                 };
             }
             this._config.Validate();
-            if (this._config.Middleware is null)
-                throw new PlayerException("-w is required: the player plays from the LuxDSP server");
             this._config.Ignored = [.. this._ignored];
             return new CliAction.Run(this._config);
         }
