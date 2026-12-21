@@ -25,11 +25,6 @@ public sealed partial class AppConfig
     internal const int Block = 2048;
 
     /// <summary>
-    /// Default output buffer size, in KB
-    /// </summary>
-    internal const ulong DEFAULT_OUTPUT_KB = 4096;
-
-    /// <summary>
     /// Bytes of an output pool slot
     /// </summary>
     private const ulong SLOT_BYTES = 8 * Block;
@@ -255,9 +250,9 @@ public sealed partial class AppConfig
     public Func<IOpusDecoder>? OpusDecoders { get; set; }
 
     /// <summary>
-    /// The output buffer size, in bytes; <see cref="DEFAULT_OUTPUT_KB"/> KB by default
+    /// The output buffer size, in bytes; <see cref="OutputDefaults.OutputBufferKib"/> KiB by default
     /// </summary>
-    public ulong OutputBytes { get; set; } = DEFAULT_OUTPUT_KB * 1024;
+    public ulong OutputBytes { get; set; } = OutputDefaults.OutputBufferKib * 1024UL;
 
     /// <summary>
     /// The idle time before the output closes, in seconds; zero keeps it open

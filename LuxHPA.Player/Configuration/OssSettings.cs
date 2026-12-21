@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 using LuxHPA.Output;
+using LuxHPA.Protocol;
 
 namespace LuxHPA.Player.Configuration;
 
@@ -16,9 +17,9 @@ public sealed class OssSettings
     public string Device { get; internal set; } = "/dev/dsp";
 
     /// <summary>
-    /// Buffer in ms, as four fragments; 40 by default
+    /// Buffer in ms, as four fragments; <see cref="OutputDefaults.OssBufferMs"/> by default
     /// </summary>
-    public uint BufferMs { get; internal set; } = 40;
+    public uint BufferMs { get; internal set; } = OutputDefaults.OssBufferMs;
 
     /// <summary>
     /// Sample format; null tries S32_LE, S24_3LE and S16_LE in this order

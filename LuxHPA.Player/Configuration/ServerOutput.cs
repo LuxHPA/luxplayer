@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 using LuxHPA.Output;
+using LuxHPA.Protocol;
 using LuxHPA.Protocol.Messages;
 using OutputConfig = LuxHPA.Protocol.Messages.OutputConfig;
 
@@ -112,7 +113,7 @@ public sealed partial class AppConfig
         };
         this.Access = config.Access == DeviceAccess.Exclusive ? Access.Exclusive : Access.Shared;
         this.Rates = config.MaxRateHz is { } max ? Configuration.Rates.UpTo(max) : config.RatesHz is { } list ? Configuration.Rates.Of(list) : null;
-        this.OutputBytes = (config.OutputBufferKib ?? DEFAULT_OUTPUT_KB) * 1024UL;
+        this.OutputBytes = (config.OutputBufferKib ?? OutputDefaults.OutputBufferKib) * 1024UL;
         this.RateDelayMs = config.RateChangeDelayMs;
         this.DsdDelayMs = config.DsdSwitchDelayMs;
         this.IdleSeconds = config.IdleCloseSeconds ?? 0;

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 using LuxHPA.Output;
+using LuxHPA.Protocol;
 
 namespace LuxHPA.Player.Configuration;
 
@@ -21,9 +22,9 @@ public sealed class AlsaSettings
     public AlsaIo Io { get; internal set; }
 
     /// <summary>
-    /// Buffer time in ms; 40 by default
+    /// Buffer time in ms; <see cref="OutputDefaults.AlsaBufferMs"/> by default
     /// </summary>
-    public uint BufferMs { get; internal set; } = 40;
+    public uint BufferMs { get; internal set; } = OutputDefaults.AlsaBufferMs;
 
     /// <summary>
     /// Buffer size in frames; 0 when the buffer is a time
@@ -31,9 +32,9 @@ public sealed class AlsaSettings
     public ulong BufferFrames { get; internal set; }
 
     /// <summary>
-    /// Periods per buffer; 4 by default
+    /// Periods per buffer; <see cref="OutputDefaults.AlsaPeriods"/> by default
     /// </summary>
-    public uint PeriodCount { get; internal set; } = 4;
+    public uint PeriodCount { get; internal set; } = OutputDefaults.AlsaPeriods;
 
     /// <summary>
     /// Period size in frames; 0 when the period is a count
@@ -67,9 +68,9 @@ public sealed class AlsaSettings
     public AlsaFlags Flags { get; internal set; }
 
     /// <summary>
-    /// Real-time priority of the output thread, 45 by default
+    /// Real-time priority of the output thread, <see cref="OutputDefaults.RealtimePriority"/> by default
     /// </summary>
-    public uint Priority { get; internal set; } = 45;
+    public uint Priority { get; internal set; } = OutputDefaults.RealtimePriority;
 }
 
 /// <summary>
