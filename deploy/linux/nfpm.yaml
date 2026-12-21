@@ -4,8 +4,9 @@
 # nFPM configuration of the luxplayer deb and rpm packages. deploy/linux/packages.sh runs nFPM in a folder holding
 # the extracted archive as luxplayer/, the compressed manual page, the changelog and deploy/, a link to this folder,
 # and sets the two variables.
-# The package enables and starts the unit. The user creates /etc/luxplayer/luxplayer.env from the example in
-# /usr/share/doc/luxplayer only to name the LuxDSP server with -w; the package leaves that file to the user.
+# The package enables and starts the unit; /etc/luxplayer/luxplayer.env optionally names the LuxDSP server with -w.
+# The rpm installs that file as a configuration file, which rpm keeps on upgrade without asking. The deb leaves the
+# file to the user, so that dpkg never stops an upgrade to ask about it, and carries the example among its documents.
 name: luxplayer
 arch: ${PACKAGE_ARCH}
 platform: linux
@@ -58,6 +59,12 @@ contents:
       mode: 0644
   - dst: /etc/luxplayer
     type: dir
+  - src: deploy/luxplayer.env.example
+    dst: /etc/luxplayer/luxplayer.env
+    type: config|noreplace
+    file_info:
+      mode: 0644
+    packager: rpm
   - dst: /usr/share/doc/luxplayer
     type: dir
   # The documentation is a plain file in the deb and a documentation file in the rpm; nFPM leaves the files of type
@@ -122,12 +129,6 @@ contents:
     file_info:
       mode: 0644
     packager: deb
-  - src: deploy/luxplayer.env.example
-    dst: /usr/share/doc/luxplayer/luxplayer.env.example
-    type: doc
-    file_info:
-      mode: 0644
-    packager: rpm
   - src: deploy/copyright
     dst: /usr/share/doc/luxplayer/copyright
     file_info:
