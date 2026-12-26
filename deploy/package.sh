@@ -38,7 +38,7 @@ for library in luxplayer/LuxPlayer.slnx luxoutput/LuxOutput.slnx luxprotocol/Lux
   [ -f "$sources/$library" ] || { echo "missing repository in $sources: $(dirname "$library")" >&2; exit 1; }
 done
 repo="$sources/luxplayer"
-# The man page and the PDF that docs/build.sh renders from it.
+# The man page and the PDF that packaging/manual.sh of luxdesign renders from it.
 for file in docs/luxplayer.1 docs/luxplayer.pdf; do
   [ -f "$repo/$file" ] || { echo "missing $file" >&2; exit 1; }
 done
