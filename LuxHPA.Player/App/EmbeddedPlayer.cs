@@ -18,7 +18,8 @@ namespace LuxHPA.Player.App;
 /// start in the same process.
 /// </summary>
 /// <remarks>The application sets the properties of an <see cref="AppConfig"/>, which <see cref="Start"/>
-/// validates, and can select an output of the Android drivers in <see cref="AppConfig.Android"/>. It can hand
+/// validates, and either chooses the output itself, as one of the Android drivers in <see cref="AppConfig.Android"/>, or
+/// leaves it to the server, as the command line does. It can hand
 /// the configuration an <see cref="EmbedderVolume"/>, which owns the volume, an <see cref="EmbedderRemote"/>,
 /// whose buttons reach LMS as IR codes, and an <see cref="OutputRelease"/>, which gives the device to others
 /// for a while: the output closes as soon as playback is held and opens again at the next control that plays,
@@ -45,6 +46,11 @@ public sealed class EmbeddedPlayer : IDisposable
     /// Receives the log lines; null writes them to stderr
     /// </summary>
     private readonly Action<LogRecord>? _log;
+
+    /// <summary>
+    /// Who configures the output
+    /// </summary>
+    private readonly ConfigSource _source;
 
     /// <summary>
     /// The thread the player runs on
@@ -81,10 +87,12 @@ public sealed class EmbeddedPlayer : IDisposable
     /// </summary>
     /// <param name="config">The validated configuration</param>
     /// <param name="log">Receives the log lines; null writes them to stderr</param>
-    private EmbeddedPlayer(AppConfig config, Action<LogRecord>? log)
+    /// <param name="source">Who configures the output</param>
+    private EmbeddedPlayer(AppConfig config, Action<LogRecord>? log, ConfigSource source)
     {
         this._config = config;
         this._log = log;
+        this._source = source;
         this._thread = new Thread(this.Run) { Name = "luxplayer" };
     }
 
@@ -98,10 +106,12 @@ public sealed class EmbeddedPlayer : IDisposable
     /// </summary>
     /// <param name="config">The configuration of the player</param>
     /// <param name="log">Receives the log lines; null writes them to stderr</param>
+    /// <param name="source">Who configures the output: the application, in <paramref name="config"/>, or the server,
+    /// where the player stays without an output until the user activates it</param>
     /// <returns>The running player</returns>
     /// <exception cref="PlayerException">The configuration is not valid for an embedded player, or a player
     /// already runs in this process</exception>
-    public static EmbeddedPlayer Start(AppConfig config, Action<LogRecord>? log)
+    public static EmbeddedPlayer Start(AppConfig config, Action<LogRecord>? log, ConfigSource source = ConfigSource.Player)
     {
         if (config.PidFile is not null || config.LogFile is not null)
             throw new PlayerException("an embedded player has no PID file or log file");
@@ -111,7 +121,8 @@ public sealed class EmbeddedPlayer : IDisposable
         if (Interlocked.CompareExchange(ref s_running, 1, 0) != 0)
             throw new PlayerException("a player is already running in this process");
         Shutdown.Clear();
-        EmbeddedPlayer player = new EmbeddedPlayer(config, log);
+        Engine.FadeOut.Clear();
+        EmbeddedPlayer player = new EmbeddedPlayer(config, log, source);
         PlayingStream.Changed = stream => player.StreamChanged?.Invoke(stream);
         try
         {
@@ -142,6 +153,22 @@ public sealed class EmbeddedPlayer : IDisposable
     /// what the player holds meanwhile.
     /// </summary>
     public void Reconnect() => Client.Reconnect();
+
+    /// <summary>
+    /// Brings the PCM the player plays to silence in 50 ms and waits until the device plays the silence, before
+    /// <see cref="Stop"/>, which cuts what plays. DSD, whose level is part of the signal, plays on until the stop
+    /// </summary>
+    public void FadeOut()
+    {
+        if (this.Stream is not { Encoding: StreamEncoding.Pcm } stream || this.Output is not { } output)
+            return;
+        Engine.FadeOut.Ask(stream.Rate, output.BufferFrames);
+        // Twice the time of the device: past it, the output takes no frames
+        long patience = 100 + (long)(output.BufferFrames * 2000 / stream.Rate);
+        long asked = Environment.TickCount64;
+        while (!Engine.FadeOut.Silent && Environment.TickCount64 - asked < patience)
+            Thread.Sleep(5);
+    }
 
     /// <summary>
     /// Stops the player, waits for its thread and returns how the run ended
@@ -176,8 +203,9 @@ public sealed class EmbeddedPlayer : IDisposable
     {
         try
         {
-            Actions.ResolveOutput(this._config);
-            Client.Run(this._config, this._log, ConfigSource.Player);
+            if (this._source == ConfigSource.Player)
+                Actions.ResolveOutput(this._config);
+            Client.Run(this._config, this._log, this._source);
         }
         catch (Exception error)
         {

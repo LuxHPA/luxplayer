@@ -597,6 +597,7 @@ internal sealed partial class Renderer
         {
             destination.Clear();
         }
+        FadeOut.Apply(destination);
         ActiveBatch batch = new ActiveBatch(
             new BatchPlan(
                 id, this._position.Snapshot.Playback, pcm, kind, gain, new PlanExecutionSnapshot(this._execution, this._lastApplied),

@@ -36,6 +36,18 @@ public sealed partial class AppConfig
 
     #endregion
 
+    #region Public methods
+
+    /// <summary>
+    /// Sets <see cref="Middleware"/> to a LuxDSP server known by the root of its interface: the player connects to its
+    /// host and its port, over TLS when the address is https
+    /// </summary>
+    /// <param name="server">The root of the interface</param>
+    public void ConnectTo(Uri server) =>
+        this.Middleware = $"{(server.Scheme == Uri.UriSchemeHttps ? "wss" : "ws")}://{server.Authority}{PlayerPaths.Control}";
+
+    #endregion
+
     #region Internal methods
 
     /// <summary>

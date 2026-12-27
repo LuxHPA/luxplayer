@@ -7,10 +7,10 @@ using System.Security.Cryptography;
 namespace LuxHPA.Player.Platform;
 
 /// <summary>
-/// The player id of the command line, kept in the file <c>player-id</c> of the state directory: generated at the
-/// first start and read at every other, so that LMS and Roon keep seeing the same player
+/// The player id kept in the file <c>player-id</c> of a state directory, the one of the command line or the one of an
+/// application: generated at the first start and read at every other, so that LMS and Roon keep seeing the same player
 /// </summary>
-internal static class PlayerIdentity
+public static class PlayerIdentity
 {
     #region Constants
 
