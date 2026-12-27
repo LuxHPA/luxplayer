@@ -13,10 +13,9 @@
 #     service/          the service files of the system; Windows has none.
 # <work> holds the build.
 #
-# <sources> holds the clones of luxplayer, luxoutput and luxprotocol side by side. The output library is built by
-# cargo for the host, or for Intel on an Apple Silicon Mac: Linux builds in the Debian bullseye container of
-# deploy/linux/Dockerfile, so the library asks for the glibc of bullseye. Windows builds in the MSYS2 bash of a
-# Visual Studio developer shell of its processor and adds ASIO.
+# <sources> holds the clones of luxplayer, luxoutput and luxprotocol side by side. deploy/output-library.sh says where the
+# output library builds; Linux builds in the Debian bullseye container of deploy/linux/Dockerfile, so the library asks
+# for the glibc of bullseye.
 #
 # Usage: deploy/package.sh <sources> <work> <artifacts> <version> <rid>
 #   rid: linux-x64 linux-arm64 osx-arm64 osx-x64 win-x64 win-arm64 freebsd.15-x64
@@ -29,9 +28,7 @@ if [ $# -ne 5 ]; then
   exit 2
 fi
 
-for tool in dotnet cargo bsdtar; do
-  command -v "$tool" >/dev/null || { echo "missing: $tool" >&2; exit 1; }
-done
+command -v bsdtar >/dev/null || { echo "missing: bsdtar" >&2; exit 1; }
 
 sources=$(cd "$1" && pwd)
 for library in luxplayer/LuxPlayer.slnx luxoutput/LuxOutput.slnx luxprotocol/LuxProtocol.slnx; do
@@ -59,38 +56,12 @@ case "$rid" in
   *) echo "unknown runtime identifier: $rid" >&2; exit 2 ;;
 esac
 
-# The Rust target of the output library when it is not the processor of the host.
-cargo_target=
-if [ "$rid" = osx-x64 ]; then
-  cargo_target=x86_64-apple-darwin
-  # The cargo of the rustup toolchain, which holds the standard library of the target, before any other cargo.
-  command -v rustup >/dev/null || { echo "missing: rustup" >&2; exit 1; }
-  rustup target list --installed | grep -qx "$cargo_target" || { echo "missing rust target: $cargo_target" >&2; exit 1; }
-  PATH="$(dirname "$(rustup which cargo)"):$PATH"
-fi
-
-asio=false
-case "$rid" in
-  win-x64)   msvc_arch=x64;   msvc_host=Hostx64;   linker_variable=CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER ;;
-  win-arm64) msvc_arch=arm64; msvc_host=Hostarm64; linker_variable=CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER ;;
-  *)         msvc_arch= ;;
-esac
-if [ -n "$msvc_arch" ]; then
-  # The ASIO shim compiles with the compiler of the developer shell and links the static C++ runtime, as the Rust
-  # code links the static C runtime.
-  [ -f "${ASIO_SDK_ROOT:-}/common/asio.h" ] || { echo "ASIO_SDK_ROOT does not name the ASIO SDK" >&2; exit 1; }
-  [ -n "${VCToolsInstallDir:-}" ] || { echo "run from a Visual Studio developer shell" >&2; exit 1; }
-  export CXX=cl.exe AR=lib.exe
-  # The linker of Visual Studio by its path: the link of MSYS2 comes first on the PATH of bash.
-  export "$linker_variable=${VCToolsInstallDir}bin\\$msvc_host\\$msvc_arch\\link.exe"
-  # The flags are separated by the unit separator: the path of Visual Studio holds spaces.
-  export CARGO_ENCODED_RUSTFLAGS=$'-Ctarget-feature=+crt-static\x1f-L\x1fnative='"${VCToolsInstallDir}lib\\$msvc_arch"
-  asio=true
-fi
+# shellcheck source=output-library.sh
+. "$repo/deploy/output-library.sh"
+prepare_output "$rid"
 
 # The symbols go inside the assemblies, so the stack traces keep their line numbers and no symbol file sits next
-# to the executable; the output library leaves its symbols out.
-export CARGO_PROFILE_RELEASE_STRIP=symbols
+# to the executable.
 stage="$work/stage"
 root="$stage/luxplayer"
 rm -rf "$stage" "$work/artifacts"
@@ -107,8 +78,8 @@ if [ "$rid" = freebsd.15-x64 ]; then
   patchelf --set-rpath '$ORIGIN' "$work/host/singlefilehost"
   host=(-p:SingleFileHostSourcePath="$work/host/singlefilehost")
 fi
-dotnet publish "$repo/LuxHPA.Player.Cli/LuxHPA.Player.Cli.csproj" -nodeReuse:false -c Release -r "$rid" --self-contained \
-  -p:Version="$version" -p:DebugType=embedded -p:LuxOutputAsio="$asio" -p:LuxOutputTarget="$cargo_target" \
+dotnet publish "$repo/LuxHPA.Player.Cli/LuxHPA.Player.Cli.csproj" -c Release -r "$rid" --self-contained \
+  -p:Version="$version" -p:DebugType=embedded "${output_options[@]}" \
   ${host[@]+"${host[@]}"} \
   --artifacts-path "$work/artifacts" -o "$root"
 [ -f "$root/$library" ] || { echo "missing $library in the publish" >&2; exit 1; }
@@ -124,10 +95,7 @@ mkdir -p "$root/doc/licenses/luxplayer" "$root/doc/licenses/dotnet"
 cp "$repo/docs/luxplayer.1" "$repo/docs/luxplayer.pdf" "$root/doc/"
 cp "$repo/LICENSE" "$root/doc/licenses/luxplayer/LICENSE"
 cp "$notices/LICENSE.TXT" "$notices/THIRD-PARTY-NOTICES.TXT" "$root/doc/licenses/dotnet/"
-if [ "$asio" = true ]; then
-  mkdir -p "$root/doc/licenses/asio"
-  cp "$ASIO_SDK_ROOT/LICENSE.txt" "$root/doc/licenses/asio/LICENSE.txt"
-fi
+add_output_licenses "$rid" "$root/doc/licenses"
 if [ "$rid" = freebsd.15-x64 ]; then
   cp -L /usr/local/lib/libunwind.so.11 /usr/local/lib/libunwind-x86_64.so.11 "$root/"
   mkdir -p "$root/doc/licenses/libunwind"
