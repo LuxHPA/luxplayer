@@ -743,7 +743,7 @@ internal sealed class Client
         else if (config.Dop && !selection.HasBitstream)
         {
             Log.Write(LogComponent.Middleware, LogLevel.Warn,
-                $"DSD: the output takes no DSD at the rates [{string.Join(", ", selection.PcmRates)}]; DSD is not announced");
+                $"DSD: the output does not support DSD at the rates [{string.Join(", ", selection.PcmRates)}]; DSD is not announced");
         }
         return Capabilities(config, selection, out capabilities);
     }

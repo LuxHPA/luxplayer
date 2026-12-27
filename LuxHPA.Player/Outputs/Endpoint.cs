@@ -205,7 +205,7 @@ internal readonly record struct EndpointError
     public override string ToString() => this.Kind switch
     {
         EndpointErrorKind.Native => this.Native.Message,
-        EndpointErrorKind.NoRate => "the device takes no PCM rate",
+        EndpointErrorKind.NoRate => "the device supports no PCM sample rate",
         EndpointErrorKind.Control => $"output: {this.Control}",
         EndpointErrorKind.Render => $"output: {this.Render}",
         EndpointErrorKind.Packing => $"output: {this.Packing}",

@@ -134,7 +134,7 @@ public sealed partial class AppConfig
                 this.Output = OutputTarget.Oss;
                 this.Oss.Device = id ?? "/dev/dsp";
                 if (config.Mixer is not null || config.DeviceBuffer is { Unit: BufferRequestUnit.Frames })
-                    return "OSS takes no volume control and a device buffer in milliseconds";
+                    return "OSS has no volume control setting and requires a device buffer in milliseconds";
                 if (config.DeviceBuffer is { } ossBuffer)
                     this.Oss.BufferMs = ossBuffer.Value;
                 if (config.PcmSample is { } ossSample)
@@ -154,13 +154,13 @@ public sealed partial class AppConfig
                 this.Output = OutputTarget.CoreAudio;
                 this.CoreAudioDevice = id;
                 if (config.Mixer is not null || config.DeviceBuffer is not null || config.PcmSample is not null)
-                    return "Core Audio takes no volume control, device buffer or sample";
+                    return "Core Audio has no volume control, device buffer or sample settings";
                 return config.Dsd is null or DsdChoice.Dop ? null : "Core Audio plays DSD as dop";
             case OutputBackendKind.Wasapi:
                 this.Output = OutputTarget.Wasapi;
                 this.Wasapi.Endpoint = id;
                 if (config.Mixer is not null || config.DeviceBuffer is { Unit: BufferRequestUnit.Frames } or { Value: 0 })
-                    return "WASAPI takes no volume control and a device buffer of at least 1 ms";
+                    return "WASAPI has no volume control setting and requires a device buffer of at least 1 ms";
                 if (config.DeviceBuffer is { } latency)
                     this.Wasapi.LatencyMs = latency.Value;
                 if (config.PcmSample is { } wasapiSample)
@@ -191,7 +191,7 @@ public sealed partial class AppConfig
                 this.Asio.VolumeEndpoint = config.Mixer is { } endpoint ? endpoint.Id ?? endpoint.Name : null;
                 if (this.Access == Access.Exclusive || config.PcmSample is not null
                     || config.DeviceBuffer is { Unit: BufferRequestUnit.Frames } or { Value: 0 or > uint.MaxValue / 1_000 })
-                    return "ASIO takes no exclusive access, no sample and a device buffer of 1 ms to 4294967 ms";
+                    return "ASIO has no exclusive access or sample settings and requires a device buffer of 1 ms to 4294967 ms";
                 if (config.DeviceBuffer is { } asioLatency)
                     this.Asio.LatencyMs = asioLatency.Value;
                 if (config.Dsd is not (null or DsdChoice.Dop or DsdChoice.Native))
@@ -202,7 +202,7 @@ public sealed partial class AppConfig
             default:
                 this.Output = OutputTarget.Stdout;
                 if (this.Access == Access.Exclusive || config.Mixer is not null || config.DeviceBuffer is not null)
-                    return "stdout takes no access, volume control or device buffer";
+                    return "stdout has no access, volume control or device buffer settings";
                 if (config.PcmSample is { } stdoutSample)
                 {
                     PcmFormat? format = stdoutSample switch
