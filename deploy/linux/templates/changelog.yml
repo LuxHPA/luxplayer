@@ -1,0 +1,6 @@
+# The changelog of the package names the release.
+- semver: @VERSION@
+  date: @DATE@
+  packager: Lux High Precision Audio <info@simonefilippini.it>
+  changes:
+    - note: LuxPlayer @VERSION@, https://github.com/LuxHPA/luxplayer/releases/tag/@VERSION@

@@ -1,0 +1,22 @@
+# The output library, and the environment of the unit, which optionally names the LuxDSP server with -w. The rpm
+# installs it as a configuration file, which rpm keeps on upgrade without asking. The deb leaves the file to the user,
+# so that dpkg never stops an upgrade to ask about it, and carries the example among its documents.
+- src: @PACKAGE_ROOT@/libluxoutput.so
+  dst: /opt/luxplayer/libluxoutput.so
+  file_info:
+    mode: 0644
+- dst: /etc/luxplayer
+  type: dir
+- src: @PACKAGE_ROOT@/service/luxplayer.env.example
+  dst: /etc/luxplayer/luxplayer.env
+  type: config|noreplace
+  file_info:
+    mode: 0644
+  packager: rpm
+- dst: /usr/share/doc/luxplayer
+  type: dir
+- src: @PACKAGE_ROOT@/service/luxplayer.env.example
+  dst: /usr/share/doc/luxplayer/luxplayer.env.example
+  file_info:
+    mode: 0644
+  packager: deb

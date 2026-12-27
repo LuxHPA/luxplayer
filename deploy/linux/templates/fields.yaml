@@ -1,0 +1,20 @@
+changelog: @PACKAGE_WORK@/changelog.yml
+# The libraries the player and the output library link, with their names from Debian 12 and Ubuntu 22.04 to
+# Debian 13 and Ubuntu 24.04; the C library floor is the one of the output library.
+overrides:
+  deb:
+    depends:
+      - libc6 (>= 2.30)
+      - libgcc-s1
+      - libstdc++6
+      - libasound2t64 | libasound2
+  rpm:
+    depends:
+      - glibc >= 2.30
+      - libgcc_s.so.1()(64bit)
+      - libstdc++.so.6()(64bit)
+      - libasound.so.2()(64bit)
+scripts:
+  postinstall: @PACKAGE_WORK@/postinstall.sh
+  preremove: @PACKAGE_WORK@/preremove.sh
+  postremove: @PACKAGE_WORK@/postremove.sh

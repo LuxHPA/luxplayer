@@ -20,8 +20,9 @@ dotnet build luxplayer/LuxPlayer.slnx -c Release
 dotnet test luxplayer/LuxPlayer.slnx
 ```
 
-`luxdesign/packaging/manual.sh luxplayer luxplayer.1`, with `luxdesign` cloned next to them, renders the
-manual page into the PDF; it needs groff and Ghostscript.
+The scripts of `deploy` build the archives and the packages of a release with those of `luxdesign/packaging`, so they
+need `luxdesign` cloned next to the three. `luxdesign/packaging/manual.sh luxplayer luxplayer.1` renders the manual page
+into the PDF; it needs groff and Ghostscript.
 
 ## License
 
