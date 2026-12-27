@@ -205,7 +205,7 @@ public sealed class EmbeddedPlayer : IDisposable
         {
             if (this._source == ConfigSource.Player)
                 Actions.ResolveOutput(this._config);
-            Client.Run(this._config, this._log, this._source);
+            Client.Run(this._config, this._log, this._source, new NativeDeviceReader());
         }
         catch (Exception error)
         {

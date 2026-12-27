@@ -1,7 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Simone Filippini <info@simonefilippini.it>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+using LuxHPA.Output;
+using LuxHPA.Player.Configuration;
 using LuxHPA.Player.Middleware;
+using LuxHPA.Player.Outputs;
+using LuxHPA.Player.Platform;
 using LuxHPA.Protocol;
 using LuxHPA.Protocol.Framing;
 using LuxHPA.Protocol.Messages;
@@ -13,13 +17,18 @@ using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Security.Cryptography;
 using System.Text;
+using LogLine = LuxHPA.Protocol.Messages.LogLine;
+using LogLevel = LuxHPA.Protocol.Messages.LogLevel;
+using OutputConfig = LuxHPA.Protocol.Messages.OutputConfig;
 
 namespace LuxHPA.Player.Tests;
 
 /// <summary>
 /// Middleware mode end to end: the built player on the stdout output against a server played by the test on loopback.
-/// The checks follow the messages on the wire and their order
+/// The checks follow the messages on the wire and their order. The player whose devices the test plays runs in the
+/// process of the tests, with its log
 /// </summary>
+[Collection(nameof(LogCollection))]
 public sealed class MiddlewareSessionTests
 {
     #region Constants
@@ -38,6 +47,9 @@ public sealed class MiddlewareSessionTests
 
     /// <summary>A pause that cannot elapse during a test</summary>
     private const uint HourMs = 3_600_000;
+
+    /// <summary>A heartbeat interval that leaves the test time between two reads of the control lane</summary>
+    private const uint UnhurriedMs = 10_000;
 
     /// <summary>The messages of a flood of audio: with <see cref="FloodFrames"/>, 64 MiB of frames</summary>
     private const int FloodMessages = 512;
@@ -418,6 +430,57 @@ public sealed class MiddlewareSessionTests
         server.Open(false);
         server.Configure(Stdout(48_000));
         Assert.Equal([Pcm(48_000)], server.Capabilities!.Formats.AsSpan().ToArray());
+    }
+
+    /// <summary>
+    /// The saved configuration, which comes before the log level, is refused while its device does not read, as when
+    /// another program holds it, and the player keeps it: it declares it on its own once the device reads. A change the
+    /// user makes meanwhile is refused and dropped. The refusal and the wait are logged once
+    /// </summary>
+    [Fact]
+    public void TheSavedOutputIsTriedAgainUntilItsDeviceReads()
+    {
+        FakeDevices devices = new FakeDevices();
+        using FakeServer server = FakeServer.Start(FakeDevices.Output, devices);
+        ControlMessage.OutputConfigApplied refused;
+
+        server.AcceptHello();
+        server.Open(false, UnhurriedMs);
+        refused = server.SetOutput(FakeDevices.Output);
+        Assert.Equal(ConfigResult.Rejected, refused.Result);
+        Assert.Equal(ConfigError.DeviceUnreadable, refused.Code);
+        server.SetLogLevel();
+        Assert.Equal(ConfigError.DeviceUnreadable, server.SetOutput(FakeDevices.Output with { MaxRateHz = 44_100 }).Code);
+
+        // The saved configuration, the change, then one more try while the device does not read
+        devices.WaitForReads(3);
+        devices.Read = FakeDevices.Pcm(44_100, 48_000);
+        server.ExpectDeclaration();
+        Assert.Contains(Pcm(48_000), server.Capabilities!.Formats.AsSpan().ToArray());
+        Assert.Equal(3, server.Errors.Split("the device is in use").Length);
+        Assert.Equal(2, server.Errors.Split("trying it again").Length);
+    }
+
+    /// <summary>
+    /// A saved configuration whose device reads and does not fit it is refused for good, and a change the user makes on
+    /// a device that does not read is not tried again
+    /// </summary>
+    [Fact]
+    public void ARefusedOutputIsNotTriedAgain()
+    {
+        FakeDevices devices = new FakeDevices { Read = FakeDevices.Pcm() };
+        using FakeServer server = FakeServer.Start(FakeDevices.Output, devices);
+
+        server.AcceptHello();
+        server.Open(false, UnhurriedMs);
+        Assert.Equal(ConfigError.NoFormats, server.SetOutput(FakeDevices.Output).Code);
+        server.SetLogLevel();
+        devices.Read = null;
+        Assert.Equal(ConfigError.DeviceUnreadable, server.SetOutput(FakeDevices.Output).Code);
+
+        // Past the 5 s between two tries
+        Thread.Sleep(6000);
+        Assert.Equal(2, devices.Reads);
     }
 
     /// <summary>
@@ -880,10 +943,13 @@ public sealed class MiddlewareSessionTests
         /// <summary>The listener of both lanes, as the HTTP port of the server</summary>
         private readonly TcpListener _listener;
 
-        /// <summary>The player</summary>
-        private readonly Process _player;
+        /// <summary>The player of its own process, null for the one that runs in the process of the tests</summary>
+        private readonly Process? _player;
 
-        /// <summary>What the player wrote to stderr</summary>
+        /// <summary>The thread of the player that runs in the process of the tests, null for a player of its own process</summary>
+        private readonly Thread? _embedded;
+
+        /// <summary>What the player wrote to stderr, or the log of the player that runs in the process of the tests</summary>
         private readonly StringBuilder _errors = new StringBuilder();
 
         /// <summary>Encodes the frames sent</summary>
@@ -927,17 +993,46 @@ public sealed class MiddlewareSessionTests
         #region Constructor
 
         /// <summary>
+        /// Listens on loopback
+        /// </summary>
+        /// <param name="output">The output configuration the server sends at each handshake</param>
+        private FakeServer(OutputConfig output)
+        {
+            this._output = output;
+            this._listener = new TcpListener(IPAddress.Loopback, 0);
+            this._listener.Start();
+            this._drain = Task.CompletedTask;
+        }
+
+        /// <summary>
+        /// Listens on loopback and starts a player in the process of the tests against it
+        /// </summary>
+        /// <param name="output">The output configuration the server sends at each handshake</param>
+        /// <param name="devices">The devices of the player</param>
+        private FakeServer(OutputConfig output, IDeviceReader devices)
+            : this(output)
+        {
+            AppConfig config = new AppConfig { Middleware = this.Address, PlayerId = "luxplayer-0123456789abcdef" };
+
+            Shutdown.Clear();
+            this._embedded = new Thread(() => Client.Run(config, record =>
+            {
+                lock (this._errors)
+                    this._errors.AppendLine(record.Message);
+            }, ConfigSource.Server, devices));
+            this._embedded.Start();
+        }
+
+        /// <summary>
         /// Listens on loopback and starts the player against it, on stdout and with a state directory of its own
         /// </summary>
         /// <param name="output">The output configuration the server sends at each handshake</param>
         /// <param name="options">The other options of the player</param>
         private FakeServer(OutputConfig output, string[] options)
+            : this(output)
         {
             ProcessStartInfo start;
 
-            this._output = output;
-            this._listener = new TcpListener(IPAddress.Loopback, 0);
-            this._listener.Start();
             start = new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, OperatingSystem.IsWindows() ? "luxplayer.exe" : "luxplayer"))
             {
                 RedirectStandardOutput = true,
@@ -947,7 +1042,7 @@ public sealed class MiddlewareSessionTests
             // The id of the player lives in the state directory of the user: in the Library of HOME on macOS
             start.Environment["HOME"] = this._state;
             start.Environment["XDG_STATE_HOME"] = this._state;
-            foreach (string argument in (string[])["--middleware", $"127.0.0.1:{((IPEndPoint)this._listener.LocalEndpoint).Port}", "--stdout"])
+            foreach (string argument in (string[])["--middleware", this.Address, "--stdout"])
                 start.ArgumentList.Add(argument);
             foreach (string option in options)
                 start.ArgumentList.Add(option);
@@ -974,6 +1069,17 @@ public sealed class MiddlewareSessionTests
         public static FakeServer Start(OutputConfig output, params string[] options)
         {
             return new FakeServer(output, options);
+        }
+
+        /// <summary>
+        /// Starts a player on <paramref name="devices"/> in the process of the tests against a new server
+        /// </summary>
+        /// <param name="output">The output configuration the server sends at each handshake</param>
+        /// <param name="devices">The devices of the player</param>
+        /// <returns>The server</returns>
+        public static FakeServer Start(OutputConfig output, IDeviceReader devices)
+        {
+            return new FakeServer(output, devices);
         }
 
         /// <summary>
@@ -1011,6 +1117,14 @@ public sealed class MiddlewareSessionTests
         public void Configure(OutputConfig output)
         {
             Assert.Equal(ConfigResult.Applied, this.SetOutput(output).Result);
+            this.ExpectDeclaration();
+        }
+
+        /// <summary>
+        /// Reads the formats and the information the player declares
+        /// </summary>
+        public void ExpectDeclaration()
+        {
             this.Capabilities = this.Expect<ControlMessage.CapabilitiesChanged>().Capabilities;
             this.Info = this.Expect<ControlMessage.PlayerInfoChanged>().Info;
         }
@@ -1028,6 +1142,15 @@ public sealed class MiddlewareSessionTests
             applied = this.Expect<ControlMessage.OutputConfigApplied>();
             Assert.Equal(new WireU64(this._request), applied.RequestId);
             return applied;
+        }
+
+        /// <summary>
+        /// Sets the log level, as the server does once its saved configuration went
+        /// </summary>
+        public void SetLogLevel()
+        {
+            this.Send(new ControlMessage.SetLogLevel { Session = s_session, RequestId = ++this._request, Level = LogLevel.Info });
+            this.Expect<ControlMessage.LogLevelApplied>();
         }
 
         /// <summary>
@@ -1348,7 +1471,7 @@ public sealed class MiddlewareSessionTests
         /// <returns>Its exit code</returns>
         public int WaitForExit()
         {
-            Assert.True(this._player.WaitForExit(10_000), "the player did not exit");
+            Assert.True(this._player!.WaitForExit(10_000), "the player did not exit");
             this._player.WaitForExit();
             return this._player.ExitCode;
         }
@@ -1359,7 +1482,13 @@ public sealed class MiddlewareSessionTests
         public void Dispose()
         {
             this.Disconnect();
-            if (!this._player.HasExited)
+            if (this._embedded is { } embedded)
+            {
+                Shutdown.Request();
+                embedded.Join();
+                Shutdown.Clear();
+            }
+            if (this._player is { HasExited: false })
             {
                 if (OperatingSystem.IsWindows())
                 {
@@ -1377,7 +1506,7 @@ public sealed class MiddlewareSessionTests
             this._draining.Set();
             this._drain.Wait(10_000);
             this._draining.Dispose();
-            this._player.Dispose();
+            this._player?.Dispose();
             this._listener.Stop();
             Directory.Delete(this._state, true);
         }
@@ -1392,7 +1521,7 @@ public sealed class MiddlewareSessionTests
         private void Drain()
         {
             byte[] buffer = new byte[64 * 1024];
-            Stream output = this._player.StandardOutput.BaseStream;
+            Stream output = this._player!.StandardOutput.BaseStream;
 
             while (true)
             {
@@ -1494,6 +1623,11 @@ public sealed class MiddlewareSessionTests
         #region Properties
 
         /// <summary>
+        /// Where the player connects, as <c>-w</c> takes it
+        /// </summary>
+        private string Address => $"127.0.0.1:{((IPEndPoint)this._listener.LocalEndpoint).Port}";
+
+        /// <summary>
         /// The formats the player declared at the last configuration
         /// </summary>
         public Capabilities? Capabilities { get; private set; }
@@ -1504,7 +1638,7 @@ public sealed class MiddlewareSessionTests
         public PlayerInfo? Info { get; private set; }
 
         /// <summary>
-        /// What the player wrote to stderr
+        /// What the player wrote to stderr, or the log of the player that runs in the process of the tests
         /// </summary>
         public string Errors
         {
@@ -1518,6 +1652,80 @@ public sealed class MiddlewareSessionTests
         #endregion
     }
 
+
+    /// <summary>
+    /// One device of a backend of this system, which another program holds until <see cref="Read"/> is set
+    /// </summary>
+    private sealed class FakeDevices : IDeviceReader
+    {
+        #region Fields
+
+        /// <summary>The reads of the device</summary>
+        private int _reads;
+
+        /// <summary>What the device takes, null while another program holds it</summary>
+        private volatile DeviceQuery? _read;
+
+        #endregion
+
+        #region Public methods
+
+        /// <summary>
+        /// A read that finds PCM at <paramref name="rates"/>
+        /// </summary>
+        /// <param name="rates">The rates, none for a device that takes no PCM</param>
+        /// <returns>The read</returns>
+        public static DeviceQuery Pcm(params uint[] rates) => new DeviceQuery(
+            null, null, rates.Length == 0 ? [] : [new Support(SupportKind.Pcm, (uint)PcmFormat.S32Le, Access.Any, rates, 0, 0)], false, null, null);
+
+        /// <inheritdoc/>
+        public IReadOnlyList<Device> Devices() => [new Device(NativeOutput.Backends[0], "dac", "DAC", null)];
+
+        /// <inheritdoc/>
+        public EndpointError? Query(AppConfig config, out DeviceQuery? query)
+        {
+            query = this._read;
+            Interlocked.Increment(ref this._reads);
+            return query is null ? EndpointError.FromNative(new OutputFailure(OutputStatus.Lost, "the device is in use")) : null;
+        }
+
+        /// <summary>
+        /// Waits up to 10 s for the player to read the device <paramref name="reads"/> times
+        /// </summary>
+        /// <param name="reads">The reads</param>
+        public void WaitForReads(int reads)
+        {
+            Assert.True(SpinWait.SpinUntil(() => this.Reads >= reads, 10_000), "the player did not read the device again");
+        }
+
+        #endregion
+
+        #region Properties
+
+        /// <summary>
+        /// An output configuration on the device
+        /// </summary>
+        public static OutputConfig Output => Stdout() with
+        {
+            Device = new DeviceRef { Backend = DeviceService.Wire(NativeOutput.Backends[0])!, Id = "dac" },
+        };
+
+        /// <summary>
+        /// What the device takes, null while another program holds it
+        /// </summary>
+        public DeviceQuery? Read
+        {
+            get { return this._read; }
+            set { this._read = value; }
+        }
+
+        /// <summary>
+        /// The reads of the device
+        /// </summary>
+        public int Reads => Volatile.Read(ref this._reads);
+
+        #endregion
+    }
 
     /// <summary>
     /// The server side of a lane: a WebSocket on a connection accepted on loopback, whose frames are read within 10 s

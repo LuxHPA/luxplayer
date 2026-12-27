@@ -140,7 +140,7 @@ internal sealed class Client
     /// <summary>1 when the application asked to reconnect, until the client takes the request</summary>
     private static int s_reconnect;
 
-    /// <summary>How often the player looks again for a device that went missing</summary>
+    /// <summary>How often the player looks again for a device that is missing or did not read</summary>
     private static readonly TimeSpan s_search = TimeSpan.FromSeconds(5);
 
     #endregion
@@ -163,13 +163,10 @@ internal sealed class Client
     /// <summary>The output configuration of the server the player plays with, null until it has one</summary>
     private OutputConfig? _applied;
 
-    /// <summary>The configuration whose device went missing, which the player looks for</summary>
+    /// <summary>The configuration whose device is missing or did not read, which the player looks for</summary>
     private Kept? _kept;
 
-    /// <summary>Whether a search for the missing device is under way</summary>
-    private bool _searching;
-
-    /// <summary>When the next search for the missing device starts, as a <see cref="Stopwatch"/> timestamp</summary>
+    /// <summary>When the next search for the device of <see cref="_kept"/> starts, as a <see cref="Stopwatch"/> timestamp</summary>
     private long _searchAt;
 
     /// <summary>
@@ -246,7 +243,8 @@ internal sealed class Client
     /// <param name="config">The configuration of the player</param>
     /// <param name="sink">Receives the log, or null for stderr</param>
     /// <param name="source">Who configures the output: the player, from <paramref name="config"/>, or the server</param>
-    public static void Run(AppConfig config, Action<LogRecord>? sink, ConfigSource source)
+    /// <param name="reader">The devices the server configures the output from</param>
+    public static void Run(AppConfig config, Action<LogRecord>? sink, ConfigSource source, IDeviceReader reader)
     {
         Services services;
         IOException? written = null;
@@ -283,7 +281,7 @@ internal sealed class Client
         journal = new Journal(services, clock, config.LogLevelChanged);
         try
         {
-            using DeviceService? devices = source == ConfigSource.Server ? new DeviceService() : null;
+            using DeviceService? devices = source == ConfigSource.Server ? new DeviceService(reader) : null;
             Client client = devices is null ? Start(config, clock, journal) : new Client(config, clock, journal, null, null, devices);
 
             if (client.Declared is { } declared)
@@ -635,16 +633,18 @@ internal sealed class Client
                 Declare(link, declared);
                 break;
             case ControlMessage.SetOutputConfig set:
-                devices.Check(link.Session, asked.RequestId, set.Config, this.Config, this.Declared is null, this.OpenRead(set.Config.Device));
+                devices.Check(link.Session, asked.RequestId, set.Config, this.Config, this.Declared is null, !link.LevelSet,
+                    this.OpenRead(set.Config.Device));
                 break;
         }
         return true;
     }
 
     /// <summary>
-    /// Sends what the service of the devices has ready, and starts the search for a device that went missing when
-    /// it is due. A configuration that changes the output of a configured player ends the client with
-    /// <see cref="ClientErrorKind.Reconfigure"/>
+    /// Sends what the service of the devices has ready, and starts the search for a device that is missing or did not
+    /// read when it is due. A search starts, and gives the player its output, with no other job of the service left: a
+    /// read never meets the output the player opens. A configuration that changes the output of a configured player ends
+    /// the client with <see cref="ClientErrorKind.Reconfigure"/>
     /// </summary>
     /// <param name="link">The connection to the server</param>
     public void ServeDevices(Link link)
@@ -668,29 +668,30 @@ internal sealed class Client
                     if (check.Result == ConfigResult.Rejected)
                     {
                         Log.Write(LogComponent.Middleware, LogLevel.Warn, $"output configuration refused ({check.Code}): {check.Message}");
+                        if (check.Config is { } unread)
+                            this.Keep(new Kept(unread, check.Output), "does not open");
                     }
                     else if (check.Result == ConfigResult.DeviceAbsent)
                     {
-                        this.Keep(new Kept(check.Config!, check.Output));
+                        this.Keep(new Kept(check.Config!, check.Output), "is missing");
                     }
                     else
                     {
                         this.Adopt(check, link);
                     }
                     break;
+                // The device is back while another job is left: the search stays due, and starts after that job
+                case OutputCheck { RequestId: null, Result: ConfigResult.Applied } when devices.Busy:
+                    break;
                 case OutputCheck { RequestId: null } search:
-                    this._searching = false;
                     this._searchAt = After(s_search);
                     if (search.Result == ConfigResult.Applied && ReferenceEquals(search.Config, this._kept?.Config))
                         this.Adopt(search, link);
                     break;
             }
         }
-        if (this._kept is { } kept && this.Declared is null && !this._searching && Passed(this._searchAt))
-        {
-            this._searching = true;
+        if (this._kept is { } kept && this.Declared is null && !devices.Busy && Passed(this._searchAt))
             devices.Search(kept.Output, kept.Config);
-        }
     }
 
     /// <summary>
@@ -703,7 +704,7 @@ internal sealed class Client
     {
         if (this._applied is not { } applied || applied.Device.Backend.Kind == OutputBackendKind.Stdout)
             return false;
-        return applied.Device.Id is null ? failure is not null : !DeviceService.Listed(applied.Device);
+        return applied.Device.Id is null ? failure is not null : !this._devices!.Listed(applied.Device);
     }
 
     /// <summary>
@@ -716,7 +717,7 @@ internal sealed class Client
         OutputConfig applied = this._applied!;
 
         link.Send(new ControlMessage.DeviceAbsent { Session = link.Session, Device = applied.Device });
-        this.Keep(new Kept(this.Config, applied));
+        this.Keep(new Kept(this.Config, applied), "is missing");
     }
 
     /// <summary>
@@ -1220,13 +1221,15 @@ internal sealed class Client
     }
 
     /// <summary>
-    /// Keeps the configuration whose device is missing, declares no output and looks for the device every 5 s
+    /// Keeps the configuration whose device is missing or did not read, declares no output and looks for the device
+    /// every 5 s
     /// </summary>
     /// <param name="kept">The configuration</param>
-    private void Keep(Kept kept)
+    /// <param name="cause">What the device does, for the log</param>
+    private void Keep(Kept kept, string cause)
     {
         Log.Write(LogComponent.Middleware, LogLevel.Warn,
-            $"device {kept.Output.Device.Id ?? "default"} ({kept.Output.Device.Backend}) is missing: looking for it every {s_search.TotalSeconds:0} s");
+            $"device {kept.Output.Device.Id ?? "default"} ({kept.Output.Device.Backend}) {cause}: trying it again every {s_search.TotalSeconds:0} s");
         this.Declared = null;
         this._applied = null;
         this._kept = kept;
@@ -1478,7 +1481,7 @@ internal sealed class Client
     private readonly record struct DeviceRange(int MinimumCentiDb, int MaximumCentiDb);
 
     /// <summary>
-    /// A configuration whose device is missing
+    /// A configuration whose device is missing or did not read
     /// </summary>
     /// <param name="Config">The configuration of the player</param>
     /// <param name="Output">The output configuration of the server it came from</param>

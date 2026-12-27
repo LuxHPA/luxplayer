@@ -44,7 +44,7 @@ public static class Runner
         config.PlayerId = PlayerIdentity.Load(PlayerIdentity.StateDirectory());
         using IDisposable? pidFile = config.PidFile is { } pid ? ProcessFiles.WritePid(pid) : null;
         using Signals signals = Signals.Install();
-        Client.Run(config, null, ConfigSource.Server);
+        Client.Run(config, null, ConfigSource.Server, new NativeDeviceReader());
     }
 
     #endregion

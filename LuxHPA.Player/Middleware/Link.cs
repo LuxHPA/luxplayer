@@ -485,6 +485,7 @@ internal sealed class Link : IDisposable
             return null;
         if (this._client.Journal.Reply(message, this._session) is { } reply)
         {
+            this.LevelSet = true;
             this.Send(reply);
             return null;
         }
@@ -731,6 +732,12 @@ internal sealed class Link : IDisposable
     /// follows the volume of the music server one way, and sends the server no level of its own
     /// </summary>
     public bool VolumeReturns { get; set; } = true;
+
+    /// <summary>
+    /// Whether the server has set the log level of the session: the configuration it has saved comes before, and what
+    /// comes after is a change the user is making
+    /// </summary>
+    public bool LevelSet { get; private set; }
 
     #endregion
 

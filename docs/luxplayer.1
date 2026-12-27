@@ -75,6 +75,13 @@ The player looks for the device every 5 s and, when it returns, opens it and
 comes back to the music server with the same configuration.
 The player opens only the configured device; a configured system default
 device that does not open counts as missing.
+.SS Device in use
+When the configured device does not open as the player starts, as when another
+program holds it, LuxDSP shows the player as
+.I To configure
+with the error of the device.
+The player tries the device again every 5 s and, when it opens, comes back to
+the music server with the same configuration.
 .SS Connection
 When the connection breaks, or the server stays silent for two heartbeats,
 the player keeps playing what it holds and resumes its session on a new

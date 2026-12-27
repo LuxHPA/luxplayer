@@ -34,8 +34,9 @@ internal sealed record DeviceReply(SessionId Session, ControlMessage Message) : 
 /// <param name="Session">The session of the request, null for the search of a device that went missing</param>
 /// <param name="RequestId">The request, null for the search of a device that went missing</param>
 /// <param name="Output">The output configuration of the server</param>
-/// <param name="Config">The configuration of the player, with <see cref="ConfigResult.Applied"/> and
-/// <see cref="ConfigResult.DeviceAbsent"/></param>
+/// <param name="Config">The configuration of the player, with <see cref="ConfigResult.Applied"/>, with
+/// <see cref="ConfigResult.DeviceAbsent"/>, and with <see cref="ConfigResult.Rejected"/> for a configuration saved on
+/// the server whose device did not read, which the player tries again</param>
 /// <param name="Declared">What the player declares, with <see cref="ConfigResult.Applied"/></param>
 /// <param name="Result">The outcome</param>
 /// <param name="Code">Why the configuration was refused, with <see cref="ConfigResult.Rejected"/></param>
@@ -82,6 +83,12 @@ internal sealed class DeviceService : IDisposable
     /// <summary>The outcomes waiting for the control loop</summary>
     private readonly ConcurrentQueue<DeviceOutcome> _outcomes = new ConcurrentQueue<DeviceOutcome>();
 
+    /// <summary>The devices</summary>
+    private readonly IDeviceReader _reader;
+
+    /// <summary>The jobs given whose outcome the control loop has not taken; its thread alone uses it</summary>
+    private int _pending;
+
     /// <summary>The thread of the jobs</summary>
     private readonly Thread _thread;
 
@@ -92,8 +99,10 @@ internal sealed class DeviceService : IDisposable
     /// <summary>
     /// Starts the thread of the jobs
     /// </summary>
-    public DeviceService()
+    /// <param name="reader">The devices</param>
+    public DeviceService(IDeviceReader reader)
     {
+        this._reader = reader;
         this._thread = new Thread(this.Body) { Name = "devices" };
         this._thread.Start();
     }
@@ -109,7 +118,7 @@ internal sealed class DeviceService : IDisposable
     /// <param name="requestId">The request</param>
     public void List(SessionId session, WireU64 requestId)
     {
-        this._jobs.Add(() => new DeviceReply(session, Devices(session, requestId)));
+        this.Add(() => new DeviceReply(session, this.Devices(session, requestId)));
     }
 
     /// <summary>
@@ -123,7 +132,7 @@ internal sealed class DeviceService : IDisposable
     /// past its exclusive access</param>
     public void Query(SessionId session, WireU64 requestId, DeviceRef device, AppConfig local, DeviceQuery? open)
     {
-        this._jobs.Add(() => new DeviceReply(session, Queried(session, requestId, device, local, open)));
+        this.Add(() => new DeviceReply(session, this.Queried(session, requestId, device, local, open)));
     }
 
     /// <summary>
@@ -134,25 +143,28 @@ internal sealed class DeviceService : IDisposable
     /// <param name="output">The output configuration of the server</param>
     /// <param name="local">The configuration of the player, for its local settings</param>
     /// <param name="start">Whether the player has no output yet: a missing device is then absent, not refused</param>
+    /// <param name="saved">Whether the configuration is the one saved on the server: when its device does not read, the
+    /// refusal carries the configuration of the player</param>
     /// <param name="open">The last read of the device when its output is open</param>
-    public void Check(SessionId session, WireU64 requestId, OutputConfig output, AppConfig local, bool start, DeviceQuery? open)
+    public void Check(
+        SessionId session, WireU64 requestId, OutputConfig output, AppConfig local, bool start, bool saved, DeviceQuery? open)
     {
-        this._jobs.Add(() =>
+        this.Add(() =>
         {
             if (local.With(output, out ConfigError? code, out string? message) is not { } config)
                 return new OutputCheck(session, requestId, output, null, null, ConfigResult.Rejected, code, message);
-            return Read(session, requestId, output, config, start, open);
+            return this.Read(session, requestId, output, config, start, saved, open);
         });
     }
 
     /// <summary>
-    /// Looks again for the device of a configuration whose device went missing
+    /// Looks again for the device of a configuration whose device is missing or did not read
     /// </summary>
     /// <param name="output">The output configuration of the server</param>
     /// <param name="config">The configuration of the player it gave</param>
     public void Search(OutputConfig output, AppConfig config)
     {
-        this._jobs.Add(() => Read(null, null, output, config, true, null));
+        this.Add(() => this.Read(null, null, output, config, true, true, null));
     }
 
     /// <summary>
@@ -161,7 +173,10 @@ internal sealed class DeviceService : IDisposable
     /// <returns>The outcome</returns>
     public DeviceOutcome? Take()
     {
-        return this._outcomes.TryDequeue(out DeviceOutcome? outcome) ? outcome : null;
+        if (!this._outcomes.TryDequeue(out DeviceOutcome? outcome))
+            return null;
+        this._pending--;
+        return outcome;
     }
 
     /// <summary>
@@ -170,13 +185,13 @@ internal sealed class DeviceService : IDisposable
     /// </summary>
     /// <param name="device">The device, with its id</param>
     /// <returns>Whether the device is listed</returns>
-    public static bool Listed(DeviceRef device)
+    public bool Listed(DeviceRef device)
     {
         IReadOnlyList<Device> devices;
 
         try
         {
-            devices = NativeOutput.Devices();
+            devices = this._reader.Devices();
         }
         catch (OutputException failed)
         {
@@ -185,6 +200,21 @@ internal sealed class DeviceService : IDisposable
         }
         return devices.Any(listed => Wire(listed.Backend) is { } backend && backend.Kind == device.Backend.Kind
                                      && Actions.SameId(listed.Id, device.Id!));
+    }
+
+    /// <summary>
+    /// The protocol name of a native backend
+    /// </summary>
+    /// <param name="backend">The backend</param>
+    /// <returns>The protocol backend, null for one the protocol does not list</returns>
+    public static OutputBackend? Wire(Backend backend)
+    {
+        foreach ((Backend native, OutputBackend wire) in s_backends)
+        {
+            if (native == backend)
+                return wire;
+        }
+        return null;
     }
 
     /// <summary>
@@ -200,6 +230,16 @@ internal sealed class DeviceService : IDisposable
     #endregion
 
     #region Private methods
+
+    /// <summary>
+    /// Gives the thread a job
+    /// </summary>
+    /// <param name="job">The job</param>
+    private void Add(Func<DeviceOutcome> job)
+    {
+        this._pending++;
+        this._jobs.Add(job);
+    }
 
     /// <summary>
     /// Runs the jobs in order, until <see cref="Dispose"/>
@@ -220,7 +260,7 @@ internal sealed class DeviceService : IDisposable
     /// <param name="session">The session of the request</param>
     /// <param name="requestId">The request</param>
     /// <returns>The answer</returns>
-    private static ControlMessage.Devices Devices(SessionId session, WireU64 requestId)
+    private ControlMessage.Devices Devices(SessionId session, WireU64 requestId)
     {
         List<ListedDevice> listed = new List<ListedDevice>();
         Dictionary<string, IReadOnlyList<MixerControl>> cards = new Dictionary<string, IReadOnlyList<MixerControl>>();
@@ -230,7 +270,7 @@ internal sealed class DeviceService : IDisposable
 
         try
         {
-            devices = NativeOutput.Devices();
+            devices = this._reader.Devices();
         }
         catch (OutputException failed)
         {
@@ -295,7 +335,7 @@ internal sealed class DeviceService : IDisposable
     /// <param name="local">The configuration of the player, for its local settings</param>
     /// <param name="open">The last read of the device when its output is open</param>
     /// <returns>The answer</returns>
-    private static ControlMessage.DeviceQueried Queried(
+    private ControlMessage.DeviceQueried Queried(
         SessionId session, WireU64 requestId, DeviceRef device, AppConfig local, DeviceQuery? open)
     {
         OutputConfig probe = new OutputConfig
@@ -314,7 +354,7 @@ internal sealed class DeviceService : IDisposable
             return answer with { Error = refused };
         if (device.Backend.Kind != OutputBackendKind.Stdout)
         {
-            if (device.Id is not null && !Listed(device))
+            if (device.Id is not null && !this.Listed(device))
                 return answer with { Error = $"device {device.Id} is not connected" };
             if (open is { } kept)
             {
@@ -322,7 +362,7 @@ internal sealed class DeviceService : IDisposable
             }
             else
             {
-                failure = Endpoints.QueryDevice(config, out query);
+                failure = this._reader.Query(config, out query);
                 if (failure is { } firstFailure)
                     Log.Write(LogComponent.Output, LogLevel.Warn,
                         $"device {device.Id ?? "default"}: the {probe.Access.ToString().ToLowerInvariant()} read failed: {firstFailure}");
@@ -334,7 +374,7 @@ internal sealed class DeviceService : IDisposable
                 {
                     DeviceQuery first = query!;
 
-                    if (Endpoints.QueryDevice(wider, out DeviceQuery? more) is { } secondFailure)
+                    if (this._reader.Query(wider, out DeviceQuery? more) is { } secondFailure)
                         Log.Write(LogComponent.Output, LogLevel.Warn,
                             $"device {device.Id ?? "default"}: the {second.Access.ToString().ToLowerInvariant()} read with DSD {second.Dsd.ToString().ToLowerInvariant()} failed, the {probe.Access.ToString().ToLowerInvariant()} read stands: {secondFailure}");
                     else
@@ -370,10 +410,12 @@ internal sealed class DeviceService : IDisposable
     /// <param name="config">The configuration of the player it gives</param>
     /// <param name="start">Whether the player has no output yet: a device that is not listed, or a system default
     /// that does not read, is then absent</param>
+    /// <param name="saved">Whether the configuration is saved on the server: the refusal of a device that does not read
+    /// then carries <paramref name="config"/></param>
     /// <param name="open">The last read of the device when its output is open</param>
     /// <returns>The outcome</returns>
-    private static OutputCheck Read(
-        SessionId? session, WireU64? requestId, OutputConfig output, AppConfig config, bool start, DeviceQuery? open)
+    private OutputCheck Read(
+        SessionId? session, WireU64? requestId, OutputConfig output, AppConfig config, bool start, bool saved, DeviceQuery? open)
     {
         OutputCheck absent = new OutputCheck(session, requestId, output, config, null, ConfigResult.DeviceAbsent, null, null);
         bool stdout = output.Device.Backend.Kind == OutputBackendKind.Stdout;
@@ -382,7 +424,7 @@ internal sealed class DeviceService : IDisposable
         Capabilities capabilities;
         Selection selection;
 
-        if (!stdout && output.Device.Id is { } id && !Listed(output.Device))
+        if (!stdout && output.Device.Id is { } id && !this.Listed(output.Device))
             return start ? absent : Rejected(ConfigError.DeviceUnreadable, $"device {id} is not connected");
         if (output.Mixer is { } mixer && config.Output is OutputTarget.Alsa or OutputTarget.Asio)
         {
@@ -400,9 +442,11 @@ internal sealed class DeviceService : IDisposable
             if (open is { } kept)
                 query = Endpoints.Adopt(config, kept);
             else
-                failure = Endpoints.QueryDevice(config, out query);
+                failure = this._reader.Query(config, out query);
             if (failure is { } unread)
-                return start && output.Device.Id is null ? absent : Rejected(ConfigError.DeviceUnreadable, unread.ToString());
+                return start && output.Device.Id is null
+                    ? absent
+                    : Rejected(ConfigError.DeviceUnreadable, unread.ToString()) with { Config = saved ? config : null };
         }
         if (Selection.Create(config, failure, query, out selection) is { } unselected)
             return Rejected(unselected.Kind == EndpointErrorKind.NoRate ? ConfigError.NoFormats : ConfigError.DeviceUnreadable,
@@ -448,20 +492,14 @@ internal sealed class DeviceService : IDisposable
         return controls;
     }
 
+    #endregion
+
+    #region Properties
+
     /// <summary>
-    /// The protocol name of a native backend
+    /// Whether a job is under way, or its outcome waits for the control loop
     /// </summary>
-    /// <param name="backend">The backend</param>
-    /// <returns>The protocol backend, null for one the protocol does not list</returns>
-    private static OutputBackend? Wire(Backend backend)
-    {
-        foreach ((Backend native, OutputBackend wire) in s_backends)
-        {
-            if (native == backend)
-                return wire;
-        }
-        return null;
-    }
+    public bool Busy => this._pending > 0;
 
     #endregion
 }
