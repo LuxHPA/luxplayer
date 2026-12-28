@@ -363,6 +363,16 @@ internal sealed class Connection : IDisposable
     }
 
     /// <summary>
+    /// Closes the lane as <see cref="Dispose"/> does, telling the server that the player gives its session up
+    /// </summary>
+    public void Leave()
+    {
+        using (CancellationTokenSource timeout = new CancellationTokenSource(s_writeTimeout))
+            PlayerClose.SendAsync(this._socket, PlayerClose.Leaving, timeout.Token).GetAwaiter().GetResult();
+        this.Dispose();
+    }
+
+    /// <summary>
     /// Closes the WebSocket, waiting up to 2 s for the server to answer the close, and ends the receive loop
     /// </summary>
     public void Dispose()

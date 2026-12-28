@@ -242,6 +242,22 @@ public sealed class MiddlewareSessionTests
     }
 
     /// <summary>
+    /// A player asked to stop closes its connection as one that leaves, so the server ends the session at once
+    /// </summary>
+    [Fact]
+    public void AStoppedPlayerLeavesItsSession()
+    {
+        // On Windows the player stops only from its console
+        if (OperatingSystem.IsWindows())
+            return;
+        using FakeServer server = FakeServer.Start(Stdout(48_000));
+
+        server.Handshake();
+        server.Terminate();
+        Assert.Equal(PlayerClose.Leaving, server.ReadClose());
+    }
+
+    /// <summary>
     /// A pool that runs empty while the epoch plays holds the output and reports buffering at a still position; the
     /// output plays again only once the pool holds what the output takes to start, as at the start of the epoch, also
     /// after it closed for the idle time, and the epoch then plays every block once. An output that opens again may
@@ -1466,6 +1482,25 @@ public sealed class MiddlewareSessionTests
         }
 
         /// <summary>
+        /// Asks the player to stop with <c>SIGTERM</c>
+        /// </summary>
+        public void Terminate()
+        {
+            using Process signal = Process.Start("kill", ["-TERM", this._player!.Id.ToString()]);
+
+            signal.WaitForExit();
+        }
+
+        /// <summary>
+        /// Reads the control lane until the player closes it
+        /// </summary>
+        /// <returns>The status of the close</returns>
+        public WebSocketCloseStatus? ReadClose()
+        {
+            return this._control!.ReadClose();
+        }
+
+        /// <summary>
         /// Waits for the player to exit
         /// </summary>
         /// <returns>Its exit code</returns>
@@ -1496,9 +1531,7 @@ public sealed class MiddlewareSessionTests
                 }
                 else
                 {
-                    using Process signal = Process.Start("kill", ["-TERM", this._player.Id.ToString()]);
-
-                    signal.WaitForExit();
+                    this.Terminate();
                 }
                 if (!this._player.WaitForExit(10_000))
                     this._player.Kill();
@@ -1862,6 +1895,24 @@ public sealed class MiddlewareSessionTests
                 this._pipe.Writer.Advance(receiving.Result);
                 this._pipe.Writer.FlushAsync().AsTask().Wait();
             }
+        }
+
+        /// <summary>
+        /// Drops what is still to read until the player closes the lane, each read within 10 s
+        /// </summary>
+        /// <returns>The status of the close</returns>
+        public WebSocketCloseStatus? ReadClose()
+        {
+            byte[] dropped = new byte[4096];
+            Task<int> receiving;
+
+            do
+            {
+                receiving = this._stream.ReadAsync(dropped).AsTask();
+                Assert.True(receiving.Wait(10_000), "the player did not close the lane within 10 s");
+            }
+            while (receiving.Result > 0);
+            return this._stream.WebSocket.CloseStatus;
         }
 
         /// <summary>

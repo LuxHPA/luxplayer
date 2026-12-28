@@ -289,14 +289,14 @@ internal sealed class Link : IDisposable
     }
 
     /// <summary>
-    /// Gives the lanes up, and the attempt to resume under way
+    /// Gives the session up with its lanes, and the attempt to resume under way
     /// </summary>
     public void Dispose()
     {
         if (this._up)
         {
-            this._audio.Dispose();
-            this._control.Dispose();
+            this._control.Leave();
+            this._audio.Leave();
         }
         this._retired?.Dispose();
         this.Abandon();
