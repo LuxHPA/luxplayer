@@ -306,6 +306,48 @@ public sealed class MiddlewareSessionTests
     }
 
     /// <summary>
+    /// A link lost until the pool ran empty comes back with the blocks, the volume and the end of the stream at once:
+    /// the output held for the refill takes the volume, then resumes and plays every block
+    /// </summary>
+    [Fact]
+    public void AVolumeThatComesWithTheRefillAppliesBeforeTheOutputResumes()
+    {
+        using FakeServer server = FakeServer.Start(Stdout(48_000) with { OutputBufferKib = 256 });
+        ulong sent = StdoutStartFrames / BlockUnits;
+        ulong blocks = sent + 2;
+        ControlMessage.PlaybackStatus ended;
+
+        server.Handshake();
+        server.PrepareEpoch(2, Pcm(48_000));
+        server.SetVolume(2, UnityGain);
+        for (ulong block = 0; block < sent; block++)
+            server.SendAudio(2, block, block * BlockUnits);
+        server.Send(new ControlMessage.Start { Session = s_session, Epoch = 2 });
+        server.ExpectStatus(PlaybackState.Playing);
+
+        server.Disconnect();
+        Assert.Equal(new WireU64(sent), Assert.IsType<SessionResume>(server.AcceptHello().Resume).NextSequence);
+        server.Open(true);
+        Assert.Equal(new WireU64(2), server.Expect<ControlMessage.Prepared>().Epoch);
+        server.ExpectStatus(PlaybackState.Buffering);
+        for (; sent < blocks; sent++)
+            server.SendAudio(2, sent, sent * BlockUnits);
+        server.AwaitPush();
+
+        // One turn takes both: the volume is still in the command slot of the engine when the refill completes
+        server.SendTogether(
+            new ControlMessage.EndOfStream
+            {
+                Session = s_session, Epoch = 2, NextSequence = blocks, EndPosition = blocks * BlockUnits,
+            },
+            Volume(2, UnityGain));
+        server.Expect<ControlMessage.VolumeApplied>();
+        ended = server.ExpectStatus(PlaybackState.Ended);
+        Assert.Equal(new WireU64(blocks * BlockUnits), ended.Position);
+        Assert.Equal(new WireU64(blocks * BlockBytes), ended.TotalConsumedBytes);
+    }
+
+    /// <summary>
     /// A started stream holds the output until it has what the output needs to start, and one that ends with less
     /// plays to its end
     /// </summary>
@@ -352,11 +394,7 @@ public sealed class MiddlewareSessionTests
         blocks = window / BlockBytes;
         for (ulong block = 0; block < blocks; block++)
             server.SendAudio(2, block, block * BlockUnits);
-        // Two turns of the player: the second comes after the first pushed what the audio lane held
-        server.Send(new ControlMessage.Heartbeat { Session = s_session, Nonce = 1 });
-        server.ExpectEcho(1);
-        server.Send(new ControlMessage.Heartbeat { Session = s_session, Nonce = 2 });
-        server.ExpectEcho(2);
+        server.AwaitPush();
 
         server.Disconnect();
         lost = Stopwatch.GetTimestamp();
@@ -926,6 +964,21 @@ public sealed class MiddlewareSessionTests
     }
 
     /// <summary>
+    /// A volume of <paramref name="epoch"/>, with the same gain on both channels
+    /// </summary>
+    /// <param name="epoch">The epoch</param>
+    /// <param name="gain">The gain in 16.16</param>
+    /// <returns>The message</returns>
+    private static ControlMessage.Volume Volume(ulong epoch, int gain)
+    {
+        return new ControlMessage.Volume
+        {
+            Session = s_session, Epoch = epoch, LeftGainQ16_16 = gain, RightGainQ16_16 = gain, NeutralVolume = 100,
+            Fixed = false, Reported = false,
+        };
+    }
+
+    /// <summary>
     /// One message of <paramref name="frames"/> audio frames of the epoch 1, numbered from
     /// <paramref name="firstSequence"/>
     /// </summary>
@@ -1275,11 +1328,7 @@ public sealed class MiddlewareSessionTests
         {
             ControlMessage.VolumeApplied applied;
 
-            this.Send(new ControlMessage.Volume
-            {
-                Session = s_session, Epoch = epoch, LeftGainQ16_16 = gain, RightGainQ16_16 = gain, NeutralVolume = 100,
-                Fixed = false, Reported = false,
-            });
+            this.Send(Volume(epoch, gain));
             applied = this.Expect<ControlMessage.VolumeApplied>();
             Assert.Equal(gain, applied.LeftGainQ16_16);
             Assert.Equal(gain, applied.RightGainQ16_16);
@@ -1384,6 +1433,18 @@ public sealed class MiddlewareSessionTests
                     continue;
                 if (Assert.IsType<ControlMessage.Heartbeat>(message).Nonce == new WireU64(nonce))
                     return (ControlMessage.Heartbeat)message;
+            }
+        }
+
+        /// <summary>
+        /// Waits for two turns of the player: the second comes after the first pushed what the audio lane held
+        /// </summary>
+        public void AwaitPush()
+        {
+            for (ulong nonce = 1; nonce <= 2; nonce++)
+            {
+                this.Send(new ControlMessage.Heartbeat { Session = s_session, Nonce = nonce });
+                this.ExpectEcho(nonce);
             }
         }
 

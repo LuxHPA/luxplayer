@@ -447,7 +447,8 @@ internal sealed class Epoch
     {
         CommandSeq sequence;
 
-        if (this._action is not null || this._activeTimed is not null)
+        // A volume taken in this turn stays in the command slot of the engine until the next one
+        if (this._action is not null || this._volume is not null || this._activeTimed is not null)
             return;
         if (!this._refilling)
         {
