@@ -260,13 +260,13 @@ public sealed class MiddlewareSessionTests
     /// <summary>
     /// A pool that runs empty while the epoch plays holds the output and reports buffering at a still position; the
     /// output plays again only once the pool holds what the output takes to start, as at the start of the epoch, also
-    /// after it closed for the idle time, and the epoch then plays every block once. An output that opens again may
-    /// play before it reports the resume
+    /// after it closed for the idle time, and the epoch then plays every block once. The output may play the audio that
+    /// refilled the pool before the player reports the resume
     /// </summary>
     [Theory]
-    [InlineData("0", 600, true)]
-    [InlineData("1", 1_600, false)]
-    public void AnEmptiedPoolRefillsToTheStartNeedBeforePlaying(string idleSeconds, int heldMs, bool resumesAtTheHold)
+    [InlineData("0", 600)]
+    [InlineData("1", 1_600)]
+    public void AnEmptiedPoolRefillsToTheStartNeedBeforePlaying(string idleSeconds, int heldMs)
     {
         using FakeServer server = FakeServer.Start(Stdout(48_000) with { OutputBufferKib = 256, IdleCloseSeconds = uint.Parse(idleSeconds) });
         ulong need = StdoutStartFrames / BlockUnits;
@@ -287,14 +287,15 @@ public sealed class MiddlewareSessionTests
 
         for (; sent < 2 * need - 1; sent++)
             server.SendAudio(2, sent, sent * BlockUnits);
-        Assert.DoesNotContain(PlaybackState.Playing, server.StatesDuring(TimeSpan.FromMilliseconds(heldMs)));
+        Assert.All(server.StatusesDuring(TimeSpan.FromMilliseconds(heldMs)), status =>
+        {
+            Assert.Equal(PlaybackState.Buffering, status.State);
+            Assert.InRange(status.Position.Value, held.Position.Value, need * BlockUnits);
+        });
         server.SendAudio(2, sent, sent * BlockUnits);
         sent++;
         playing = server.ExpectStatus(PlaybackState.Playing);
-        if (resumesAtTheHold)
-            Assert.Equal(held.Position, playing.Position);
-        else
-            Assert.True(playing.Position.Value >= held.Position.Value);
+        Assert.InRange(playing.Position.Value, held.Position.Value, sent * BlockUnits);
         server.Send(new ControlMessage.EndOfStream
         {
             Session = s_session, Epoch = 2, NextSequence = sent, EndPosition = sent * BlockUnits,
@@ -321,7 +322,7 @@ public sealed class MiddlewareSessionTests
         for (ulong block = 0; block < sent; block++)
             server.SendAudio(2, block, block * BlockUnits);
         server.Send(new ControlMessage.Start { Session = s_session, Epoch = 2 });
-        Assert.DoesNotContain(PlaybackState.Playing, server.StatesDuring(TimeSpan.FromMilliseconds(300)));
+        Assert.DoesNotContain(server.StatusesDuring(TimeSpan.FromMilliseconds(300)), status => status.State == PlaybackState.Playing);
         server.Send(new ControlMessage.EndOfStream
         {
             Session = s_session, Epoch = 2, NextSequence = sent, EndPosition = sent * BlockUnits,
@@ -1423,28 +1424,28 @@ public sealed class MiddlewareSessionTests
         }
 
         /// <summary>
-        /// Sends <paramref name="messages"/> on the control lane in one write
-        /// </summary>
-        /// <param name="messages">The messages</param>
-        /// <summary>
-        /// The playback states the player reports during <paramref name="span"/>, its heartbeats answered
+        /// The playback statuses the player reports during <paramref name="span"/>, its heartbeats answered
         /// </summary>
         /// <param name="span">How long to read</param>
-        /// <returns>The states, in order</returns>
-        public List<PlaybackState> StatesDuring(TimeSpan span)
+        /// <returns>The statuses, in order</returns>
+        public List<ControlMessage.PlaybackStatus> StatusesDuring(TimeSpan span)
         {
             long end = Stopwatch.GetTimestamp() + (long)(span.TotalSeconds * Stopwatch.Frequency);
-            List<PlaybackState> states = new List<PlaybackState>();
+            List<ControlMessage.PlaybackStatus> statuses = new List<ControlMessage.PlaybackStatus>();
 
             this._deadline = end + 10 * Stopwatch.Frequency;
             while (Stopwatch.GetTimestamp() < end)
             {
                 if (this.ReadAnswered() is ControlMessage.PlaybackStatus status)
-                    states.Add(status.State);
+                    statuses.Add(status);
             }
-            return states;
+            return statuses;
         }
 
+        /// <summary>
+        /// Sends <paramref name="messages"/> on the control lane in one write
+        /// </summary>
+        /// <param name="messages">The messages</param>
         public void SendTogether(params ControlMessage[] messages)
         {
             ArrayBufferWriter<byte> frames = new ArrayBufferWriter<byte>();
