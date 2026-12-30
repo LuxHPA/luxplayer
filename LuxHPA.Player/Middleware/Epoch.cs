@@ -232,6 +232,7 @@ internal sealed class Epoch
         List<TimedControl> superseded;
 
         this._link.Open(this);
+        this._output.Silenced = this.DropVolumes;
         try
         {
             while (!this._stopping)
@@ -290,6 +291,7 @@ internal sealed class Epoch
         finally
         {
             this._link.Open(null);
+            this._output.Silenced = null;
             // The frames of a later epoch dropped so far are counted once, however the epoch ends
             this._early.Report();
         }
@@ -630,6 +632,10 @@ internal sealed class Epoch
         }
         if (this._volume is { } pendingVolume)
             this.ProgressVolume(pendingVolume);
+        // A lost output that reopened on another device plays once it has the volume of that device
+        if (this._action is null && this._volume is null && this._output.Coordinator.VolumeDue
+            && !this._output.Model.Controller.PowerBusy)
+            this._output.ApplyVolume(ClientException.Playback);
         this.FollowPlayerVolume(sampledAt);
         if (this._action is null && this._volume is null && this._deferred.TryDequeue(out DeferredControl next))
             this.ReduceControl(next.Message, sampledAt, next.FiniteIdReserved);
@@ -688,8 +694,7 @@ internal sealed class Epoch
             DeviceVolume? device;
             bool playerSilence;
 
-            this._client.Gains.Left = pendingVolume.Left;
-            this._client.Gains.Right = pendingVolume.Right;
+            this._client.Gains.Set(pendingVolume.Left, pendingVolume.Right);
             execution = this._output.Model.OutputExecution;
             // Only a hardware write leaves a level on a device control
             device = this._volumeMode == VolumeMode.Hardware && execution?.HardwareLevel is { } level
@@ -707,14 +712,30 @@ internal sealed class Epoch
         else if (Stopwatch.GetElapsedTime(pendingVolume.QueuedAt) >= Client.ApplyTimeout)
         {
             // Still queued in the engine: it is the level the next epoch reapplies
-            this._client.Gains.Left = pendingVolume.Left;
-            this._client.Gains.Right = pendingVolume.Right;
+            this._client.Gains.Set(pendingVolume.Left, pendingVolume.Right);
             Log.Write(LogComponent.Middleware, LogLevel.Warn, $"volume not applied within 2s");
         }
         else
         {
             this._volume = pendingVolume;
         }
+    }
+
+    /// <summary>
+    /// Drops the volumes still queued when the output moves to another device, which starts at volume 0: the server
+    /// sent them for the last one. The one already in the engine ends as volume 0, which is written behind it
+    /// </summary>
+    private void DropVolumes()
+    {
+        for (int queued = this._deferred.Count; queued > 0; queued--)
+        {
+            DeferredControl control = this._deferred.Dequeue();
+
+            if (control.Message is not ControlMessage.Volume)
+                this._deferred.Enqueue(control);
+        }
+        if (this._volume is { } pending)
+            this._volume = pending with { Left = 0, Right = 0 };
     }
 
     /// <summary>
@@ -994,8 +1015,7 @@ internal sealed class Epoch
 
         if (this._volumeMode != VolumeMode.Fixed && (controller.PowerBusy || controller.OutputRequiresOpen))
         {
-            this._client.Gains.Left = level.LeftGainQ16_16;
-            this._client.Gains.Right = level.RightGainQ16_16;
+            this._client.Gains.Set(level.LeftGainQ16_16, level.RightGainQ16_16);
             Log.Write(LogComponent.Middleware, LogLevel.Debug,
                 $"volume set: gain {new FixedGain(level.LeftGainQ16_16).DecibelsText()}/{new FixedGain(level.RightGainQ16_16).DecibelsText()} dB, output closed");
             this._link.Send(new ControlMessage.VolumeApplied

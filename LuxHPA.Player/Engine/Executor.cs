@@ -431,6 +431,11 @@ internal readonly struct Parked(Executor executor) : IDisposable
     public ExecutionSnapshot ExecutionSnapshot() => executor.Renderer.ExecutionSnapshot();
 
     /// <summary>
+    /// As <see cref="Renderer.TakeBackBatch"/>
+    /// </summary>
+    public void TakeBackBatch() => executor.Renderer.TakeBackBatch();
+
+    /// <summary>
     /// Disposes the renderer, as the end of its scope
     /// </summary>
     public void Dispose() => executor.Renderer.Dispose();

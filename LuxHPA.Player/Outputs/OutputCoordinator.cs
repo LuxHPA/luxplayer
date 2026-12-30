@@ -172,6 +172,11 @@ internal sealed class OutputCoordinator : IEndpointPowerPort
     /// </summary>
     private MonotonicTime? _reopenAt;
 
+    /// <summary>
+    /// Whether the executor starts only once the volume is written on the output about to open
+    /// </summary>
+    private bool _awaitsVolume;
+
     #endregion
 
     #region Constructor
@@ -336,6 +341,21 @@ internal sealed class OutputCoordinator : IEndpointPowerPort
     }
 
     /// <summary>
+    /// Holds the start of the parked executor on the output about to open until <see cref="VolumeWritten"/>, and takes
+    /// back the batch the last output left unplayed, which carries the gain of its volume
+    /// </summary>
+    public void AwaitVolume()
+    {
+        this._parked?.TakeBackBatch();
+        this._awaitsVolume = true;
+    }
+
+    /// <summary>
+    /// Lets the executor start: the open output has its volume
+    /// </summary>
+    public void VolumeWritten() => this._awaitsVolume = false;
+
+    /// <summary>
     /// One turn of the output: reads one event from the owner, serves the parked
     /// executor and moves pending power requests, format changes and reopenings forward
     /// </summary>
@@ -403,7 +423,8 @@ internal sealed class OutputCoordinator : IEndpointPowerPort
             this._reopenAt = now.CheckedAdd(ReopenInterval);
         }
         if (this._power is null && this._change is null && !this._orphaned && this._lost is null && this._opening is null && this._nativeOpen
-            && !model.OutputAdmissionClosed && this._starting is null && this._parked is { } ready)
+            && !model.OutputAdmissionClosed && !this._awaitsVolume
+            && this._starting is null && this._parked is { } ready)
         {
             if (ready.Start(owner, out Running running) is { } refused)
                 return CoordinatorError.FromEndpoint(EndpointError.FromControl(refused));
@@ -929,6 +950,11 @@ internal sealed class OutputCoordinator : IEndpointPowerPort
     /// Whether the output vanished at any point, even if it was reopened since
     /// </summary>
     public bool OutputWasLost { get; private set; }
+
+    /// <summary>
+    /// Whether the open output waits for its volume to start
+    /// </summary>
+    public bool VolumeDue => this._awaitsVolume && this._nativeOpen;
 
     #endregion
 

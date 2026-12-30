@@ -557,9 +557,20 @@ internal static class Endpoints
     }
 
     /// <summary>
-    /// Whether an open of <paramref name="config"/> now reaches another device than <paramref name="id"/>: Core Audio
-    /// and WASAPI open the default of the system when no device is named. A shared read, which leaves the rate and the
-    /// format of the device as they are, tells its id; a default that takes no shared stream counts as moved
+    /// Whether <paramref name="config"/> names no device and opens the default of the system: Core Audio and WASAPI
+    /// </summary>
+    /// <param name="config">The configuration</param>
+    /// <returns>Whether the device is the default of the system</returns>
+    public static bool FollowsDefault(AppConfig config)
+    {
+        return (config.Output == OutputTarget.CoreAudio || config.Output == OutputTarget.Wasapi)
+               && OutputConfig(config).Device is null;
+    }
+
+    /// <summary>
+    /// Whether an open of <paramref name="config"/> now reaches another device than <paramref name="id"/>. A shared
+    /// read, which leaves the rate and the format of the device as they are, tells the id of the default; a default
+    /// that takes no shared stream counts as moved
     /// </summary>
     /// <param name="config">The configuration</param>
     /// <param name="id">The id the last read of the default found</param>
@@ -568,12 +579,9 @@ internal static class Endpoints
     {
         OutputConfig device;
 
-        if (config.Output != OutputTarget.CoreAudio && config.Output != OutputTarget.Wasapi)
+        if (!FollowsDefault(config))
             return false;
-        device = OutputConfig(config);
-        if (device.Device is not null)
-            return false;
-        device = device with { Access = Access.Shared, PcmFormat = null, DsdFormat = null };
+        device = OutputConfig(config) with { Access = Access.Shared, PcmFormat = null, DsdFormat = null };
         return new NativeDevice(device).Query(out DeviceQuery? found) is not null || found!.Id != id;
     }
 

@@ -89,15 +89,34 @@ internal sealed class Declared
 /// </summary>
 internal sealed class Gains
 {
+    #region Public methods
+
+    /// <summary>
+    /// Takes the gains of the two channels
+    /// </summary>
+    /// <param name="left">The left gain in 16.16</param>
+    /// <param name="right">The right gain in 16.16</param>
+    public void Set(int left, int right)
+    {
+        this.Left = left;
+        this.Right = right;
+    }
+
+    #endregion
+
+    #region Properties
+
     /// <summary>
     /// Left gain in 16.16
     /// </summary>
-    public int Left { get; set; }
+    public int Left { get; private set; }
 
     /// <summary>
     /// Right gain in 16.16
     /// </summary>
-    public int Right { get; set; }
+    public int Right { get; private set; }
+
+    #endregion
 }
 
 /// <summary>
@@ -397,8 +416,7 @@ internal sealed class Client
             return;
         this._deviceRange = new DeviceRange(level.MinimumCentiDb, level.MaximumCentiDb);
         SendDeviceVolume(link, level);
-        this.Gains.Left = level.LeftGain;
-        this.Gains.Right = level.RightGain;
+        this.Gains.Set(level.LeftGain, level.RightGain);
         declared.VolumeReported = true;
     }
 

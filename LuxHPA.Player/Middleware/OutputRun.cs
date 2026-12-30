@@ -130,7 +130,7 @@ internal sealed class OutputRun
                 throw ClientException.Prepare("the device of the output is missing");
             }
             if (failure is null)
-                declared.Query = query;
+                this.KeepRead(query!);
         }
         try
         {
@@ -266,6 +266,7 @@ internal sealed class OutputRun
             }
             Wakeup.Wait(Client.IoWait);
         }
+        this._coordinator.VolumeWritten();
     }
 
     /// <summary>
@@ -503,8 +504,29 @@ internal sealed class OutputRun
     }
 
     /// <summary>
+    /// Keeps what a read of the device found. A default of the system that is another device than the last read found
+    /// starts at volume 0, which stays until the server sends a volume; a fixed volume and the volume of an embedding
+    /// application stay as they are
+    /// </summary>
+    /// <param name="query">What the read found</param>
+    /// <returns>Whether the volume went to 0</returns>
+    private bool KeepRead(DeviceQuery query)
+    {
+        Declared declared = this._client.Declared!;
+        bool silenced = this.StartsDefaultSilent && query.Id != declared.Query?.Id;
+
+        declared.Query = query;
+        if (!silenced)
+            return false;
+        this._client.Gains.Set(0, 0);
+        this.Silenced?.Invoke();
+        return true;
+    }
+
+    /// <summary>
     /// Reads the default device of the system again when it moved since the last read, and declares it, so that the
-    /// server knows the device before it opens. A default that does not read is left to the open, which reports it
+    /// server knows the device before it opens; one that is another device plays only once its volume 0 is written. A
+    /// default that does not read is left to the open, which reports it
     /// </summary>
     private void FollowDefault()
     {
@@ -514,7 +536,8 @@ internal sealed class OutputRun
             || Endpoints.QueryDevice(this._config, out DeviceQuery? query) is not null
             || Selection.Create(this._config, null, query, out Selection selection) is not null)
             return;
-        declared.Query = query;
+        if (this.KeepRead(query!))
+            this._coordinator.AwaitVolume();
         this._coordinator.Selection = selection;
         this.DeclareRead(selection, null, query);
     }
@@ -703,8 +726,7 @@ internal sealed class OutputRun
         {
             if (this._link.VolumeReturns)
                 Client.SendDeviceVolume(this._link, followed);
-            this._client.Gains.Left = followed.LeftGain;
-            this._client.Gains.Right = followed.RightGain;
+            this._client.Gains.Set(followed.LeftGain, followed.RightGain);
         }
         this.ApplyVolume(ClientException.Prepare);
         if (this._coordinator.Opened is not { } openedEndpoint || this._owner.Context.Binding is not { } openedContext)
@@ -1083,7 +1105,13 @@ internal sealed class OutputRun
         MonotonicTime now = this._client.Clock.Now();
 
         if (this._coordinator.ReopenDue(this._model, now))
+        {
             this.FollowDefault();
+            // The device that left took no volume: the one that opens gets it before it plays
+            if (this.StartsDefaultSilent && this._config.Volume == VolumeMode.Hardware
+                && this._model.OutputExecution?.HardwareLevel is null)
+                this._coordinator.AwaitVolume();
+        }
         if (this._coordinator.Service(this._model, this._owner, now) is { } serviceError)
             return serviceError.ToString();
         return this._model.Drive(now, this._owner, this._coordinator)?.ToString();
@@ -1226,6 +1254,24 @@ internal sealed class OutputRun
     /// The output coordinator
     /// </summary>
     public OutputCoordinator Coordinator { get { return this._coordinator; } }
+
+    /// <summary>
+    /// Whether another default of the system starts at volume 0: the volume is neither fixed nor of an embedding
+    /// application
+    /// </summary>
+    private bool StartsDefaultSilent
+    {
+        get
+        {
+            return Endpoints.FollowsDefault(this._config) && this._config.Volume != VolumeMode.Fixed
+                   && this._config.EmbedderVolume is null;
+        }
+    }
+
+    /// <summary>
+    /// What the epoch playing does when its output moves to another device, which starts at volume 0
+    /// </summary>
+    public Action? Silenced { private get; set; }
 
     /// <summary>
     /// The engine of the output

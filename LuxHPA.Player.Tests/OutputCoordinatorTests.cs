@@ -82,6 +82,34 @@ public sealed class OutputCoordinatorTests
     }
 
     /// <summary>
+    /// A lost output that waits for its volume reopens, and plays only once the volume is written
+    /// </summary>
+    [Fact]
+    public void ReopenedOutputPlaysOnceItsVolumeIsWritten()
+    {
+        WithHarness(false, harness =>
+        {
+            ulong now = Open(harness, Millisecond);
+
+            harness.Device.Last!.LostStatus = OutputStatus.Lost;
+            now = TurnUntil(harness, now, () => harness.Coordinator.OutputLost);
+            harness.Coordinator.AwaitVolume();
+            now = TurnUntil(harness, now, () => harness.Coordinator.VolumeDue);
+            for (int turn = 0; turn < 8; turn++)
+            {
+                now += Millisecond;
+                Turn(harness, now);
+            }
+            Assert.Equal(2, harness.Device.Opens);
+            Assert.Equal(0UL, harness.Device.Last!.Turns);
+
+            harness.Coordinator.VolumeWritten();
+            now = TurnUntil(harness, now + Millisecond, () => harness.Device.Last!.Turns != 0);
+            Shutdown(harness, now);
+        });
+    }
+
+    /// <summary>
     /// An output that does not open is retried with the same binding after the reopen interval, and not before
     /// </summary>
     [Fact]

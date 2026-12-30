@@ -424,8 +424,7 @@ internal sealed class Link : IDisposable
         {
             if (this.VolumeReturns)
                 Client.SendDeviceVolume(this, followed);
-            this._client.Gains.Left = followed.LeftGain;
-            this._client.Gains.Right = followed.RightGain;
+            this._client.Gains.Set(followed.LeftGain, followed.RightGain);
         }
         if (this.VolumeReturns && config.ReportedVolume() is { } reported)
             Client.SendDeviceVolume(this, reported);

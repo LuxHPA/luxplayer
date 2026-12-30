@@ -362,6 +362,16 @@ internal sealed partial class Renderer : IDisposable
     }
 
     /// <summary>
+    /// Takes back what is left of the active batch: the next prepare reads its content again, under the controls in
+    /// force then
+    /// </summary>
+    public void TakeBackBatch()
+    {
+        this._active = null;
+        this._activeDsd = null;
+    }
+
+    /// <summary>
     /// Checks the whole request, then applies the playback and the endpoint
     /// invalidation
     /// </summary>
@@ -599,10 +609,7 @@ internal sealed partial class Renderer : IDisposable
             && (!this._timeline.Tracks[pending.Index].Live || this._timeline.Tracks[pending.Index].Handle != pending
                 || this.InvalidHandle(pending));
         if (this.ActiveInvalid())
-        {
-            this._active = null;
-            this._activeDsd = null;
-        }
+            this.TakeBackBatch();
         if (pendingInvalid)
             this._pendingBoundary = null;
         while (true)
