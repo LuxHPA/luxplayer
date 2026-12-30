@@ -557,6 +557,27 @@ internal static class Endpoints
     }
 
     /// <summary>
+    /// Whether an open of <paramref name="config"/> now reaches another device than <paramref name="id"/>: Core Audio
+    /// and WASAPI open the default of the system when no device is named. A shared read, which leaves the rate and the
+    /// format of the device as they are, tells its id; a default that takes no shared stream counts as moved
+    /// </summary>
+    /// <param name="config">The configuration</param>
+    /// <param name="id">The id the last read of the default found</param>
+    /// <returns>Whether the default is to be read again</returns>
+    public static bool DefaultMoved(AppConfig config, string? id)
+    {
+        OutputConfig device;
+
+        if (config.Output != OutputTarget.CoreAudio && config.Output != OutputTarget.Wasapi)
+            return false;
+        device = OutputConfig(config);
+        if (device.Device is not null)
+            return false;
+        device = device with { Access = Access.Shared, PcmFormat = null, DsdFormat = null };
+        return new NativeDevice(device).Query(out DeviceQuery? found) is not null || found!.Id != id;
+    }
+
+    /// <summary>
     /// <paramref name="read"/> as <paramref name="config"/> takes it: on Android without the PCM rates above the
     /// maximum rate, with the PCM supports left without a rate dropped; with ALSA and native DSD, the DSD storage of
     /// <paramref name="config"/> becomes the one of the native word the read declares

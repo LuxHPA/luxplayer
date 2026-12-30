@@ -68,8 +68,8 @@ internal sealed class OutputRun
     /// <summary>The producer of the output pool, set by <see cref="Run"/></summary>
     private PoolProducer _producer = null!;
 
-    /// <summary>The selection the output took, kept for the next run while the output stays well</summary>
-    private Selection _kept = null!;
+    /// <summary>The format of the epoch, set when it opens</summary>
+    private CanonicalAudioFormat _format;
 
     /// <summary>The processing of the epoch the open output played last</summary>
     private ulong? _processing;
@@ -143,7 +143,6 @@ internal sealed class OutputRun
             }
             else
             {
-                this._kept = selection;
                 this._coordinator = new OutputCoordinator(ports, parked, selection, binding);
                 end = this.Close(this.PlayEpochs(prepare));
             }
@@ -174,8 +173,9 @@ internal sealed class OutputRun
 
     /// <summary>
     /// Opens the output the engine has closed, by the engine's path for playback after an idle close: the open
-    /// applies a Hold, so nothing plays until a control resumes it. An output that does not open is retried every
-    /// 5 s, and the last cause goes in the error if it is still closed after the output timeout
+    /// applies a Hold, so nothing plays until a control resumes it. A default device the system moved is declared
+    /// before the open, which fails at once when that device does not offer the format. An output that does not open is
+    /// retried every 5 s, and the last cause goes in the error if it is still closed after the output timeout
     /// </summary>
     /// <param name="fail">Builds the exception thrown for an error text</param>
     public void OpenOutput(Func<string, ClientException> fail)
@@ -204,6 +204,8 @@ internal sealed class OutputRun
             {
                 if (!controller.OutputRequiresOpen)
                     return;
+                this.FollowDefault();
+                this.OfferedBinding(fail);
                 if (controller.QueueOffHoldTracked() is { } rejected)
                     throw fail(rejected.ToString());
                 queued = true;
@@ -468,8 +470,8 @@ internal sealed class OutputRun
     }
 
     /// <summary>
-    /// Declares the formats a new read found, and the device as it found it, when they replace what was declared;
-    /// and the DSD output of the start options, when the read resolved another word
+    /// Declares the formats a new read found, when they replace what was declared, and the device as it found it, when
+    /// its formats or its id changed; and the DSD output of the start options, when the read resolved another word
     /// </summary>
     /// <param name="selection">The selection of the read</param>
     /// <param name="failure">How the device read failed, if it did</param>
@@ -482,22 +484,50 @@ internal sealed class OutputRun
         {
             Options = declared.Info.Options! with { Dsd = Info.Options(this._config).Dsd },
         };
+        DeviceInfo device = Info.Device(this._config, failure, query);
+        bool changed = Client.Capabilities(this._config, selection, out Capabilities accepted) is null
+                       && accepted != declared.Capabilities;
 
-        if (Client.Capabilities(this._config, selection, out Capabilities accepted) is null
-            && accepted != declared.Capabilities)
+        if (changed)
         {
             declared.Capabilities = accepted;
             this._link.Send(new ControlMessage.CapabilitiesChanged { Session = session, Capabilities = accepted });
-            // The device as that read found it, with the buffer of the last open
-            info = info with
-            {
-                Device = Info.Device(this._config, failure, query) with { Applied = declared.Info.Device!.Applied },
-            };
         }
+        // The device as that read found it, with the buffer of the last open
+        if (changed || device.Id != declared.Info.Device!.Id)
+            info = info with { Device = device with { Applied = declared.Info.Device!.Applied } };
         if (info == declared.Info)
             return;
         declared.Info = info;
         this._link.Send(new ControlMessage.PlayerInfoChanged { Session = session, Info = info });
+    }
+
+    /// <summary>
+    /// Reads the default device of the system again when it moved since the last read, and declares it, so that the
+    /// server knows the device before it opens. A default that does not read is left to the open, which reports it
+    /// </summary>
+    private void FollowDefault()
+    {
+        Declared declared = this._client.Declared!;
+
+        if (!Endpoints.DefaultMoved(this._config, declared.Query?.Id)
+            || Endpoints.QueryDevice(this._config, out DeviceQuery? query) is not null
+            || Selection.Create(this._config, null, query, out Selection selection) is not null)
+            return;
+        declared.Query = query;
+        this._coordinator.Selection = selection;
+        this.DeclareRead(selection, null, query);
+    }
+
+    /// <summary>
+    /// The binding the output plays the format of the epoch in, as the last read found it
+    /// </summary>
+    /// <param name="fail">Builds the exception thrown when the output does not offer the format</param>
+    /// <returns>The binding</returns>
+    private OutputBinding OfferedBinding(Func<string, ClientException> fail)
+    {
+        return this._coordinator.Selection.BindingFor(this._format, new EndpointEpoch(2))
+               ?? throw fail("the output does not offer this format now");
     }
 
     /// <summary>
@@ -599,7 +629,7 @@ internal sealed class OutputRun
                 return new Closing(null, null, null, betweenError, null);
             }
             if (AudioStreams.CanonicalFormat(following.Format, out CanonicalAudioFormat nextFormat) is not null
-                || this._kept.BindingFor(nextFormat, new EndpointEpoch(2)) is null)
+                || this._coordinator.Selection.BindingFor(nextFormat, new EndpointEpoch(2)) is null)
                 return new Closing(null, null, null, null, following);
             prepare = following;
         }
@@ -618,6 +648,7 @@ internal sealed class OutputRun
     {
         SessionId session = this._link.Session;
         Declared declared = this._client.Declared!;
+        OutputBinding binding;
         TimeSpan? changeDelay;
         WireLayout wire;
         OpenedEndpoint opened;
@@ -628,13 +659,14 @@ internal sealed class OutputRun
 
         if (AudioStreams.CanonicalFormat(prepare.Format, out CanonicalAudioFormat canonical) is { } canonicalError)
             throw ClientException.Prepare(canonicalError.ToString());
+        this._format = canonical;
         // This epoch's read can miss a format announced at startup
-        if (this._kept.BindingFor(canonical, new EndpointEpoch(2)) is not { } binding)
-            throw ClientException.Prepare("the output does not offer this format now");
+        binding = this.OfferedBinding(ClientException.Prepare);
         // An open output plays the next epoch as it is, unless its format, conversion or profile changes: then it
         // reopens
         if (this._owner.Context.Binding is { } open
-            && (this._kept.BindingFor(canonical, open.Endpoint) != open || this._processing != prepare.Processing.Value)
+            && (this._coordinator.Selection.BindingFor(canonical, open.Endpoint) != open
+                || this._processing != prepare.Processing.Value)
             && this.CloseOutput(Client.After(Client.OutputTimeout)) is { } closeError)
             throw ClientException.Prepare(closeError);
         changeDelay = this.ChangeDelay(binding);
@@ -918,7 +950,7 @@ internal sealed class OutputRun
         (returned ?? this._coordinator.IntoParked())?.Dispose();
         // An output that failed or vanished is read again at the next epoch
         if (terminal is null && failureText is null && !lost)
-            this._client.Declared!.Selection = this._kept;
+            this._client.Declared!.Selection = this._coordinator.Selection;
         if (closing.Epoch is not { } closed || stoppedPosition is not { } stopped)
         {
             if (failureText is not null)
@@ -1042,13 +1074,16 @@ internal sealed class OutputRun
     }
 
     /// <summary>
-    /// One control turn of the output
+    /// One control turn of the output. A lost output that follows the default of the system reopens on the device the
+    /// default names by then, declared first
     /// </summary>
     /// <returns>The text of the error, null when the turn succeeded</returns>
     private string? Drive()
     {
         MonotonicTime now = this._client.Clock.Now();
 
+        if (this._coordinator.ReopenDue(this._model, now))
+            this.FollowDefault();
         if (this._coordinator.Service(this._model, this._owner, now) is { } serviceError)
             return serviceError.ToString();
         return this._model.Drive(now, this._owner, this._coordinator)?.ToString();

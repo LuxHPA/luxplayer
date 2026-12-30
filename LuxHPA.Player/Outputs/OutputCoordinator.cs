@@ -75,11 +75,6 @@ internal sealed class OutputCoordinator : IEndpointPowerPort
     private readonly EndpointPorts _ports;
 
     /// <summary>
-    /// The formats the output accepts, which map a stream format to the binding to open
-    /// </summary>
-    private readonly Selection _selection;
-
-    /// <summary>
     /// The binding an open takes with no stream format and no earlier open
     /// </summary>
     private readonly PcmBinding _defaultBinding;
@@ -194,7 +189,7 @@ internal sealed class OutputCoordinator : IEndpointPowerPort
     {
         this._ports = ports;
         this._parked = parked;
-        this._selection = selection;
+        this.Selection = selection;
         this._defaultBinding = defaultBinding;
     }
 
@@ -327,6 +322,20 @@ internal sealed class OutputCoordinator : IEndpointPowerPort
     public Parked? IntoParked() => this.Stopped ? this._parked : null;
 
     /// <summary>
+    /// Whether the turn at <paramref name="now"/> reopens the lost output
+    /// </summary>
+    /// <param name="model">The engine</param>
+    /// <param name="now">The time of the turn</param>
+    /// <returns>True when the output is lost, closed and due</returns>
+    public bool ReopenDue(RawPlayback model, MonotonicTime now)
+    {
+        return this._lost is not null && (this._reopenAt is not { } at || at <= now) && this._power is null
+               && this._change is null && this._opening is null && !this._nativeOpen && this._closeDone
+               && this._parked is not null && (this._parkedReceivedAt is not { } receivedAt || receivedAt < now)
+               && !model.OutputAdmissionClosed;
+    }
+
+    /// <summary>
     /// One turn of the output: reads one event from the owner, serves the parked
     /// executor and moves pending power requests, format changes and reopenings forward
     /// </summary>
@@ -376,7 +385,7 @@ internal sealed class OutputCoordinator : IEndpointPowerPort
         else if (this._change is { } moving && this._opening is null && owner.InFlight is null && owner.Pending is null
                  && owner.Requested == moving.Target)
         {
-            if (this._selection.BindingFor(moving.Need.Required, moving.Target.Endpoint) is { } binding)
+            if (this.Selection.BindingFor(moving.Need.Required, moving.Target.Endpoint) is { } binding)
             {
                 if (this._ports.TrySend(EndpointCommand.Open(binding)))
                     this._opening = Opening.ForChange(moving, binding);
@@ -388,10 +397,7 @@ internal sealed class OutputCoordinator : IEndpointPowerPort
             }
         }
         // A lost output is reopened once the parked executor is due, at most every reopen interval
-        if (this._lost is { } retry && (this._reopenAt is not { } at || at <= now) && this._power is null && this._change is null
-            && this._opening is null && !this._nativeOpen && this._closeDone
-            && this._parked is not null && (this._parkedReceivedAt is not { } receivedAt || receivedAt < now)
-            && !model.OutputAdmissionClosed && this._ports.TrySend(EndpointCommand.Open(retry)))
+        if (this.ReopenDue(model, now) && this._ports.TrySend(EndpointCommand.Open(this._lost!.Value)))
         {
             this._opening = Opening.Reopen;
             this._reopenAt = now.CheckedAdd(ReopenInterval);
@@ -805,7 +811,7 @@ internal sealed class OutputCoordinator : IEndpointPowerPort
             return null;
         if (idle.FrontAvailability().AsValid?.Front is { } front)
         {
-            if (this._selection.BindingFor(front.Descriptor.Format, request.Target.Endpoint) is not { } selected)
+            if (this.Selection.BindingFor(front.Descriptor.Format, request.Target.Endpoint) is not { } selected)
             {
                 if (idle.RejectSelected(owner, request, out EndpointOpenFailed receipt) is { } rejectError)
                     return CoordinatorError.FromEndpoint(EndpointError.FromControl(rejectError));
@@ -903,6 +909,11 @@ internal sealed class OutputCoordinator : IEndpointPowerPort
     /// With stdout, the position after the latest batch written in full
     /// </summary>
     public PositionSample? WrittenPosition { get; private set; }
+
+    /// <summary>
+    /// The formats the output accepts, which map a stream format to the binding to open
+    /// </summary>
+    public Selection Selection { get; set; }
 
     /// <summary>
     /// What the output opened, while it stays open
