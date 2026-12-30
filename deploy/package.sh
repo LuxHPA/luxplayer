@@ -13,7 +13,8 @@
 #     service/          the service files of the system; Windows has none.
 #
 # A platform builds on a host of that platform; deploy/output-library.sh says where the output library builds. Linux
-# builds in the Debian bullseye container of deploy/linux/Dockerfile, so the library asks for the glibc of bullseye.
+# builds in the dotnet-rust stage of packaging/linux/Dockerfile of luxdesign, so the library asks for the glibc of
+# bullseye.
 #
 # Usage: deploy/package.sh <sources> <work> <release> <version> <rid>...
 #   sources  the folder with the clones of luxplayer, luxoutput, luxprotocol and luxdesign side by side
