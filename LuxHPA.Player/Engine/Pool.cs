@@ -740,7 +740,8 @@ internal enum HandleError
 /// <summary>
 /// Receiver end of the pool: takes published records in order, holds their slots,
 /// records consumption and returns the slots. Playback position lives in the timeline built on
-/// top of it. Each operation touches one record, slot or segment, without table scans.
+/// top of it. Each operation touches one record, slot or segment; <see cref="UnreceivedPromise"/>
+/// reads every segment.
 /// </summary>
 internal sealed class PoolReceiver
 {

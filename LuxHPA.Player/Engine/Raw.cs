@@ -33,7 +33,7 @@ internal enum RawErrorKind
     /// </summary>
     Publish,
     /// <summary>
-    /// The controller already holds a segment, a source or a barrier
+    /// The controller already holds a segment or a barrier
     /// </summary>
     Busy,
     /// <summary>

@@ -26,7 +26,8 @@ public sealed class WasapiSettings
     public DsdFormat Dop { get; internal set; } = DsdFormat.DopS32LeftLe;
 
     /// <summary>
-    /// Latency in ms on top of one device period; 0 asks one more device period
+    /// Latency in ms on top of one device period; 0, while the server sets no device buffer, asks one more device
+    /// period
     /// </summary>
     public ulong LatencyMs { get; internal set; }
 }
