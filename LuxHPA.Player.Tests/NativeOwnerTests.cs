@@ -321,6 +321,46 @@ public sealed class NativeOwnerTests
     }
 
     /// <summary>
+    /// Before a change of format the output closes once the device has played what the ring held, with no underrun
+    /// counted meanwhile, or reopens after 2 s
+    /// </summary>
+    /// <param name="plays">Whether the device plays the ring</param>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AFormatChangeOnAlsaWaitsForTheRingToPlay(bool plays)
+    {
+        WithStream(false, (owner, ports, device, control, parked, source) =>
+        {
+            AssertOpened(OpenedEvent(owner, ports));
+            Assert.True(ports.TrySend(EndpointCommand.Start(Start(control, parked))));
+            FakeOutput output = device.Last!;
+            source.Next(44_100);
+            for (int index = 0; index < 16 && output.Written < 4; index++)
+                Step(owner);
+            Assert.Equal(4UL, output.Written);
+            Assert.True(output.Playing);
+            for (int index = 0; index < 4; index++)
+                Step(owner);
+            Assert.False(output.Playing);
+            Assert.False(output.Disposed);
+
+            if (plays)
+                output.Play(FakeOutput.BufferFrames);
+            Assert.Null(owner.Step(new MonotonicTime(plays ? 0UL : 2_000_000_000UL), out _));
+            EndpointEvent? change = null;
+            for (int index = 0; index < 4 && change is null; index++)
+            {
+                Step(owner);
+                change = ports.Poll();
+            }
+            Assert.Equal(EndpointEventKind.Parked, change?.Kind);
+            Assert.True(output.Disposed);
+            Assert.Equal(!plays, change!.Value.Failure is { Reopens: true });
+        }, 4);
+    }
+
+    /// <summary>
     /// The playing stream changes when the output opens, closes or counts new underruns, and only then
     /// </summary>
     [Fact]
@@ -403,8 +443,8 @@ public sealed class NativeOwnerTests
         bool refuses, StreamFixture test, int frames, bool finish = false, OutputTarget backend = OutputTarget.Alsa)
     {
         Assert.Null(new PoolLayout(
-            new SlotCount(2), new StorageBytes(32), new SegmentCount(1), new RecordCount(1), new RecordCount(4),
-            new FactCount(1), new FactCount(1)).Validate(out ValidatedPoolLayout validated));
+            new SlotCount(2), new StorageBytes(32), new SegmentCount(2), new RecordCount(2), new RecordCount(8),
+            new FactCount(2), new FactCount(2)).Validate(out ValidatedPoolLayout validated));
         PoolParts parts = new PoolStorage(validated).Split();
         Assert.Null(RenderStorage.Create(
             validated, new RenderLimits(new PcmFrames(1), new RecordCount(2), new DsdBits(32)), out RenderStorage? renderStorage));
@@ -443,7 +483,7 @@ public sealed class NativeOwnerTests
         NativeOwner owner = new NativeOwner(
             device, new NativeRequests((uint)PcmFormat.S32Le, DsdFormat.DopS32LeftLe, Access.Shared, VolumeMode.Software, backend),
             new NativeLimits(8, TimeSpan.FromMilliseconds(1), TimeSpan.FromSeconds(2)), () => { }, out EndpointPorts? ports);
-        test(owner, ports, device, control, parked, new Source(producer, renderStorage));
+        test(owner, ports, device, control, parked, new Source(ledger, producer, renderStorage));
         if (!finish)
             Assert.Null(producer.Finish(ProductionOutcome.Complete));
         // The renderer is dropped with the fixture, wherever its executor ended up
@@ -650,7 +690,11 @@ public sealed class NativeOwnerTests
         }
 
         /// <inheritdoc/>
-        public OutputFailure? SetPlaying(bool playing) => null;
+        public OutputFailure? SetPlaying(bool playing)
+        {
+            this.Playing = playing;
+            return null;
+        }
 
         /// <inheritdoc/>
         public OutputFailure? SetVolume(int leftGain, int rightGain, out HardwareLevel level)
@@ -693,6 +737,11 @@ public sealed class NativeOwnerTests
         /// Turns of the ring the owner opened
         /// </summary>
         public ulong Turns { get; private set; }
+
+        /// <summary>
+        /// Whether the owner last said that the player plays
+        /// </summary>
+        public bool Playing { get; private set; }
 
         /// <summary>
         /// Underruns the status reports
@@ -815,9 +864,10 @@ public sealed class NativeOwnerTests
     /// <summary>
     /// The producer of the stream the renderer plays, and the storage that counts its gaps
     /// </summary>
+    /// <param name="Ledger">The ledger that admits the segments of the pool</param>
     /// <param name="Producer">The producer of the pool</param>
     /// <param name="Storage">The storage of the renderer</param>
-    private sealed record Source(PoolProducer Producer, RenderStorage Storage)
+    private sealed record Source(AdmissionLedger Ledger, PoolProducer Producer, RenderStorage Storage)
     {
         /// <summary>
         /// Publishes <paramref name="frames"/> more frames of content in a slot the renderer gave back
@@ -837,6 +887,21 @@ public sealed class NativeOwnerTests
                 content[index] = new CanonicalPcmFrame(0x0506_0708 + index, -0x5566_7788 - index);
             Assert.True(lease.TryWriteFrames(new PcmFrames(0), content));
             Assert.Null(lease.Publish(new PcmFrames((ulong)frames)));
+        }
+
+        /// <summary>
+        /// Finishes the segment and begins one at <paramref name="rate"/>, with a frame of content
+        /// </summary>
+        public void Next(uint rate)
+        {
+            Assert.Null(this.Producer.Finish(ProductionOutcome.Complete));
+            Assert.Null(SampleRate.Create(rate, out SampleRate next));
+            Assert.Null(ValidBits.Create(32, out ValidBits bits));
+            Assert.Null(this.Ledger.TryAdmit(
+                new SegmentDescriptor(new SegmentId(2), new PlaybackEpoch(1), new CanonicalPcmFormat(next, bits)),
+                out AdmissionTicket? ticket));
+            Assert.Null(this.Producer.Begin(ticket));
+            this.Publish(1);
         }
     }
 

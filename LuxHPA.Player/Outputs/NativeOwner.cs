@@ -55,7 +55,7 @@ internal readonly record struct NativeRequests(uint Pcm, DsdFormat Dsd, Access A
 /// </summary>
 /// <param name="MaximumFrames">Most frames packed and written in one batch</param>
 /// <param name="OwnerPoll">Wait after a turn that did no work</param>
-/// <param name="DrainTimeout">Longest drain before a format change, on OSS, WASAPI and ASIO</param>
+/// <param name="DrainTimeout">Longest drain before a format change, on every backend but Core Audio</param>
 internal readonly record struct NativeLimits(uint MaximumFrames, TimeSpan OwnerPoll, TimeSpan DrainTimeout)
 {
     /// <summary>
@@ -278,11 +278,10 @@ internal sealed class NativeStream
             return EndpointError.FromNative(this.Output.Lost() ?? new OutputFailure(state.Lost, "the output is lost"));
         if (this._draining is { } format)
         {
-            // OSS, Android, WASAPI and ASIO bound the drain; ALSA closes at once and Core Audio
-            // waits for the device, failing only when it cannot tell when the frames play. OSS and
-            // Android check the bound first, WASAPI and ASIO after a last look at the device.
-            bool expired = (this._backend == OutputTarget.Oss || this._backend == OutputTarget.Android
-                           || this._backend == OutputTarget.Wasapi || this._backend == OutputTarget.Asio)
+            // Core Audio waits for the device, failing only when it cannot tell when the frames
+            // play; the others bound the drain. OSS and Android check the bound first, ALSA, WASAPI
+            // and ASIO after a last look at the device.
+            bool expired = this._backend != OutputTarget.CoreAudio
                           && (now.CheckedDurationSince(this._drainingSince) is not { } waited
                               || waited >= (ulong)this._limits.DrainTimeout.Ticks * 100);
             if (expired && (this._backend == OutputTarget.Oss || this._backend == OutputTarget.Android))
@@ -332,6 +331,7 @@ internal sealed class NativeStream
                     if (required is not null)
                     {
                         this._draining = required;
+                        this.Drained = true;
                         this._drainingSince = now;
                     }
                     return null;
@@ -436,8 +436,8 @@ internal sealed class NativeStream
     public bool? Playing { get; set; }
 
     /// <summary>
-    /// The renderer played out the end of its stream: the silence that follows until the
-    /// epoch ends is no underrun
+    /// The renderer played out the end of its stream, or of the format of the output: the silence that follows until the
+    /// epoch ends or the output closes is no underrun
     /// </summary>
     public bool Drained { get; private set; }
 
