@@ -11,18 +11,28 @@ namespace LuxHPA.Player.Configuration;
 /// <summary>
 /// The volume of an embedding application, which owns it: the player applies the gain the application sets,
 /// in its volume mode, as soon as it can, and keeps it whatever volume the music server asks for. Until the
-/// application sets one, the player stays at the minimum. Gains are 16.16 fixed point, where <c>0x10000</c> is
-/// unity and zero mutes.
+/// application sets one, the player stays at the minimum. Gains are 16.16 fixed point, where
+/// <see cref="ProtocolLimits.UnityGainQ16_16"/> is unity and zero mutes.
 /// </summary>
 /// <remarks>While the player follows the music server (<see cref="AppConfig.FollowsMusicServer"/>) the volume goes
 /// both ways. The neutral volume the application reports reaches the music server as the volume of the player,
 /// again at every connection: the LuxDSP server converts it to the curve of the music server. The volume the music
 /// server asks for reaches the application, with its gains and its neutral volume, unless the LuxDSP server marks it
-/// as the level reported. While the music server holds the output level fixed the player stays at unity: a gain the
-/// application sets, or a level it reports, goes neither to the samples nor to the music server, and the application
-/// goes back to unity at once.</remarks>
+/// as the level reported. While the music server holds the output level fixed the player stays at the gain the
+/// application sets inside the callback of the music server, unity when it sets none: a gain set later, or a level
+/// reported, goes neither to the samples nor to the music server, and the application goes back through the callback at
+/// once.</remarks>
 public sealed class EmbedderVolume
 {
+    #region Static fields
+
+    /// <summary>
+    /// Unity on both channels
+    /// </summary>
+    private static readonly StereoGain s_unity = new StereoGain(FixedGain.Unity.Raw, FixedGain.Unity.Raw);
+
+    #endregion
+
     #region Fields
 
     /// <summary>
@@ -62,9 +72,14 @@ public sealed class EmbedderVolume
     private bool _levelFixed;
 
     /// <summary>
-    /// The application left unity while the music server holds the output level fixed: it goes back
+    /// The application left the fixed output level of the music server: it goes back
     /// </summary>
     private bool _restore;
+
+    /// <summary>
+    /// The thread the application answers the music server on, null outside the callback
+    /// </summary>
+    private int? _answering;
 
     #endregion
 
@@ -74,7 +89,8 @@ public sealed class EmbedderVolume
     /// A volume whose application receives the left and right gain, the neutral volume, 0 to 100, and whether the
     /// music server holds the output level fixed, as the music server asks for them, in
     /// <paramref name="musicServer"/>, on a thread of the player, when the player follows the music server;
-    /// <paramref name="musicServer"/> may set the gain
+    /// <paramref name="musicServer"/> may set the gain, before it returns and on the same thread, which is the one
+    /// the player holds at a fixed output level
     /// </summary>
     /// <param name="musicServer">Receives the left and right gain, the neutral volume and whether the output level is
     /// fixed, as the music server asks for them</param>
@@ -89,23 +105,22 @@ public sealed class EmbedderVolume
     #region Public methods
 
     /// <summary>
-    /// Sets the gain of the application. While the music server holds the output level fixed the gain stays at unity,
-    /// and the application goes back to it in the callback of the music server.
+    /// Sets the gain of the application. While the music server holds the output level fixed the gain stays the one set
+    /// inside the callback of the music server, and another brings the application back through that callback.
     /// </summary>
     /// <param name="left">The left gain, 16.16 fixed point</param>
     /// <param name="right">The right gain, 16.16 fixed point</param>
     public void Set(int left, int right)
     {
+        StereoGain gain = new StereoGain(left, right);
+
         lock (this._gate)
         {
-            if (this._levelFixed && (left != FixedGain.Unity.Raw || right != FixedGain.Unity.Raw))
-            {
-                this._restore = true;
-            }
+            // A key pressed on another thread during the callback is no answer
+            if (this._levelFixed && this._answering != Environment.CurrentManagedThreadId)
+                this._restore |= gain != this._gain;
             else
-            {
-                this._gain = new StereoGain(left, right);
-            }
+                this._gain = gain;
             this._pending = true;
         }
         Wakeup.Set();
@@ -115,8 +130,8 @@ public sealed class EmbedderVolume
     /// Reports the level the application plays at as a neutral volume, 0 to <see cref="ProtocolLimits.MaxVolume"/>,
     /// where the application maps it onto its own scale; the music server takes it as the volume of the player while
     /// the player follows the music server, as a level the application chose. While the music server holds the output
-    /// level fixed the level does not reach the music server, and the application goes back to unity in the callback
-    /// of the music server.
+    /// level fixed the level does not reach the music server, and the application goes back through the callback of the
+    /// music server, unless it reports the top level at unity.
     /// </summary>
     /// <param name="volume">The neutral volume, 0 to 100</param>
     public void Report(int volume)
@@ -127,7 +142,8 @@ public sealed class EmbedderVolume
         {
             if (this._levelFixed)
             {
-                this._restore |= volume != ProtocolLimits.MaxVolume;
+                this._restore |= this._answering != Environment.CurrentManagedThreadId
+                                 && (volume != ProtocolLimits.MaxVolume || this._gain != s_unity);
                 Wakeup.Set();
                 return;
             }
@@ -159,8 +175,8 @@ public sealed class EmbedderVolume
     }
 
     /// <summary>
-    /// Brings the application back to unity, on a thread of the player, when it left unity while the music server
-    /// holds the output level fixed
+    /// Brings the application back through the callback of the music server, on a thread of the player, when it left
+    /// the output level the music server holds fixed
     /// </summary>
     internal void Restore()
     {
@@ -171,7 +187,7 @@ public sealed class EmbedderVolume
             this._restore = false;
         }
         if (back)
-            this._musicServer(FixedGain.Unity.Raw, FixedGain.Unity.Raw, ProtocolLimits.MaxVolume, true);
+            this.Ask(s_unity, ProtocolLimits.MaxVolume, true);
     }
 
     /// <summary>
@@ -204,8 +220,8 @@ public sealed class EmbedderVolume
 
     /// <summary>
     /// The <paramref name="volume"/> the music server asks for: unity when the music server holds the output level
-    /// fixed, which brings the application back to unity whatever level it reported. Otherwise the volume reaches the
-    /// application unless the LuxDSP server marks it as the level reported.
+    /// fixed, which reaches the application whatever level it reported, and which the gain it answers with replaces.
+    /// Otherwise the volume reaches the application unless the LuxDSP server marks it as the level reported.
     /// </summary>
     /// <param name="volume">The volume the music server asks for</param>
     internal void MusicServer(ControlMessage.Volume volume)
@@ -216,7 +232,7 @@ public sealed class EmbedderVolume
             this._levelFixed = volume.Fixed;
             this._restore = false;
             if (volume.Fixed)
-                this._gain = new StereoGain(FixedGain.Unity.Raw, FixedGain.Unity.Raw);
+                this._gain = s_unity;
             passes = !volume.Reported;
             // The application takes the level of the music server: no level reported stands for it
             if (passes)
@@ -226,7 +242,33 @@ public sealed class EmbedderVolume
             }
         }
         if (passes)
-            this._musicServer(volume.LeftGainQ16_16, volume.RightGainQ16_16, volume.NeutralVolume, volume.Fixed);
+            this.Ask(new StereoGain(volume.LeftGainQ16_16, volume.RightGainQ16_16), volume.NeutralVolume, volume.Fixed);
+    }
+
+    #endregion
+
+    #region Private methods
+
+    /// <summary>
+    /// Asks the application for a volume of the music server in its callback, and takes the gain it sets there as its
+    /// answer
+    /// </summary>
+    /// <param name="gain">The left and right gain</param>
+    /// <param name="volume">The neutral volume</param>
+    /// <param name="isFixed">Whether the music server holds the output level fixed</param>
+    private void Ask(StereoGain gain, int volume, bool isFixed)
+    {
+        lock (this._gate)
+            this._answering = Environment.CurrentManagedThreadId;
+        try
+        {
+            this._musicServer(gain.Left, gain.Right, volume, isFixed);
+        }
+        finally
+        {
+            lock (this._gate)
+                this._answering = null;
+        }
     }
 
     #endregion

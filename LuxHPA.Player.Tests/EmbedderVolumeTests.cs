@@ -21,6 +21,13 @@ public sealed class EmbedderVolumeCollection;
 [Collection(nameof(EmbedderVolumeCollection))]
 public sealed class EmbedderVolumeTests
 {
+    #region Constants
+
+    /// <summary>The gain of an application capped below unity</summary>
+    private const int Cap = ProtocolLimits.UnityGainQ16_16 / 100;
+
+    #endregion
+
     #region Public methods
 
     /// <summary>
@@ -85,6 +92,82 @@ public sealed class EmbedderVolumeTests
                 new MusicServerVolume(ProtocolLimits.UnityGainQ16_16, ProtocolLimits.UnityGainQ16_16, 100, true),
             ],
             received);
+    }
+
+    /// <summary>
+    /// At a fixed output level the player keeps the gain the application answers with, below unity as well, and asks
+    /// once; a key, a mute, a level reported, even the top one, each bring the application back to it, once
+    /// </summary>
+    [Fact]
+    public void AFixedLevelKeepsTheGainTheApplicationAnswersWith()
+    {
+        int asked = 0;
+        EmbedderVolume volume = null!;
+        volume = new EmbedderVolume((_, _, _, _) =>
+        {
+            asked++;
+            volume.Set(Cap, Cap);
+        });
+
+        volume.MusicServer(Volume(ProtocolLimits.UnityGainQ16_16, ProtocolLimits.MaxVolume, reported: false, isFixed: true));
+        ExpectCap(1);
+        volume.Set(Cap / 2, Cap / 2);
+        ExpectCap(2);
+        volume.Set(ProtocolLimits.UnityGainQ16_16, ProtocolLimits.UnityGainQ16_16);
+        ExpectCap(3);
+        volume.Set(0, 0);
+        ExpectCap(4);
+        volume.Report(20);
+        ExpectCap(5);
+        volume.Report(ProtocolLimits.MaxVolume);
+        ExpectCap(6);
+        volume.Set(Cap, Cap);
+        ExpectCap(6);
+
+        void ExpectCap(int times)
+        {
+            for (int turn = 0; turn < 3; turn++)
+                volume.Take();
+            Assert.Equal(new StereoGain(Cap, Cap), volume.Gain);
+            Assert.Equal(times, asked);
+            Assert.Null(volume.TakeReport());
+        }
+    }
+
+    /// <summary>
+    /// A key pressed on another thread while the application answers a fixed output level is no answer: the player
+    /// keeps the answer and brings the application back to it
+    /// </summary>
+    /// <param name="keyFirst">Whether the key comes before the answer</param>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AKeyPressedDuringTheAnswerIsNoAnswer(bool keyFirst)
+    {
+        int asked = 0;
+        EmbedderVolume volume = null!;
+        volume = new EmbedderVolume((_, _, _, _) =>
+        {
+            Thread key = new Thread(() => volume.Set(Cap * 2, Cap * 2));
+
+            asked++;
+            if (!keyFirst)
+                volume.Set(Cap, Cap);
+            if (asked == 1)
+            {
+                key.Start();
+                key.Join();
+            }
+            if (keyFirst)
+                volume.Set(Cap, Cap);
+        });
+
+        volume.MusicServer(Volume(ProtocolLimits.UnityGainQ16_16, ProtocolLimits.MaxVolume, reported: false, isFixed: true));
+        Assert.Equal(new StereoGain(Cap, Cap), volume.Gain);
+        volume.Restore();
+        volume.Restore();
+        Assert.Equal(new StereoGain(Cap, Cap), volume.Gain);
+        Assert.Equal(2, asked);
     }
 
     #endregion
