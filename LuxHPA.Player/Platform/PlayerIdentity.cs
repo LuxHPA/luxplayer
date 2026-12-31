@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Simone Filippini <info@simonefilippini.it>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-using LuxHPA.Player.Configuration;
+using LuxHPA.Protocol.Identity;
 using System.Security.Cryptography;
 
 namespace LuxHPA.Player.Platform;
@@ -93,7 +93,7 @@ public static class PlayerIdentity
             throw new PlayerException($"player id {path}: {unreadable.Message}");
         }
         string id = text.EndsWith("\r\n", StringComparison.Ordinal) ? text[..^2] : text.EndsWith('\n') ? text[..^1] : text;
-        if (!AppConfig.IsPlayerId(id))
+        if (PlayerId.Validate(id) is not null)
         {
             throw new PlayerException(
                 $"player id {path} does not hold a valid id; LMS and Roon know the player by it: restore it, or remove it " +

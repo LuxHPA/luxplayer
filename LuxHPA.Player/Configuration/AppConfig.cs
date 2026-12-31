@@ -59,14 +59,6 @@ public sealed partial class AppConfig
     internal VolumeReport? ReportedVolume() => this.FollowsMusicServer ? this.EmbedderVolume?.TakeReport() : null;
 
     /// <summary>
-    /// Whether <paramref name="id"/> is a player id: 1 to 128 ASCII letters, digits, <c>.</c>, <c>_</c> or <c>-</c>
-    /// </summary>
-    /// <param name="id">The id</param>
-    /// <returns>Whether it is valid</returns>
-    internal static bool IsPlayerId(string id) =>
-        id.Length > 0 && id.Length <= 128 && id.All(c => char.IsAsciiLetterOrDigit(c) || c == '.' || c == '_' || c == '-');
-
-    /// <summary>
     /// Checks the configuration against the platform and the combinations the settings allow, including the
     /// settings of the selected output and the output buffer
     /// </summary>
@@ -105,8 +97,8 @@ public sealed partial class AppConfig
         }
         if (this.Output == OutputTarget.Stdout && this.Volume == VolumeMode.Hardware)
             return (ConfigError.InvalidValue, "stdout supports software and fixed volume, not hardware");
-        if (this.PlayerId is not null && !IsPlayerId(this.PlayerId))
-            return (ConfigError.InvalidValue, "player ID must be 1..128 ASCII characters from [A-Za-z0-9._-]");
+        if (this.PlayerId is not null && Protocol.Identity.PlayerId.Validate(this.PlayerId) is not null)
+            return (ConfigError.InvalidValue, $"player ID must be 1..{ProtocolLimits.MaxPlayerId} ASCII characters from [A-Za-z0-9._-]");
         if (this.Name is not null && this.Name.Any(char.IsControl))
             return (ConfigError.InvalidValue, "name must contain no control characters");
 
@@ -319,7 +311,7 @@ public sealed partial class AppConfig
     public Action<LogLevel>? LogLevelChanged { get; set; }
 
     /// <summary>
-    /// The player aligns its volume to the volume of the music server, which holds it at unity when the music server
+    /// The player aligns its volume to the volume of the music server, which asks for unity when the music server
     /// sets a fixed output level; only an embedding application clears it
     /// </summary>
     public bool FollowsMusicServer { get; set; } = true;
