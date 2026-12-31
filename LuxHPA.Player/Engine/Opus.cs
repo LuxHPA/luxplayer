@@ -18,7 +18,7 @@ namespace LuxHPA.Player.Engine;
 /// start of the epoch and the units past the last block are dropped. Every published block carries the wire bytes of
 /// the packets decoded into it, which <see cref="Reclaim"/> gives back as credit.
 /// </summary>
-internal sealed class OpusStream : IAudioStream
+internal sealed class OpusStream : PoolStream, IAudioStream
 {
     #region Constants
 
@@ -58,16 +58,6 @@ internal sealed class OpusStream : IAudioStream
     private readonly short[] _decoded = new short[IOpusDecoder.MAX_PACKET_FRAMES * IOpusDecoder.CHANNELS];
 
     /// <summary>
-    /// The staging block: decoded frames as the engine's words, published when full or when the renderer needs them
-    /// </summary>
-    private readonly byte[] _staging = new byte[RawStream.BlockBytes];
-
-    /// <summary>
-    /// Every published block not yet reclaimed, oldest first
-    /// </summary>
-    private readonly Queue<PublishedBlock> _published = new Queue<PublishedBlock>();
-
-    /// <summary>
     /// The pre-skip of the epoch
     /// </summary>
     private readonly ulong _codecDelay;
@@ -91,11 +81,6 @@ internal sealed class OpusStream : IAudioStream
     /// The frames of <see cref="_decoded"/> that play: those past them are the padding of the last block
     /// </summary>
     private int _decodedFrames;
-
-    /// <summary>
-    /// The frames staged
-    /// </summary>
-    private int _stagedFrames;
 
     /// <summary>
     /// The pre-skip units still to drop
@@ -123,36 +108,6 @@ internal sealed class OpusStream : IAudioStream
     /// </summary>
     private ulong _finishedBytes;
 
-    /// <summary>
-    /// Slots returned and not yet paired with a descriptor
-    /// </summary>
-    private ulong _pendingSlots;
-
-    /// <summary>
-    /// Descriptors returned and not yet paired with a slot
-    /// </summary>
-    private ulong _pendingDescriptors;
-
-    /// <summary>
-    /// Frames published and not yet reclaimed: the audio the renderer holds
-    /// </summary>
-    private ulong _heldFrames;
-
-    /// <summary>
-    /// Frames reclaimed: the audio the output took back
-    /// </summary>
-    private ulong _reclaimedFrames;
-
-    /// <summary>
-    /// Output frames the device takes before it can play without starving, bounded by half the pool
-    /// </summary>
-    private ulong _needFrames;
-
-    /// <summary>
-    /// Playback started: from then on staged frames are published whenever the renderer holds less than the need
-    /// </summary>
-    private bool _playing;
-
     #endregion
 
     #region Constructor
@@ -163,6 +118,7 @@ internal sealed class OpusStream : IAudioStream
     /// <param name="decoder">The decoder, at the start of a stream</param>
     /// <param name="preSkip">The pre-skip of the epoch</param>
     private OpusStream(IOpusDecoder decoder, ulong preSkip)
+        : base(FRAME_BYTES, RawStream.BlockBytes)
     {
         this._decoder = decoder;
         this._codecDelay = preSkip;
@@ -188,9 +144,6 @@ internal sealed class OpusStream : IAudioStream
         EngineController controller, PoolProducer producer, AudioFormat.Opus format, uint preSkip, IOpusDecoder decoder,
         out OpusStream stream)
     {
-        PlaybackEpoch playbackEpoch;
-        StreamSegmentDescriptor descriptor;
-
         stream = null!;
         if (CanonicalFormat(format, out CanonicalAudioFormat canonical) is { } formatError)
             return formatError;
@@ -203,15 +156,8 @@ internal sealed class OpusStream : IAudioStream
             Log.Write(LogComponent.Middleware, LogLevel.Warn, $"Opus decoder reset: {resetError.Message}");
             return RawError.Of(RawErrorKind.Decode);
         }
-        playbackEpoch = controller.PlaybackEpoch;
-        descriptor = StreamSegmentDescriptor.Pcm(new SegmentDescriptor(new SegmentId(playbackEpoch.Value), playbackEpoch, canonical.AsPcm!.Value));
-        if (controller.TryAdmitRaw(descriptor, WireLayout.Pcm, out AdmissionTicket? ticket) is { } admission)
+        if (Admit(controller, producer, canonical, WireLayout.Pcm) is { } admission)
             return admission;
-        if (producer.Begin(ticket) is { } begin)
-        {
-            ticket.Dispose();
-            return RawError.FromProducer(begin);
-        }
         stream = new OpusStream(decoder, preSkip);
         return null;
     }
@@ -277,19 +223,6 @@ internal sealed class OpusStream : IAudioStream
     }
 
     /// <summary>
-    /// Sets the output frames the opened device takes before it can play without starving, at most half of
-    /// <paramref name="poolBytes"/>
-    /// </summary>
-    /// <param name="frames">The frames the device takes</param>
-    /// <param name="poolBytes">The bytes of the pool</param>
-    public void SetDeviceNeed(ulong frames, ulong poolBytes) => this._needFrames = Math.Min(frames, poolBytes / 2 / FRAME_BYTES);
-
-    /// <summary>
-    /// Records that playback started
-    /// </summary>
-    public void SetPlaying() => this._playing = true;
-
-    /// <summary>
     /// Decodes what the pool has room for, then publishes the staged frames as a short block when the renderer holds
     /// less than the device's need, or at most the block it is playing
     /// </summary>
@@ -297,16 +230,13 @@ internal sealed class OpusStream : IAudioStream
     /// <returns>The error, null when the stream published what it could</returns>
     public RawError? TryFlush(PoolProducer producer)
     {
-        bool shortOfNeed;
-
         if (this.Finished)
             return null;
         if (this.Decode(producer) is { } decodeError)
             return decodeError;
-        shortOfNeed = this._playing && this._heldFrames < this._needFrames;
-        if (this._stagedFrames == 0 || ((ulong)this._published.Count > 1 && !shortOfNeed))
+        if (this.Staged == 0 || !this.FlushDue)
             return null;
-        return this.Publish(producer, this._stagedFrames) is { } error && !error.NoRoom ? error : null;
+        return this.Publish(producer, this.Staged) is { } error && !error.NoRoom ? error : null;
     }
 
     /// <summary>
@@ -324,43 +254,22 @@ internal sealed class OpusStream : IAudioStream
             return RawError.Of(RawErrorKind.Phase);
         if (this.Decode(producer) is { } decodeError)
             return decodeError;
-        if (this._decodedOffset < this._decodedFrames || this._stagedFrames == RawStream.BlockBytes / FRAME_BYTES)
+        if (this._decodedOffset < this._decodedFrames || this.Staged == RawStream.BlockBytes)
             return null;
         if (this._queueEnd - this._queueStart >= 2
             && this._queueEnd - this._queueStart >= 2 + BinaryPrimitives.ReadUInt16BigEndian(this._queue.AsSpan(this._queueStart)))
             return null;
         if (this._queueEnd != this._queueStart)
             return RawError.Of(RawErrorKind.Alignment);
-        if (this._stagedFrames != 0 && this.Publish(producer, this._stagedFrames) is { } tail)
+        if (this.Staged != 0 && this.Publish(producer, this.Staged) is { } tail)
             return tail.NoRoom ? null : tail;
-        switch (producer.Finish(ProductionOutcome.Complete))
-        {
-            case ProducerError.QueueFull:
-                return null;
-            case { } error:
-                return RawError.FromProducer(error);
-        }
+        if (this.End(producer, out progress) is { } endError)
+            return endError;
+        if (!this.Finished)
+            return null;
         // Packets that decoded to dropped units only follow the last block published
         this._finishedBytes = this._unpublishedBytes;
         this._unpublishedBytes = 0;
-        this.Finished = true;
-        progress = FinishProgress.Finished;
-        return null;
-    }
-
-    /// <summary>
-    /// Ends production as failed: the stream decodes and publishes nothing more, and the next <see cref="Prepare"/>
-    /// returns the decoder to the start of a stream. Does nothing once the stream finished.
-    /// </summary>
-    /// <param name="producer">The pool producer</param>
-    /// <returns>The error, null when production ended</returns>
-    public RawError? Fail(PoolProducer producer)
-    {
-        if (this.Finished)
-            return null;
-        if (producer.Finish(ProductionOutcome.Failed) is { } error)
-            return RawError.FromProducer(error);
-        this.Finished = true;
         return null;
     }
 
@@ -372,30 +281,11 @@ internal sealed class OpusStream : IAudioStream
     /// <param name="producer">The pool producer</param>
     /// <param name="bytes">The wire bytes, 0 when no slot came back</param>
     /// <returns>The error, null when the slot was reclaimed or none came back</returns>
-    public RawError? Reclaim(PoolProducer producer, out ulong bytes)
+    public override RawError? Reclaim(PoolProducer producer, out ulong bytes)
     {
-        ReclaimProgress progress;
-        PublishedBlock block;
-
         bytes = this._finishedBytes;
         this._finishedBytes = 0;
-        if (bytes != 0)
-            return null;
-        progress = producer.ReclaimOne();
-        if (progress.Slot)
-            this._pendingSlots++;
-        if (progress.Descriptor)
-            this._pendingDescriptors++;
-        if (this._pendingSlots == 0 || this._pendingDescriptors == 0)
-            return null;
-        this._pendingSlots--;
-        this._pendingDescriptors--;
-        if (!this._published.TryDequeue(out block) || (ulong)block.Frames > this._heldFrames)
-            return RawError.Of(RawErrorKind.Overflow);
-        this._heldFrames -= (ulong)block.Frames;
-        this._reclaimedFrames += (ulong)block.Frames;
-        bytes = block.WireBytes;
-        return null;
+        return bytes != 0 ? null : base.Reclaim(producer, out bytes);
     }
 
     /// <summary>
@@ -417,8 +307,6 @@ internal sealed class OpusStream : IAudioStream
     /// <returns>The error, null when the stream decoded what it could</returns>
     private RawError? Decode(PoolProducer producer)
     {
-        int slotFrames = RawStream.BlockBytes / FRAME_BYTES;
-
         while (true)
         {
             int length;
@@ -427,22 +315,23 @@ internal sealed class OpusStream : IAudioStream
             ulong plays;
             ulong dropped;
 
-            if (this._stagedFrames == slotFrames)
+            if (this.Staged == RawStream.BlockBytes)
             {
-                if (this.Publish(producer, slotFrames) is { } full)
+                if (this.Publish(producer, RawStream.BlockBytes) is { } full)
                     return full.NoRoom ? null : full;
                 continue;
             }
             if (this._decodedOffset < this._decodedFrames)
             {
-                int count = Math.Min(slotFrames - this._stagedFrames, this._decodedFrames - this._decodedOffset);
+                int count = Math.Min(
+                    (RawStream.BlockBytes - this.Staged) / FRAME_BYTES, this._decodedFrames - this._decodedOffset);
                 ReadOnlySpan<short> samples = this._decoded.AsSpan(this._decodedOffset * IOpusDecoder.CHANNELS, count * IOpusDecoder.CHANNELS);
-                Span<byte> words = this._staging.AsSpan(this._stagedFrames * FRAME_BYTES, count * FRAME_BYTES);
+                Span<byte> words = this.Staging.AsSpan(this.Staged, count * FRAME_BYTES);
 
                 // A 16-bit sample fills the top of its word
                 for (int index = 0; index < samples.Length; index++)
                     BinaryPrimitives.WriteInt32LittleEndian(words.Slice(4 * index), samples[index] << 16);
-                this._stagedFrames += count;
+                this.Staged += count * FRAME_BYTES;
                 this._decodedOffset += count;
                 continue;
             }
@@ -482,16 +371,14 @@ internal sealed class OpusStream : IAudioStream
     }
 
     /// <summary>
-    /// Publishes the first <paramref name="frames"/> staged frames as one block carrying the wire bytes of the packets
+    /// Publishes the first <paramref name="bytes"/> staged bytes as one block carrying the wire bytes of the packets
     /// decoded since the last block, and keeps the rest staged
     /// </summary>
     /// <param name="producer">The pool producer</param>
-    /// <param name="frames">The frames of the block</param>
+    /// <param name="bytes">The bytes of the block, whole frames</param>
     /// <returns>The error, null when the block was published</returns>
-    private RawError? Publish(PoolProducer producer, int frames)
+    private RawError? Publish(PoolProducer producer, int bytes)
     {
-        int bytes = frames * FRAME_BYTES;
-
         if (producer.Acquire(out AudioWriteLease lease) is { } refused)
             return RawError.FromProducer(refused);
         if (lease.IsDsd || bytes > lease.Pcm.Samples.Length)
@@ -499,17 +386,14 @@ internal sealed class OpusStream : IAudioStream
             lease.Dispose();
             return RawError.Of(RawErrorKind.Format);
         }
-        this._staging.AsSpan(0, bytes).CopyTo(lease.Pcm.Samples);
-        if (lease.Pcm.Publish(new PcmFrames((ulong)frames)) is { } failure)
+        this.Staging.AsSpan(0, bytes).CopyTo(lease.Pcm.Samples);
+        if (lease.Pcm.Publish(new PcmFrames((ulong)(bytes / FRAME_BYTES))) is { } failure)
         {
             lease.Dispose();
             return RawError.FromPublish(failure);
         }
-        this._published.Enqueue(new PublishedBlock(frames, this._unpublishedBytes));
+        this.Published(bytes, this._unpublishedBytes);
         this._unpublishedBytes = 0;
-        this._heldFrames += (ulong)frames;
-        this._staging.AsSpan(bytes, (this._stagedFrames - frames) * FRAME_BYTES).CopyTo(this._staging);
-        this._stagedFrames -= frames;
         return null;
     }
 
@@ -518,46 +402,14 @@ internal sealed class OpusStream : IAudioStream
     #region Properties
 
     /// <summary>
-    /// The bytes of a full block, which a pool slot holds
-    /// </summary>
-    public int BlockBytesOfSlot => RawStream.BlockBytes;
-
-    /// <summary>
-    /// True once production ended through <see cref="TryFinish"/> or <see cref="Fail"/>; no more blocks are accepted
-    /// </summary>
-    public bool Finished { get; private set; }
-
-    /// <summary>
-    /// Some published block has not come back to the pool yet
-    /// </summary>
-    public bool HoldsSlots => this._published.Count != 0;
-
-    /// <summary>
-    /// Whether the decoded audio covers the device's need, or is the whole stream. The staged frames count: the first
-    /// flush after the start publishes them.
-    /// </summary>
-    public bool StartReady => this.Finished || this._heldFrames + (ulong)this._stagedFrames >= this._needFrames;
-
-    /// <summary>
     /// The frames the output took back and the pre-skip dropped
     /// </summary>
-    public ulong PassedUnits => this._reclaimedFrames + this.DroppedUnits;
+    public ulong PassedUnits => this.ReclaimedBytes / FRAME_BYTES + this.DroppedUnits;
 
     /// <summary>
     /// The pre-skip units dropped: they count as played
     /// </summary>
     public ulong DroppedUnits { get; private set; }
-
-    #endregion
-
-    #region Nested types
-
-    /// <summary>
-    /// A published block
-    /// </summary>
-    /// <param name="Frames">The frames the block holds</param>
-    /// <param name="WireBytes">The wire bytes of the packets decoded into it</param>
-    private readonly record struct PublishedBlock(int Frames, ulong WireBytes);
 
     #endregion
 }

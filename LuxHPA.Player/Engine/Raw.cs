@@ -398,7 +398,7 @@ internal enum FinishProgress
 /// published when full, and as a shorter block when the renderer is about to run out of audio or
 /// at End.
 /// </summary>
-internal sealed class RawStream : IAudioStream
+internal sealed class RawStream : PoolStream, IAudioStream
 {
     #region Constants
 
@@ -418,11 +418,6 @@ internal sealed class RawStream : IAudioStream
     #region Fields
 
     /// <summary>
-    /// The staging block
-    /// </summary>
-    private readonly byte[] _staging = new byte[BlockBytes];
-
-    /// <summary>
     /// Bytes of a little-endian PCM sample, aligned to the most significant bit; 0 for DSD
     /// </summary>
     private readonly int _sampleBytes;
@@ -439,58 +434,6 @@ internal sealed class RawStream : IAudioStream
     /// </summary>
     private readonly int _flushBytes;
 
-    /// <summary>
-    /// Every published short block not yet reclaimed, oldest first
-    /// </summary>
-    private readonly Queue<ShortSlot> _shortSlots = new Queue<ShortSlot>();
-
-    /// <summary>
-    /// Bytes staged
-    /// </summary>
-    private int _used;
-
-    /// <summary>
-    /// Blocks published
-    /// </summary>
-    private ulong _publishedSlots;
-
-    /// <summary>
-    /// Blocks reclaimed with both their slot and their descriptor
-    /// </summary>
-    private ulong _reclaimedSlots;
-
-    /// <summary>
-    /// Slots returned and not yet paired with a descriptor
-    /// </summary>
-    private ulong _pendingSlots;
-
-    /// <summary>
-    /// Descriptors returned and not yet paired with a slot
-    /// </summary>
-    private ulong _pendingDescriptors;
-
-    /// <summary>
-    /// Bytes published and not yet reclaimed: the audio the renderer holds
-    /// </summary>
-    private ulong _heldBytes;
-
-    /// <summary>
-    /// Bytes reclaimed: the audio the output took back
-    /// </summary>
-    private ulong _reclaimedBytes;
-
-    /// <summary>
-    /// Output frames the device takes before it can play without starving, bounded by half
-    /// the pool
-    /// </summary>
-    private ulong _needFrames;
-
-    /// <summary>
-    /// Playback started: from then on staged bytes are published whenever the renderer holds
-    /// less than the need
-    /// </summary>
-    private bool _playing;
-
     #endregion
 
     #region Constructor
@@ -501,11 +444,11 @@ internal sealed class RawStream : IAudioStream
     /// <paramref name="blockBytes"/>
     /// </summary>
     private RawStream(int sampleBytes, bool reverseBits, int flushBytes, int blockBytes)
+        : base(flushBytes, blockBytes)
     {
         this._sampleBytes = sampleBytes;
         this._reverseBits = reverseBits;
         this._flushBytes = flushBytes;
-        this.BlockBytesOfSlot = blockBytes;
     }
 
     #endregion
@@ -521,18 +464,8 @@ internal sealed class RawStream : IAudioStream
         stream = null!;
         if (WireFormat(format, out CanonicalAudioFormat canonical, out int sampleBytes, out bool reverseBits) is { } formatError)
             return formatError;
-        PlaybackEpoch playbackEpoch = controller.PlaybackEpoch;
-        SegmentId id = new SegmentId(playbackEpoch.Value);
-        StreamSegmentDescriptor descriptor = canonical.IsDsd
-            ? StreamSegmentDescriptor.Dsd(new DsdSegmentDescriptor(id, playbackEpoch, canonical.AsDsd!.Value))
-            : StreamSegmentDescriptor.Pcm(new SegmentDescriptor(id, playbackEpoch, canonical.AsPcm!.Value));
-        if (controller.TryAdmitRaw(descriptor, layout, out AdmissionTicket? ticket) is { } admission)
+        if (Admit(controller, producer, canonical, layout) is { } admission)
             return admission;
-        if (producer.Begin(ticket) is { } begin)
-        {
-            ticket.Dispose();
-            return RawError.FromProducer(begin);
-        }
         int flushBytes;
         int blockBytes;
         if (sampleBytes != 0)
@@ -567,27 +500,16 @@ internal sealed class RawStream : IAudioStream
         copied = 0;
         if (this.Finished || data.IsEmpty || data.Length > BlockBytes)
             return RawError.Of(RawErrorKind.Phase);
-        if (this._used == this.BlockBytesOfSlot && this.Publish(producer, this.BlockBytesOfSlot) is { } full)
+        if (this.Staged == this.BlockBytesOfSlot && this.Publish(producer, this.BlockBytesOfSlot) is { } full)
             return full.NoRoom ? null : full;
-        copied = Math.Min(data.Length, this.BlockBytesOfSlot - this._used);
-        data.Slice(0, copied).CopyTo(this._staging.AsSpan(this._used));
-        this._used += copied;
-        if (this._used == this.BlockBytesOfSlot && this.Publish(producer, this.BlockBytesOfSlot) is { } error && !error.NoRoom)
+        copied = Math.Min(data.Length, this.BlockBytesOfSlot - this.Staged);
+        data.Slice(0, copied).CopyTo(this.Staging.AsSpan(this.Staged));
+        this.Staged += copied;
+        if (this.Staged == this.BlockBytesOfSlot
+            && this.Publish(producer, this.BlockBytesOfSlot) is { } error && !error.NoRoom)
             return error;
         return null;
     }
-
-    /// <summary>
-    /// Sets the output frames the opened device takes before it can play without
-    /// starving, at most half of <paramref name="poolBytes"/>
-    /// </summary>
-    public void SetDeviceNeed(ulong frames, ulong poolBytes) =>
-        this._needFrames = Math.Min(frames, poolBytes / 2 / (ulong)this._flushBytes);
-
-    /// <summary>
-    /// Records that playback started
-    /// </summary>
-    public void SetPlaying() => this._playing = true;
 
     /// <summary>
     /// Publishes the staged whole output frames as a short block when the renderer holds
@@ -597,10 +519,11 @@ internal sealed class RawStream : IAudioStream
     /// </summary>
     public RawError? TryFlush(PoolProducer producer)
     {
-        bool shortOfNeed = this._playing && this._heldBytes / (ulong)this._flushBytes < this._needFrames;
-        if (this.Finished || this._used < this._flushBytes || (this._publishedSlots - this._reclaimedSlots > 1 && !shortOfNeed))
+        if (this.Finished || this.Staged < this._flushBytes || !this.FlushDue)
             return null;
-        return this.Publish(producer, this._used - this._used % this._flushBytes) is { } error && !error.NoRoom ? error : null;
+        return this.Publish(producer, this.Staged - this.Staged % this._flushBytes) is { } error && !error.NoRoom
+            ? error
+            : null;
     }
 
     /// <summary>
@@ -613,73 +536,9 @@ internal sealed class RawStream : IAudioStream
         progress = FinishProgress.Pending;
         if (this.Finished)
             return RawError.Of(RawErrorKind.Phase);
-        if (this._used != 0 && this.Publish(producer, this._used) is { } tail)
+        if (this.Staged != 0 && this.Publish(producer, this.Staged) is { } tail)
             return tail.NoRoom ? null : tail;
-        switch (producer.Finish(ProductionOutcome.Complete))
-        {
-            case ProducerError.QueueFull:
-                return null;
-            case { } error:
-                return RawError.FromProducer(error);
-        }
-        this.Finished = true;
-        progress = FinishProgress.Finished;
-        return null;
-    }
-
-    /// <summary>
-    /// Ends production as failed, dropping the staged bytes. Does nothing once the stream
-    /// finished.
-    /// </summary>
-    public RawError? Fail(PoolProducer producer)
-    {
-        if (this.Finished)
-            return null;
-        if (producer.Finish(ProductionOutcome.Failed) is { } error)
-            return RawError.FromProducer(error);
-        this.Finished = true;
-        return null;
-    }
-
-    /// <summary>
-    /// Reclaims one returned slot with its descriptor and returns the bytes it held, as
-    /// wire credit for the sender. Credit is granted only when the pool gives a slot back.
-    /// </summary>
-    public RawError? Reclaim(PoolProducer producer, out ulong bytes)
-    {
-        bytes = 0;
-        ReclaimProgress progress = producer.ReclaimOne();
-        if (progress.Slot)
-        {
-            if (this._pendingSlots == ulong.MaxValue)
-                return RawError.Of(RawErrorKind.Overflow);
-            this._pendingSlots++;
-        }
-        if (progress.Descriptor)
-        {
-            if (this._pendingDescriptors == ulong.MaxValue)
-                return RawError.Of(RawErrorKind.Overflow);
-            this._pendingDescriptors++;
-        }
-        if (this._pendingSlots == 0 || this._pendingDescriptors == 0)
-            return null;
-        this._pendingSlots--;
-        this._pendingDescriptors--;
-        if (this._reclaimedSlots == ulong.MaxValue)
-            return RawError.Of(RawErrorKind.Overflow);
-        this._reclaimedSlots++;
-        int length = this.BlockBytesOfSlot;
-        if (this._shortSlots.TryPeek(out ShortSlot shortSlot) && shortSlot.Slot == this._reclaimedSlots)
-        {
-            this._shortSlots.Dequeue();
-            length = shortSlot.Bytes;
-        }
-        if ((ulong)length > this._heldBytes)
-            return RawError.Of(RawErrorKind.Overflow);
-        this._heldBytes -= (ulong)length;
-        this._reclaimedBytes += (ulong)length;
-        bytes = (ulong)length;
-        return null;
+        return this.End(producer, out progress);
     }
 
     /// <summary>
@@ -719,7 +578,7 @@ internal sealed class RawStream : IAudioStream
         {
             PcmProducerLease pcm = lease.Pcm;
             Span<byte> samples = pcm.Samples;
-            Span<byte> wire = this._staging.AsSpan(0, bytes);
+            Span<byte> wire = this.Staging.AsSpan(0, bytes);
             int count = bytes / this._sampleBytes;
             if (count > samples.Length / 4)
             {
@@ -759,25 +618,16 @@ internal sealed class RawStream : IAudioStream
             DsdProducerLease dsd = lease.Dsd;
             Span<byte> pairs = dsd.Pairs;
             if (this._reverseBits)
-                ByteOrder.ReverseBits(this._staging.AsSpan(0, bytes), pairs);
+                ByteOrder.ReverseBits(this.Staging.AsSpan(0, bytes), pairs);
             else
-                this._staging.AsSpan(0, bytes).CopyTo(pairs);
+                this.Staging.AsSpan(0, bytes).CopyTo(pairs);
             if (dsd.Publish(new DsdBits((ulong)bytes / 2 * 8)) is { } failure)
             {
                 lease.Dispose();
                 return RawError.FromPublish(failure);
             }
         }
-        if (this._publishedSlots == ulong.MaxValue)
-            return RawError.Of(RawErrorKind.Overflow);
-        this._publishedSlots++;
-        if (bytes < this.BlockBytesOfSlot)
-            this._shortSlots.Enqueue(new ShortSlot(this._publishedSlots, bytes));
-        if ((ulong)bytes > ulong.MaxValue - this._heldBytes)
-            return RawError.Of(RawErrorKind.Overflow);
-        this._heldBytes += (ulong)bytes;
-        this._staging.AsSpan(bytes, this._used - bytes).CopyTo(this._staging);
-        this._used -= bytes;
+        this.Published(bytes, (ulong)bytes);
         return null;
     }
 
@@ -818,22 +668,6 @@ internal sealed class RawStream : IAudioStream
     #region Properties
 
     /// <summary>
-    /// The bytes of a full block, which a pool slot holds
-    /// </summary>
-    public int BlockBytesOfSlot { get; }
-
-    /// <summary>
-    /// True once production ended through <see cref="TryFinish"/> or <see cref="Fail"/>;
-    /// no more blocks are accepted
-    /// </summary>
-    public bool Finished { get; private set; }
-
-    /// <summary>
-    /// Some published block has not come back to the pool yet
-    /// </summary>
-    public bool HoldsSlots => this._publishedSlots > this._reclaimedSlots;
-
-    /// <summary>
     /// The bytes reclaimed and the staged bytes shorter than a short block, as wire units: no flush publishes those
     /// bytes, so the stream holds them back until the audio that follows them or End, and they no longer count as
     /// buffered
@@ -842,7 +676,8 @@ internal sealed class RawStream : IAudioStream
     {
         get
         {
-            ulong passed = this._reclaimedBytes + (this.Finished || this._used >= this._flushBytes ? 0 : (ulong)this._used);
+            ulong passed = this.ReclaimedBytes
+                           + (this.Finished || this.Staged >= this._flushBytes ? 0 : (ulong)this.Staged);
 
             // A DSD byte carries 8 units of one channel
             return this._sampleBytes != 0 ? passed / (ulong)this._flushBytes : passed * 8 / StreamChannels;
@@ -853,23 +688,6 @@ internal sealed class RawStream : IAudioStream
     /// A raw stream passes every unit to the output
     /// </summary>
     public ulong DroppedUnits => 0;
-
-    /// <summary>
-    /// Whether the received audio covers the device's need, or is the whole stream. The
-    /// staged bytes count: the first flush after the start publishes them.
-    /// </summary>
-    public bool StartReady => this.Finished || (this._heldBytes + (ulong)this._used) / (ulong)this._flushBytes >= this._needFrames;
-
-    #endregion
-
-    #region Nested types
-
-    /// <summary>
-    /// A published short block
-    /// </summary>
-    /// <param name="Slot">Ordinal of the block among the published ones</param>
-    /// <param name="Bytes">Bytes the block holds</param>
-    private readonly record struct ShortSlot(ulong Slot, int Bytes);
 
     #endregion
 }
