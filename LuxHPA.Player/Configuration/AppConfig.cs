@@ -159,12 +159,12 @@ public sealed partial class AppConfig
     public Access Access { get; set; } = Access.Shared;
 
     /// <summary>
-    /// Pause after a sample-rate change, in ms
+    /// Silence around a sample-rate change, half before and half after it, in ms
     /// </summary>
     public uint RateDelayMs { get; set; }
 
     /// <summary>
-    /// Pause after a switch between PCM and DSD, in ms
+    /// Silence around a switch between PCM and DSD, half before and half after it, in ms
     /// </summary>
     public uint DsdDelayMs { get; set; }
 
