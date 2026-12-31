@@ -750,6 +750,10 @@ internal sealed class OutputRun
             Session = session, Epoch = prepare.Epoch, Format = prepare.Format, LatencyUnits = prepare.LatencyUnits,
             Output = this.DescribeOutput(opened),
         };
+        // The level the application reported goes before the server knows the epoch is prepared: the volumes the server
+        // sends for the epoch are then newer than that level
+        this._client.ReportVolume(this._link);
+        this._config.EmbedderVolume?.Prepared();
         this._link.Send(prepared);
         // The credit covers the window of the stream and one block more
         if (FlowReceiver.Create(session, prepare.Epoch, prepare.Format, RawStream.BlockBytes,

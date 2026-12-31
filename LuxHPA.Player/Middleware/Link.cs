@@ -428,8 +428,7 @@ internal sealed class Link : IDisposable
             return;
         }
         this._client.AdoptDeviceVolume(this);
-        if (this.VolumeReturns && config.ReportedVolume() is { } reported)
-            Client.SendDeviceVolume(this, reported);
+        this._client.ReportVolume(this);
         config.EmbedderVolume?.Restore();
         this._client.SendPresses(this);
         if (Stopwatch.GetElapsedTime(this._lastHeartbeat) >= this._heartbeat)

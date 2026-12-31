@@ -380,7 +380,7 @@ internal sealed class Epoch
         }
         if (this._client.Request(frame.Control!, this._link))
             return;
-        this.ReduceControl(this._client.ApplyMusicServerVolume(frame.Control!), sampledAt, false);
+        this.ReduceControl(this._client.ApplyMusicServerVolume(frame.Control!, this._link.VolumeReturns), sampledAt, false);
     }
 
     /// <summary>
@@ -749,8 +749,7 @@ internal sealed class Epoch
         // A gain of the application, or one the hardware control took outside the player, goes the way of one of the
         // music server and reaches the server in VolumeApplied. The server takes a level of the hardware control, or
         // one the application reported, as the volume of the player at once.
-        if (this._link.VolumeReturns && this._client.Config.ReportedVolume() is { } reported)
-            Client.SendDeviceVolume(this._link, reported);
+        this._client.ReportVolume(this._link);
         this._client.SendPresses(this._link);
         gains = this._client.Config.EmbedderVolume?.Take();
         // A level of the hardware control is taken when it applies at once, so that a newer change replaces one that

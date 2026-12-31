@@ -61,14 +61,158 @@ public sealed class EmbedderVolumeTests
         volume.Report(37);
         volume.TakeReport();
 
-        volume.MusicServer(Volume(3_000, 37, reported: true));
+        volume.MusicServer(Volume(3_000, 37, reported: true), true);
         Assert.Empty(received);
 
-        volume.MusicServer(Volume(5_000, 45, reported: false));
+        volume.MusicServer(Volume(5_000, 45, reported: false), true);
         Assert.Equal([new MusicServerVolume(5_000, 5_000, 45, false)], received);
         // The application took the level of the server: no level reported goes again
         volume.Connected();
         Assert.Null(volume.TakeReport());
+    }
+
+    /// <summary>
+    /// A volume of the server that comes while a level reported waits to go stays off the application, and the level
+    /// goes to the server; once it went, a volume of the server reaches the application
+    /// </summary>
+    [Fact]
+    public void ALevelStillToGoWinsOverAVolumeOfTheServer()
+    {
+        List<MusicServerVolume> received = new List<MusicServerVolume>();
+        EmbedderVolume volume = new EmbedderVolume((left, right, neutral, isFixed) => received.Add(new MusicServerVolume(left, right, neutral, isFixed)));
+        volume.Report(0);
+
+        volume.MusicServer(Volume(ProtocolLimits.UnityGainQ16_16, ProtocolLimits.MaxVolume, reported: false), true);
+        Assert.Empty(received);
+        Assert.Equal(0, volume.TakeReport()!.Value.NeutralVolume);
+
+        volume.MusicServer(Volume(5_000, 45, reported: false), true);
+        Assert.Equal([new MusicServerVolume(5_000, 5_000, 45, false)], received);
+    }
+
+    /// <summary>
+    /// A level reported that waits to go gives way to a fixed output level, whether the volume of the player returns
+    /// to the music server or not
+    /// </summary>
+    /// <param name="returns">Whether the volume of the player returns to the music server</param>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ALevelStillToGoGivesWayToAFixedLevel(bool returns)
+    {
+        List<MusicServerVolume> received = new List<MusicServerVolume>();
+        EmbedderVolume volume = new EmbedderVolume((left, right, neutral, fixedLevel) => received.Add(new MusicServerVolume(left, right, neutral, fixedLevel)));
+        volume.Report(20);
+
+        volume.MusicServer(
+            Volume(ProtocolLimits.UnityGainQ16_16, ProtocolLimits.MaxVolume, reported: false, isFixed: true), returns);
+
+        Assert.Equal(
+            [new MusicServerVolume(
+                ProtocolLimits.UnityGainQ16_16, ProtocolLimits.UnityGainQ16_16, ProtocolLimits.MaxVolume, true)],
+            received);
+        Assert.Null(volume.TakeReport());
+    }
+
+    /// <summary>
+    /// On a new connection a volume of the server that comes before the server marks one as the level reported is older
+    /// than that level and stays off the application, also once the level went; the next one reaches it
+    /// </summary>
+    [Fact]
+    public void AVolumeSentBeforeTheServerTookTheLevelStaysOffTheApplication()
+    {
+        List<MusicServerVolume> received = new List<MusicServerVolume>();
+        EmbedderVolume volume = new EmbedderVolume((left, right, neutral, isFixed) => received.Add(new MusicServerVolume(left, right, neutral, isFixed)));
+        volume.Report(0);
+        volume.Connected();
+        Assert.Equal(0, volume.TakeReport()!.Value.NeutralVolume);
+
+        volume.MusicServer(Volume(ProtocolLimits.UnityGainQ16_16, ProtocolLimits.MaxVolume, reported: false), true);
+        volume.MusicServer(Volume(1, 0, reported: true), true);
+        Assert.Empty(received);
+
+        volume.MusicServer(Volume(5_000, 45, reported: false), true);
+        Assert.Equal([new MusicServerVolume(5_000, 5_000, 45, false)], received);
+    }
+
+    /// <summary>
+    /// The volumes of an epoch the server knows is prepared are newer than the level that went before: they reach the
+    /// application without a volume marked as the level reported, while a level still to go keeps them off
+    /// </summary>
+    /// <param name="sent">Whether the level went before the epoch was prepared</param>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void TheVolumesOfAPreparedEpochAreNewerThanTheLevelSentBefore(bool sent)
+    {
+        int asked = 0;
+        EmbedderVolume volume = new EmbedderVolume((_, _, _, _) => asked++);
+        volume.Report(0);
+        volume.Connected();
+        if (sent)
+            volume.TakeReport();
+        volume.Prepared();
+
+        volume.MusicServer(Volume(5_000, 45, reported: false), true);
+        Assert.Equal(sent ? 1 : 0, asked);
+    }
+
+    /// <summary>
+    /// The first volume of a music server the volume does not return to leaves the application at its level, sent again
+    /// as well, and so do the steps of a fade; a volume that then stands reaches the application, and the next ones at
+    /// once
+    /// </summary>
+    [Fact]
+    public void TheFirstOneWayVolumeLeavesTheApplicationAtItsLevelUntilTheMusicServerMoves()
+    {
+        List<MusicServerVolume> received = new List<MusicServerVolume>();
+        EmbedderVolume volume = new EmbedderVolume((left, right, neutral, isFixed) => received.Add(new MusicServerVolume(left, right, neutral, isFixed)));
+        volume.Report(0);
+        volume.Connected();
+
+        volume.MusicServer(Volume(60_000, 90, reported: false), false);
+        Stand(volume);
+        volume.MusicServer(Volume(60_000, 90, reported: false), false);
+        volume.MusicServer(Volume(30_000, 60, reported: false), false);
+        volume.MusicServer(Volume(60_000, 90, reported: false), false);
+        Stand(volume);
+        Assert.Empty(received);
+
+        volume.MusicServer(Volume(5_000, 45, reported: false), false);
+        volume.Restore();
+        Assert.Empty(received);
+        Stand(volume);
+        Assert.Equal([new MusicServerVolume(5_000, 5_000, 45, false)], received);
+
+        volume.MusicServer(Volume(6_000, 50, reported: false), false);
+        Assert.Equal(new MusicServerVolume(6_000, 6_000, 50, false), received[^1]);
+    }
+
+    /// <summary>
+    /// A mute of a music server the volume does not return to silences the application at once, and its end brings the
+    /// application back to its own level and gain, not to the volume of the music server
+    /// </summary>
+    [Fact]
+    public void AOneWayMuteEndsAtTheLevelOfTheApplication()
+    {
+        List<MusicServerVolume> received = new List<MusicServerVolume>();
+        EmbedderVolume volume = null!;
+        volume = new EmbedderVolume((left, right, neutral, isFixed) =>
+        {
+            received.Add(new MusicServerVolume(left, right, neutral, isFixed));
+            volume.Set(left, right);
+        });
+        volume.Set(700, 700);
+        volume.Report(20);
+        volume.Connected();
+
+        volume.MusicServer(Volume(60_000, 90, reported: false), false);
+        volume.MusicServer(Volume(0, 90, reported: false), false);
+        Assert.Equal(new StereoGain(0, 0), volume.Gain);
+        volume.MusicServer(Volume(60_000, 90, reported: false), false);
+
+        Assert.Equal([new MusicServerVolume(0, 0, 90, false), new MusicServerVolume(700, 700, 20, false)], received);
+        Assert.Equal(new StereoGain(700, 700), volume.Gain);
     }
 
     /// <summary>
@@ -81,7 +225,7 @@ public sealed class EmbedderVolumeTests
         List<MusicServerVolume> received = new List<MusicServerVolume>();
         EmbedderVolume volume = new EmbedderVolume((left, right, neutral, isFixed) => received.Add(new MusicServerVolume(left, right, neutral, isFixed)));
 
-        volume.MusicServer(Volume(ProtocolLimits.UnityGainQ16_16, ProtocolLimits.MaxVolume, reported: false, isFixed: true));
+        volume.MusicServer(Volume(ProtocolLimits.UnityGainQ16_16, ProtocolLimits.MaxVolume, reported: false, isFixed: true), true);
         volume.Report(20);
         Assert.Null(volume.TakeReport());
         volume.Restore();
@@ -109,7 +253,7 @@ public sealed class EmbedderVolumeTests
             volume.Set(Cap, Cap);
         });
 
-        volume.MusicServer(Volume(ProtocolLimits.UnityGainQ16_16, ProtocolLimits.MaxVolume, reported: false, isFixed: true));
+        volume.MusicServer(Volume(ProtocolLimits.UnityGainQ16_16, ProtocolLimits.MaxVolume, reported: false, isFixed: true), true);
         ExpectCap(1);
         volume.Set(Cap / 2, Cap / 2);
         ExpectCap(2);
@@ -162,7 +306,7 @@ public sealed class EmbedderVolumeTests
                 volume.Set(Cap, Cap);
         });
 
-        volume.MusicServer(Volume(ProtocolLimits.UnityGainQ16_16, ProtocolLimits.MaxVolume, reported: false, isFixed: true));
+        volume.MusicServer(Volume(ProtocolLimits.UnityGainQ16_16, ProtocolLimits.MaxVolume, reported: false, isFixed: true), true);
         Assert.Equal(new StereoGain(Cap, Cap), volume.Gain);
         volume.Restore();
         volume.Restore();
@@ -173,6 +317,17 @@ public sealed class EmbedderVolumeTests
     #endregion
 
     #region Private methods
+
+    /// <summary>
+    /// Lets the latest volume of the server stand, and gives <paramref name="volume"/> the turn of the control loop that
+    /// follows
+    /// </summary>
+    /// <param name="volume">The volume of the application</param>
+    private static void Stand(EmbedderVolume volume)
+    {
+        Thread.Sleep(1_100);
+        volume.Restore();
+    }
 
     /// <summary>
     /// A volume control of the server

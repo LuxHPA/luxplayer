@@ -492,6 +492,17 @@ internal sealed class Client
     }
 
     /// <summary>
+    /// Tells the server the level the embedding application reported and the server does not have yet, while the volume
+    /// of the player returns to the music server
+    /// </summary>
+    /// <param name="link">The connection to the server</param>
+    public void ReportVolume(Link link)
+    {
+        if (link.VolumeReturns && this.Config.ReportedVolume() is { } reported)
+            SendDeviceVolume(link, reported);
+    }
+
+    /// <summary>
     /// Whether the volume of the player returns to the music server, as the server tells it: without return the player
     /// follows the volume of the music server one way, and sends the server no level of its own
     /// </summary>
@@ -499,13 +510,11 @@ internal sealed class Client
     public void VolumeReturns(bool returns)
     {
         if (returns)
-        {
             Log.Write(LogComponent.Middleware, LogLevel.Info, $"the volume of the player returns to the music server");
-            return;
-        }
-        Log.Write(LogComponent.Middleware, LogLevel.Info, $"the volume of the music server is followed one way");
-        // None of the levels the application reported before stands for this music server: the latest goes again once the
-        // volume returns
+        else
+            Log.Write(LogComponent.Middleware, LogLevel.Info, $"the volume of the music server is followed one way");
+        // None of the levels the application reported before stands for this music server: the latest goes again as
+        // soon as the volume returns
         if (this.Config.FollowsMusicServer)
             this.Config.EmbedderVolume?.Connected();
     }
@@ -521,8 +530,9 @@ internal sealed class Client
     /// on a backend that reports no level, takes the gains of the music server.
     /// </summary>
     /// <param name="message">The control of the server</param>
+    /// <param name="returns">Whether the volume of the player returns to the music server</param>
     /// <returns>The control to apply: other messages as they are</returns>
-    public ControlMessage ApplyMusicServerVolume(ControlMessage message)
+    public ControlMessage ApplyMusicServerVolume(ControlMessage message, bool returns)
     {
         DeviceScale scale;
         int gain;
@@ -532,7 +542,7 @@ internal sealed class Client
         if (this.Config.EmbedderVolume is { } volume)
         {
             if (this.Config.FollowsMusicServer)
-                volume.MusicServer(level);
+                volume.MusicServer(level, returns);
             StereoGain application = volume.Gain;
             return level with { LeftGainQ16_16 = application.Left, RightGainQ16_16 = application.Right };
         }
