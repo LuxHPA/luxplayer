@@ -374,7 +374,7 @@ internal readonly record struct CanonicalAudioFormat
 /// <summary>
 /// Bitstream modes and storage formats: the quantum of each mode, and the mode and width of each DSD and PCM storage
 /// </summary>
-internal static class StorageFormats
+public static class StorageFormats
 {
     extension(BitstreamMode mode)
     {
@@ -404,7 +404,7 @@ internal static class StorageFormats
         /// <summary>
         /// Bytes of one sample of one channel, padding included
         /// </summary>
-        public PackedBytes SampleBytes
+        internal PackedBytes SampleBytes
         {
             get
             {
@@ -431,7 +431,8 @@ internal static class StorageFormats
         /// <param name="mode">Bitstream mode to carry</param>
         /// <param name="sampleBytes">Width per channel</param>
         /// <returns>The storage, or null when the payload does not fit or the container is 8 bits wide</returns>
-        public static DsdFormat? ForRawLe(BitstreamMode mode, PackedBytes sampleBytes) => (mode, sampleBytes.Value) switch
+        internal static DsdFormat? ForRawLe(
+            BitstreamMode mode, PackedBytes sampleBytes) => (mode, sampleBytes.Value) switch
         {
             (BitstreamMode.Native8, 2) => DsdFormat.U8In16Le,
             (BitstreamMode.Native8, 3) => DsdFormat.U8In24Le,
@@ -478,7 +479,7 @@ internal static class StorageFormats
         /// <summary>
         /// Bytes per channel of one output frame, padding included
         /// </summary>
-        public ulong SampleBytes
+        internal ulong SampleBytes
         {
             get
             {
@@ -501,5 +502,21 @@ internal static class StorageFormats
                 }
             }
         }
+    }
+
+    extension(DsdWord word)
+    {
+        /// <summary>
+        /// The storage of this native DSD word; null for a word the player does not write
+        /// </summary>
+        public DsdFormat? Storage => word switch
+        {
+            DsdWord.U8 => DsdFormat.U8,
+            DsdWord.U16Le => DsdFormat.U16Le,
+            DsdWord.U16Be => DsdFormat.U16Be,
+            DsdWord.U32Le => DsdFormat.U32Le,
+            DsdWord.U32Be => DsdFormat.U32Be,
+            _ => null,
+        };
     }
 }

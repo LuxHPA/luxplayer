@@ -208,27 +208,42 @@ internal static class PcmPacker
             return PcmPackingError.InconsistentBatch;
         if (frames.Value > remaining)
             return PcmPackingError.ExcessFrames;
-        // Used once the range is validated: it holds at least one byte a frame, so the count fits
-        int count = (int)frames.Value;
         ulong width = destination.Format.SampleBytes.Value;
         PcmOutputLayout layout = destination.Layout;
         if (Addressing.ValidateLayout(layout, destinationOffset.Value, frames.Value, width, out Addressing left, out Addressing right)
             is { } error)
             return error;
+        Write(batch.Samples.Slice(0, (int)frames.Value), destination.Format, layout.Bytes, left, right);
+        return null;
+    }
+
+    /// <summary>
+    /// Writes <paramref name="samples"/> in <paramref name="format"/>. The caller has checked that every frame lies
+    /// within <paramref name="destination"/>
+    /// </summary>
+    /// <param name="samples">The frames</param>
+    /// <param name="format">The format to write</param>
+    /// <param name="destination">The buffer</param>
+    /// <param name="left">Addressing of the left samples</param>
+    /// <param name="right">Addressing of the right samples, adjacent to the left ones</param>
+    public static void Write(
+        ReadOnlySpan<CanonicalPcmFrame> samples, PcmFormat format, Span<byte> destination, Addressing left,
+        Addressing right)
+    {
+        int count = samples.Length;
         // Frames of S32Le back to back are the bytes of the samples on a little-endian host
-        if (destination.Format == PcmFormat.S32Le && BitConverter.IsLittleEndian && (count <= 1 || left.Stride == 8))
+        if (format == PcmFormat.S32Le && BitConverter.IsLittleEndian && (count <= 1 || left.Stride == 8))
         {
-            MemoryMarshal.AsBytes(batch.Samples.Slice(0, count)).CopyTo(layout.Bytes.Slice(left.Start));
-            return null;
+            MemoryMarshal.AsBytes(samples).CopyTo(destination.Slice(left.Start));
+            return;
         }
 
-        // Every frame lies within the validated ranges, so the stores go through references; the format is chosen
-        // once, and each loop converts the two samples of a frame
-        ref byte bytes = ref MemoryMarshal.GetReference(layout.Bytes);
-        ReadOnlySpan<CanonicalPcmFrame> samples = batch.Samples;
+        // Every frame lies within the buffer, so the stores go through references; the format is chosen once, and each
+        // loop converts the two samples of a frame
+        ref byte bytes = ref MemoryMarshal.GetReference(destination);
         int leftAt = left.Start;
         int rightAt = right.Start;
-        switch (destination.Format)
+        switch (format)
         {
             case PcmFormat.S16Le:
                 // The upper two bytes: an arithmetic shift right by 16, rounding negatives down
@@ -302,7 +317,6 @@ internal static class PcmPacker
                 }
                 break;
         }
-        return null;
     }
 
     #endregion
@@ -412,18 +426,14 @@ internal static class DsdPacker
             is { } error)
             return error;
 
-        // Frames go in runs: a run of content lies in one span from a whole byte on, and its frames read their bytes
-        // straight from the pairs; silence is one run of a constant payload. A frame across the span boundary, off
-        // a byte boundary or past the valid bits gathers its bits one by one
+        // Frames go in runs: a run of content lies in one span from a whole byte on, and is written whole; silence is
+        // one run of a constant payload. A frame across the span boundary, off a byte boundary or past the valid bits
+        // gathers its bits one by one
         DsdBatchPlan plan = batch.Plan;
         ulong quantum = plan.Binding.Mode.Quantum;
         DsdFormat format = destination.Format;
         DsdWordShape shape = DsdWordShape.Of(format);
         bool audible = plan.Content is not null && !plan.Muted;
-        // Native DSD in a word as wide as the payload, frames back to back: the pairs of a run turn into words eight
-        // bytes at a time, split by channel and laid out for the format all at once
-        bool direct = audible && quantum == 8 * width && (count <= 1 || left.Stride == 2 * wordBytes)
-                      && BitConverter.IsLittleEndian;
         ref byte bytes = ref MemoryMarshal.GetReference(layout.Bytes);
         DsdDataView firstSpan = batch.First;
         DsdDataView secondSpan = batch.Second;
@@ -471,56 +481,84 @@ internal static class DsdPacker
             }
             // The run is whole frames of the span, so its bytes lie in both buffers
             int length = (int)Math.Min(run, (ulong)(count - index));
-            ReadOnlySpan<byte> from = pairs.Slice((int)(source / 8) * 2, length * 2 * bytesPerFrame);
-            int end = index + length;
-            int at = 0;
-            if (direct)
-            {
-                // Eight bytes hold whole frames: four of 8 bits, two of 16 or one of 32; the rest of the run goes
-                // frame by frame below
-                int framesPerWord = 4 / wordBytes;
-                int blockFrames = length - length % framesPerWord;
-                at = blockFrames * 2 * wordBytes;
-                ConvertWords(format, from.Slice(0, at), layout.Bytes.Slice(leftAt, at));
-                index += blockFrames;
-                leftAt += blockFrames * left.Stride;
-                rightAt += blockFrames * right.Stride;
-                if (blockFrames % 2 != 0)
-                    marker ^= MarkerFlip;
-            }
-            // Each frame reads the pairs of its payload bytes and splits them by channel: L0 R0 L1 R1 L2 R2 L3 R3
-            // becomes the words L3 L2 L1 L0 and R3 R2 R1 R0, payload byte k in bits 8k to 8k + 7
-            ref byte read = ref MemoryMarshal.GetReference(from);
-            for (; index < end; index++, at += 2 * bytesPerFrame, leftAt += left.Stride, rightAt += right.Stride, marker ^= MarkerFlip)
-            {
-                uint leftPayload;
-                uint rightPayload;
-                switch (bytesPerFrame)
-                {
-                    case 1:
-                        leftPayload = Unsafe.Add(ref read, at);
-                        rightPayload = Unsafe.Add(ref read, at + 1);
-                        break;
-                    case 2:
-                    {
-                        uint x = (uint)Split16(ByteOrder.LoadLe32(ref Unsafe.Add(ref read, at)));
-                        leftPayload = x & 0xffff;
-                        rightPayload = x >> 16;
-                        break;
-                    }
-                    default:
-                    {
-                        ulong x = Split32(ByteOrder.LoadLe64(ref Unsafe.Add(ref read, at)));
-                        leftPayload = (uint)x;
-                        rightPayload = (uint)(x >> 32);
-                        break;
-                    }
-                }
-                ByteOrder.Store(ref Unsafe.Add(ref bytes, leftAt), shape.Word(leftPayload, marker), wordBytes);
-                ByteOrder.Store(ref Unsafe.Add(ref bytes, rightAt), shape.Word(rightPayload, marker), wordBytes);
-            }
+            Write(
+                pairs.Slice((int)(source / 8) * 2, length * 2 * bytesPerFrame), format, layout.Bytes,
+                new Addressing(leftAt, left.Stride), new Addressing(rightAt, right.Stride), marker);
+            index += length;
+            if (length % 2 != 0)
+                marker ^= MarkerFlip;
         }
         return null;
+    }
+
+    /// <summary>
+    /// Writes the whole frames of <paramref name="pairs"/> in <paramref name="format"/>, the first DoP frame with
+    /// <paramref name="marker"/>. The caller has checked that every frame lies within <paramref name="destination"/>
+    /// </summary>
+    /// <param name="pairs">Stereo byte pairs, left byte first, the earliest bit of each byte most significant</param>
+    /// <param name="format">The format to write</param>
+    /// <param name="destination">The buffer</param>
+    /// <param name="left">Addressing of the left words</param>
+    /// <param name="right">Addressing of the right words, adjacent to the left ones</param>
+    /// <param name="marker">DoP marker of the first frame</param>
+    public static void Write(
+        ReadOnlySpan<byte> pairs, DsdFormat format, Span<byte> destination, Addressing left, Addressing right,
+        byte marker)
+    {
+        int wordBytes = (int)format.SampleBytes;
+        int bytesPerFrame = (int)(format.Mode.Quantum / 8);
+        int count = pairs.Length / (2 * bytesPerFrame);
+        int leftAt = left.Start;
+        int rightAt = right.Start;
+        int index = 0;
+        // Native DSD in a word as wide as the payload, frames back to back: the pairs turn into words eight bytes at a
+        // time, split by channel and laid out for the format all at once
+        if (bytesPerFrame == wordBytes && (count <= 1 || left.Stride == 2 * wordBytes) && BitConverter.IsLittleEndian)
+        {
+            // Eight bytes hold whole frames: four of 8 bits, two of 16 or one of 32; the rest goes frame by frame below
+            index = count - count % (4 / wordBytes);
+            int bytes = index * 2 * wordBytes;
+            ConvertWords(format, pairs.Slice(0, bytes), destination.Slice(leftAt, bytes));
+            if (index == count)
+                return;
+            leftAt += bytes;
+            rightAt += bytes;
+        }
+        DsdWordShape shape = DsdWordShape.Of(format);
+        ref byte to = ref MemoryMarshal.GetReference(destination);
+        // Each frame reads the pairs of its payload bytes and splits them by channel: L0 R0 L1 R1 L2 R2 L3 R3
+        // becomes the words L3 L2 L1 L0 and R3 R2 R1 R0, payload byte k in bits 8k to 8k + 7
+        ref byte from = ref MemoryMarshal.GetReference(pairs);
+        int at = index * 2 * bytesPerFrame;
+        for (; index < count;
+             index++, at += 2 * bytesPerFrame, leftAt += left.Stride, rightAt += right.Stride, marker ^= MarkerFlip)
+        {
+            uint leftPayload;
+            uint rightPayload;
+            switch (bytesPerFrame)
+            {
+                case 1:
+                    leftPayload = Unsafe.Add(ref from, at);
+                    rightPayload = Unsafe.Add(ref from, at + 1);
+                    break;
+                case 2:
+                {
+                    uint x = (uint)Split16(ByteOrder.LoadLe32(ref Unsafe.Add(ref from, at)));
+                    leftPayload = x & 0xffff;
+                    rightPayload = x >> 16;
+                    break;
+                }
+                default:
+                {
+                    ulong x = Split32(ByteOrder.LoadLe64(ref Unsafe.Add(ref from, at)));
+                    leftPayload = (uint)x;
+                    rightPayload = (uint)(x >> 32);
+                    break;
+                }
+            }
+            ByteOrder.Store(ref Unsafe.Add(ref to, leftAt), shape.Word(leftPayload, marker), wordBytes);
+            ByteOrder.Store(ref Unsafe.Add(ref to, rightAt), shape.Word(rightPayload, marker), wordBytes);
+        }
     }
 
     #endregion

@@ -178,6 +178,48 @@ public sealed class PackingEquivalenceTests
     }
 
     /// <summary>
+    /// The frame packer writes the words of the oracle over calls of any length, with the DoP markers alternating
+    /// across them
+    /// </summary>
+    [Fact]
+    public void TheFramePackerCarriesTheMarkersAcrossCalls()
+    {
+        const int frames = 301;
+        DsdFormat[] formats = [DsdFormat.U8, DsdFormat.U32Le, DsdFormat.DopPacked24Le, DsdFormat.DopS32LeftLe];
+        Random random = new Random(23);
+
+        foreach (DsdFormat format in formats)
+        {
+            FramePacker packer = new FramePacker(SampleKind.Dsd, (uint)format);
+            int payload = packer.ContentBytes / 2;
+            int width = packer.FrameBytes / 2;
+            byte[] content = new byte[frames * packer.ContentBytes];
+            byte[] actual = new byte[frames * packer.FrameBytes];
+            byte[] expected = new byte[actual.Length];
+
+            random.NextBytes(content);
+            for (int word = 0; word < 2 * frames; word++)
+            {
+                uint bits = 0;
+                for (int index = 0; index < payload; index++)
+                    bits |= (uint)content[word / 2 * packer.ContentBytes + 2 * index + word % 2] << (8 * index);
+                OracleDsdPacker.WriteWord(
+                    OracleDsdPacker.Word(bits, DopPhase.Marker05.Advanced((ulong)word / 2).Marker, format),
+                    expected.AsSpan(word * width, width));
+            }
+            for (int at = 0, count = 1; at < frames; at += count, count = Math.Min(count % 11 + 2, frames - at))
+            {
+                Assert.Equal(
+                    count * packer.FrameBytes,
+                    packer.Pack(
+                        content.AsSpan(at * packer.ContentBytes, count * packer.ContentBytes),
+                        actual.AsSpan(at * packer.FrameBytes)));
+            }
+            Assert.Equal(expected, actual);
+        }
+    }
+
+    /// <summary>
     /// Silence prefill matches the oracle over PCM, native DSD and DoP representations and both DoP phases
     /// </summary>
     [Fact]

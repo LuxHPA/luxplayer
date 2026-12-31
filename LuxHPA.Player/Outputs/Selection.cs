@@ -651,16 +651,7 @@ internal static class Endpoints
 
             if (support.Kind != SupportKind.NativeDsd || (access is not null && support.Access != Access.Any && support.Access != access))
                 continue;
-            DsdFormat? word = (DsdWord)support.Format switch
-            {
-                DsdWord.U8 => DsdFormat.U8,
-                DsdWord.U16Le => DsdFormat.U16Le,
-                DsdWord.U16Be => DsdFormat.U16Be,
-                DsdWord.U32Le => DsdFormat.U32Le,
-                DsdWord.U32Be => DsdFormat.U32Be,
-                _ => null,
-            };
-            if (word is not { } storage)
+            if (((DsdWord)support.Format).Storage is not { } storage)
                 continue;
             bits = Bitstream.Of(storage).Bits;
             highest = 0;
