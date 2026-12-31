@@ -15,12 +15,14 @@ namespace LuxHPA.Player.Tests;
 /// </summary>
 public sealed class StdoutTests
 {
-    #region Static fields
+    #region Static properties
 
     /// <summary>
-    /// The time of every turn
+    /// The layout of the pool of the DoP content
     /// </summary>
-    private static readonly MonotonicTime s_now = default;
+    internal static PoolLayout DopLayout { get; } = new PoolLayout(
+        new SlotCount(2), new StorageBytes(32), new SegmentCount(2), new RecordCount(2), new RecordCount(6),
+        new FactCount(2), new FactCount(2));
 
     #endregion
 
@@ -39,16 +41,16 @@ public sealed class StdoutTests
         WithFixture(writer, (owner, ports, control, parked) =>
         {
             OpenBinding(owner, ports, TestSupport.PcmBinding());
-            Assert.True(ports.TrySend(EndpointCommand.Start(Start(control, parked))));
+            Assert.True(ports.TrySend(EndpointCommand.Start(TestSupport.StartParked(control, parked))));
 
             for (int index = 0; index < 8 && writer.Calls < 1; index++)
-                Step(owner);
+                TestSupport.Step(owner);
             Assert.Equal(1, writer.Calls);
             Assert.Equal(3, writer.Lengths[0]);
             Assert.Equal(new byte[] { 0x04, 0x03, 0x02 }, writer.Bytes[0].AsSpan(0, 3).ToArray());
 
             long before = GC.GetAllocatedBytesForCurrentThread();
-            bool worked = Stepped(owner);
+            bool worked = TestSupport.Step(owner);
             long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
             Assert.False(worked);
             Assert.Equal(0, allocated);
@@ -59,12 +61,12 @@ public sealed class StdoutTests
                 new InvalidationSeq(1), new PlaybackEpoch(2), new EndpointEpoch(1), new CommandSeq(1));
             Assert.Null(control.Invalidate(invalidation, out InvalidationAdmission admission));
             Assert.Equal(InvalidationAdmission.Published, admission);
-            Step(owner);
+            TestSupport.Step(owner);
             Assert.Equal(3, writer.Calls);
 
             Assert.True(ports.TrySend(EndpointCommand.Of(EndpointCommandKind.Stop)));
-            Step(owner);
-            Step(owner);
+            TestSupport.Step(owner);
+            TestSupport.Step(owner);
             EndpointEvent? stopped = ports.Poll();
             Assert.Equal(EndpointEventKind.Parked, stopped?.Kind);
             Assert.Null(stopped!.Value.Failure);
@@ -77,16 +79,16 @@ public sealed class StdoutTests
             Assert.Equal(TestSupport.PcmBinding(), snapshot.Committed.Binding);
             Assert.Null(control.PollAck(out InvalidationAck? ack));
             Assert.Equal(invalidation, ack?.Request);
-            Step(owner);
+            TestSupport.Step(owner);
             Assert.Equal(EndpointEventKind.Closed, ports.Poll()?.Kind);
 
             OpenBinding(owner, ports, TestSupport.PcmBinding());
-            Assert.True(ports.TrySend(EndpointCommand.Start(Start(control, returned))));
+            Assert.True(ports.TrySend(EndpointCommand.Start(TestSupport.StartParked(control, returned))));
             bool measuredSuffix = false;
             for (int index = 0; index < 8; index++)
             {
                 before = GC.GetAllocatedBytesForCurrentThread();
-                Step(owner);
+                TestSupport.Step(owner);
                 allocated = GC.GetAllocatedBytesForCurrentThread() - before;
                 if (writer.Calls >= 4)
                 {
@@ -115,41 +117,41 @@ public sealed class StdoutTests
         WithFixture(writer, (owner, ports, control, parked) =>
         {
             OpenBinding(owner, ports, TestSupport.PcmBinding());
-            Assert.True(ports.TrySend(EndpointCommand.Start(Start(control, parked))));
+            Assert.True(ports.TrySend(EndpointCommand.Start(TestSupport.StartParked(control, parked))));
             for (int index = 0; index < 8 && writer.Calls != 1; index++)
-                Step(owner);
+                TestSupport.Step(owner);
             Assert.Equal(1, writer.Calls);
 
             Assert.True(ports.TrySend(EndpointCommand.Of(EndpointCommandKind.Stop)));
-            Step(owner);
-            Step(owner);
+            TestSupport.Step(owner);
+            TestSupport.Step(owner);
             EndpointEvent? stopped = ports.Poll();
             Assert.Equal(EndpointEventKind.Parked, stopped?.Kind);
             Assert.Null(stopped!.Value.Failure);
             Parked returned = stopped.Value.Executor;
-            Step(owner);
+            TestSupport.Step(owner);
             Assert.Equal(EndpointEventKind.Closed, ports.Poll()?.Kind);
 
             OpenBinding(owner, ports, TestSupport.PcmBinding());
             Assert.Equal(1, writer.Calls);
-            Assert.True(ports.TrySend(EndpointCommand.Start(Start(control, returned))));
+            Assert.True(ports.TrySend(EndpointCommand.Start(TestSupport.StartParked(control, returned))));
             for (int index = 0; index < 8 && writer.Calls != 2; index++)
-                Step(owner);
+                TestSupport.Step(owner);
             Assert.Equal(2, writer.Calls);
 
             Assert.True(ports.TrySend(EndpointCommand.Of(EndpointCommandKind.Shutdown)));
-            Step(owner);
-            Step(owner);
-            Assert.False(Stepped(owner));
+            TestSupport.Step(owner);
+            TestSupport.Step(owner);
+            Assert.False(TestSupport.Step(owner));
             ports.Abort();
             EndpointEvent? terminal = ports.Poll();
             Assert.Equal(EndpointEventKind.Parked, terminal?.Kind);
             Assert.Null(terminal!.Value.Failure);
-            Step(owner);
+            TestSupport.Step(owner);
             Assert.Equal(EndpointEventKind.Closed, ports.Poll()?.Kind);
-            Step(owner);
+            TestSupport.Step(owner);
             Assert.Equal(EndpointEventKind.Stopped, ports.Poll()?.Kind);
-            Assert.False(Stepped(owner));
+            Assert.False(TestSupport.Step(owner));
             Assert.Equal(2, writer.Calls);
         });
     }
@@ -164,9 +166,9 @@ public sealed class StdoutTests
         WithFixture(writer, (owner, ports, control, parked) =>
         {
             OpenBinding(owner, ports, TestSupport.PcmBinding());
-            Assert.True(ports.TrySend(EndpointCommand.Start(Start(control, parked))));
+            Assert.True(ports.TrySend(EndpointCommand.Start(TestSupport.StartParked(control, parked))));
             for (int index = 0; index < 8 && writer.Calls != 2; index++)
-                Step(owner);
+                TestSupport.Step(owner);
             Assert.Equal(2, writer.Calls);
             Assert.Null(ports.Poll());
         });
@@ -182,16 +184,14 @@ public sealed class StdoutTests
             new ScriptedWrite(WriteAction.Prefix, 1), new ScriptedWrite(WriteAction.WouldBlock, 0), new ScriptedWrite(WriteAction.All, 0),
             new ScriptedWrite(WriteAction.All, 0), new ScriptedWrite(WriteAction.All, 0), new ScriptedWrite(WriteAction.All, 0));
         Run(
-            new PoolLayout(
-                new SlotCount(2), new StorageBytes(32), new SegmentCount(2), new RecordCount(2), new RecordCount(6),
-                new FactCount(2), new FactCount(2)),
+            DopLayout,
             new StdoutSettings { Format = PcmFormat.S24PackedLe, DsdMode = BitstreamMode.Dop }, DopBinding(), true,
             false, writer, (owner, ports, control, parked) =>
         {
             OpenBinding(owner, ports, DopBinding());
-            Assert.True(ports.TrySend(EndpointCommand.Start(Start(control, parked))));
+            Assert.True(ports.TrySend(EndpointCommand.Start(TestSupport.StartParked(control, parked))));
             for (int index = 0; index < 8 && writer.Calls < 5; index++)
-                Step(owner);
+                TestSupport.Step(owner);
             Assert.Equal(1, writer.Lengths[0]);
             Assert.Equal(0, writer.Lengths[1]);
             byte[] combined = new byte[18];
@@ -213,6 +213,28 @@ public sealed class StdoutTests
         });
     }
 
+    /// <summary>
+    /// A refused open leaves the sink open before it as it was: the content goes out in its layout
+    /// </summary>
+    [Fact]
+    public void ARefusedOpenKeepsTheLayoutOfTheOpenSink()
+    {
+        TestWriter writer = new TestWriter();
+        WithFixture(writer, (owner, ports, control, parked) =>
+        {
+            OpenBinding(owner, ports, TestSupport.PcmBinding());
+            EndpointEvent refused = TestSupport.OpenOutput(owner, ports, TestSupport.PcmBinding(rate: 44_100));
+            Assert.Equal(EndpointErrorKind.InvalidInput, refused.Failure?.Kind);
+
+            Assert.True(ports.TrySend(EndpointCommand.Start(TestSupport.StartParked(control, parked))));
+            for (int index = 0; index < 8 && writer.Calls < 1; index++)
+                TestSupport.Step(owner);
+            Assert.Equal(
+                new byte[] { 0x04, 0x03, 0x02, 0x01, 0xbc, 0xcc, 0xdd, 0xee },
+                writer.Bytes[0].AsSpan(0, writer.Lengths[0]).ToArray());
+        });
+    }
+
     #endregion
 
     #region Private methods
@@ -221,7 +243,7 @@ public sealed class StdoutTests
     /// The DoP binding at the 48 kHz client rate of endpoint 1
     /// </summary>
     /// <returns>The binding</returns>
-    private static OutputBinding DopBinding()
+    internal static OutputBinding DopBinding()
     {
         Assert.Null(DsdBitRate.Create(48_000 * (uint)BitstreamMode.Dop.Quantum, out DsdBitRate bitrate));
         Assert.True(BitstreamBinding.TryCreate(new EndpointEpoch(1), BitstreamMode.Dop, bitrate, 48_000, out BitstreamBinding binding));
@@ -229,8 +251,8 @@ public sealed class StdoutTests
     }
 
     /// <summary>
-    /// Runs <paramref name="test"/> on a stdout owner over <paramref name="writer"/> and a renderer bound to
-    /// <paramref name="binding"/> that holds one PCM frame, or 13 DSD bits when <paramref name="dsd"/>
+    /// Runs <paramref name="test"/> on a stdout owner over <paramref name="writer"/> and the renderer of
+    /// <see cref="WithRenderer"/>
     /// </summary>
     /// <param name="layout">The layout of the pool</param>
     /// <param name="settings">The stdout settings</param>
@@ -241,7 +263,26 @@ public sealed class StdoutTests
     /// <param name="test">The test</param>
     private static void Run(
         PoolLayout layout, StdoutSettings settings, OutputBinding binding, bool dsd, bool serviceParked,
-        TestWriter writer, Fixture test)
+        IStdoutWriter writer, Fixture test) =>
+        WithRenderer(layout, binding, dsd, serviceParked, (control, parked) =>
+        {
+            Assert.Null(StdoutOwner.Create(
+                writer, settings, [48_000], 1, TimeSpan.FromMilliseconds(1), () => { }, out StdoutOwner? owner,
+                out EndpointPorts? ports));
+            test(owner, ports, control, parked);
+        });
+
+    /// <summary>
+    /// Runs <paramref name="test"/> on a renderer bound to <paramref name="binding"/> that holds one PCM frame, or 13
+    /// DSD bits when <paramref name="dsd"/>
+    /// </summary>
+    /// <param name="layout">The layout of the pool</param>
+    /// <param name="binding">The binding of the renderer</param>
+    /// <param name="dsd">Whether the content is DSD</param>
+    /// <param name="serviceParked">Whether the parked executor is serviced before the test</param>
+    /// <param name="test">The test</param>
+    internal static void WithRenderer(
+        PoolLayout layout, OutputBinding binding, bool dsd, bool serviceParked, Action<ControlOwner, Parked> test)
     {
         Assert.Null(layout.Validate(out ValidatedPoolLayout validated));
         PoolParts parts = new PoolStorage(validated).Split();
@@ -287,9 +328,7 @@ public sealed class StdoutTests
             if (parked.Service(out _) is not null)
                 break;
         }
-        Assert.Null(StdoutOwner.Create(
-            writer, settings, [48_000], 1, TimeSpan.FromMilliseconds(1), () => { }, out StdoutOwner? owner, out EndpointPorts? ports));
-        test(owner, ports, control, parked);
+        test(control, parked);
         // The renderer is dropped with the fixture, wherever its executor ended up
         parked.Dispose();
         Assert.Null(renderStorage.RecoverTimelineNonRt(parts.Receiver));
@@ -301,7 +340,7 @@ public sealed class StdoutTests
     /// </summary>
     /// <param name="writer">The writer of the owner</param>
     /// <param name="test">The test</param>
-    private static void WithFixture(TestWriter writer, Fixture test) =>
+    internal static void WithFixture(IStdoutWriter writer, Fixture test) =>
         Run(
             new PoolLayout(
                 new SlotCount(2), new StorageBytes(32), new SegmentCount(1), new RecordCount(1), new RecordCount(4),
@@ -309,53 +348,13 @@ public sealed class StdoutTests
             new StdoutSettings(), TestSupport.PcmBinding(), false, true, writer, test);
 
     /// <summary>
-    /// One turn of <paramref name="owner"/>, which must succeed
-    /// </summary>
-    /// <param name="owner">The owner</param>
-    private static void Step(StdoutOwner owner)
-    {
-        Assert.Null(owner.Step(s_now, out _));
-    }
-
-    /// <summary>
-    /// One turn of <paramref name="owner"/>, which must succeed
-    /// </summary>
-    /// <param name="owner">The owner</param>
-    /// <returns>Whether the turn did any work</returns>
-    private static bool Stepped(StdoutOwner owner)
-    {
-        Assert.Null(owner.Step(s_now, out bool worked));
-        return worked;
-    }
-
-    /// <summary>
     /// Opens the sink of <paramref name="owner"/> at <paramref name="target"/>, which must succeed
     /// </summary>
     /// <param name="owner">The owner</param>
     /// <param name="ports">The ports of the owner</param>
     /// <param name="target">The binding to open</param>
-    private static void OpenBinding(StdoutOwner owner, EndpointPorts ports, OutputBinding target)
-    {
-        Assert.True(ports.TrySend(EndpointCommand.Open(target)));
-        Step(owner);
-        Step(owner);
-        EndpointEvent? opened = ports.Poll();
-        Assert.NotNull(opened);
-        Assert.Equal(EndpointEventKind.Opened, opened.Value.Kind);
-        Assert.Null(opened.Value.Failure);
-    }
-
-    /// <summary>
-    /// Starts <paramref name="parked"/> for <paramref name="control"/>
-    /// </summary>
-    /// <param name="control">The owner of the controls</param>
-    /// <param name="parked">The parked executor</param>
-    /// <returns>The running executor</returns>
-    private static Running Start(ControlOwner control, Parked parked)
-    {
-        Assert.Null(parked.Start(control, out Running running));
-        return running;
-    }
+    private static void OpenBinding(StdoutOwner owner, EndpointPorts ports, OutputBinding target) =>
+        Assert.Null(TestSupport.OpenOutput(owner, ports, target).Failure);
 
     #endregion
 
@@ -469,7 +468,7 @@ public sealed class StdoutTests
     /// <summary>
     /// A test on a stdout owner, its ports, the owner of the controls and the parked executor
     /// </summary>
-    private delegate void Fixture(StdoutOwner owner, EndpointPorts ports, ControlOwner control, Parked parked);
+    internal delegate void Fixture(StdoutOwner owner, EndpointPorts ports, ControlOwner control, Parked parked);
 
     #endregion
 }

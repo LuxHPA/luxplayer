@@ -720,9 +720,7 @@ internal static class Packing
     public static PcmPackingError? PrefillSilence(
         OutputRepresentation representation, DopPhase phase, PcmOutputLayout destination, uint frames)
     {
-        ulong width = representation.Kind == RepresentationKind.Pcm
-            ? representation.PcmFormat.SampleBytes.Value
-            : representation.DsdFormat.SampleBytes;
+        ulong width = representation.SampleBytes;
         if (Addressing.ValidateLayout(destination, 0, frames, width, out Addressing left, out Addressing right) is { } error)
             return error;
         ref byte bytes = ref MemoryMarshal.GetReference(destination.Bytes);

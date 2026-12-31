@@ -88,5 +88,11 @@ internal readonly record struct OutputRepresentation
     /// </summary>
     public DsdFormat DsdFormat { get; }
 
+    /// <summary>
+    /// Bytes per channel of one output frame, padding included
+    /// </summary>
+    public ulong SampleBytes =>
+        this.Kind == RepresentationKind.Pcm ? this.PcmFormat.SampleBytes.Value : this.DsdFormat.SampleBytes;
+
     #endregion
 }

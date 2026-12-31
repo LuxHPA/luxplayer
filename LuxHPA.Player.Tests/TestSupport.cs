@@ -4,6 +4,7 @@
 using LuxHPA.Output;
 using LuxHPA.Player.Domain;
 using LuxHPA.Player.Engine;
+using LuxHPA.Player.Outputs;
 using System.Buffers.Binary;
 
 namespace LuxHPA.Player.Tests;
@@ -162,6 +163,47 @@ internal static class TestSupport
                 return;
         }
         Assert.Fail("the Resume that releases the renderer was not applied");
+    }
+
+    /// <summary>
+    /// Starts <paramref name="parked"/> for <paramref name="control"/>
+    /// </summary>
+    /// <param name="control">The owner of the controls</param>
+    /// <param name="parked">The parked executor</param>
+    /// <returns>The running executor</returns>
+    public static Running StartParked(ControlOwner control, Parked parked)
+    {
+        Assert.Null(parked.Start(control, out Running running));
+        return running;
+    }
+
+    /// <summary>
+    /// One turn of <paramref name="owner"/> at <paramref name="now"/>, which must succeed
+    /// </summary>
+    /// <param name="owner">The owner</param>
+    /// <param name="now">The time of the turn</param>
+    /// <returns>Whether the turn did any work</returns>
+    public static bool Step(EndpointOwner owner, MonotonicTime now = default)
+    {
+        Assert.Null(owner.Step(now, out bool worked));
+        return worked;
+    }
+
+    /// <summary>
+    /// Asks <paramref name="owner"/> to open its output at <paramref name="binding"/>
+    /// </summary>
+    /// <param name="owner">The owner</param>
+    /// <param name="ports">The ports of the owner</param>
+    /// <param name="binding">The binding to open</param>
+    /// <returns>The answer of the owner</returns>
+    public static EndpointEvent OpenOutput(EndpointOwner owner, EndpointPorts ports, OutputBinding binding)
+    {
+        Assert.True(ports.TrySend(EndpointCommand.Open(binding)));
+        Step(owner);
+        Step(owner);
+        EndpointEvent? opened = ports.Poll();
+        Assert.Equal(EndpointEventKind.Opened, opened?.Kind);
+        return opened!.Value;
     }
 
     #endregion

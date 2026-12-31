@@ -29,15 +29,6 @@ public sealed class NativeOwnerTests
 
     #endregion
 
-    #region Static fields
-
-    /// <summary>
-    /// The time of every turn
-    /// </summary>
-    private static readonly MonotonicTime s_now = default;
-
-    #endregion
-
     #region Public methods
 
     /// <summary>
@@ -49,7 +40,7 @@ public sealed class NativeOwnerTests
         WithFixture(false, (owner, ports, _, control, parked) =>
         {
             AssertOpened(OpenedEvent(owner, ports));
-            Assert.True(ports.TrySend(EndpointCommand.Start(Start(control, parked))));
+            Assert.True(ports.TrySend(EndpointCommand.Start(TestSupport.StartParked(control, parked))));
 
             AudioPositionSnapshot snapshot = Accepted(owner, ports);
             Assert.Equal(TestSupport.PcmBinding(), snapshot.Committed.Binding);
@@ -58,29 +49,28 @@ public sealed class NativeOwnerTests
             Assert.NotNull(snapshot.Clock);
 
             Assert.True(ports.TrySend(EndpointCommand.Of(EndpointCommandKind.Stop)));
-            Step(owner);
-            Step(owner);
+            TestSupport.Step(owner);
+            TestSupport.Step(owner);
             Parked returned = ParkedEvent(ports, false);
             Assert.Equal(1UL, returned.PositionSnapshot().Committed.AcceptedTransport.Count);
-            Step(owner);
+            TestSupport.Step(owner);
             Assert.Equal(EndpointEventKind.Closed, ports.Poll()?.Kind);
 
             AssertOpened(OpenedEvent(owner, ports));
-            Assert.True(ports.TrySend(EndpointCommand.Start(Start(control, returned))));
-            Step(owner);
+            Assert.True(ports.TrySend(EndpointCommand.Start(TestSupport.StartParked(control, returned))));
+            TestSupport.Step(owner);
 
             Assert.True(ports.TrySend(EndpointCommand.Of(EndpointCommandKind.Shutdown)));
-            Step(owner);
-            Step(owner);
-            Step(owner);
+            TestSupport.Step(owner);
+            TestSupport.Step(owner);
+            TestSupport.Step(owner);
             ports.Abort();
             ParkedEvent(ports, false);
-            Step(owner);
+            TestSupport.Step(owner);
             Assert.Equal(EndpointEventKind.Closed, ports.Poll()?.Kind);
-            Step(owner);
+            TestSupport.Step(owner);
             Assert.Equal(EndpointEventKind.Stopped, ports.Poll()?.Kind);
-            Assert.Null(owner.Step(s_now, out bool worked));
-            Assert.False(worked);
+            Assert.False(TestSupport.Step(owner));
             Assert.Null(ports.Poll());
         });
     }
@@ -97,13 +87,12 @@ public sealed class NativeOwnerTests
             Assert.Equal(EndpointErrorKind.Native, opened.Failure?.Kind);
             Assert.False(opened.Failure!.Value.Reopens);
             Assert.True(ports.TrySend(EndpointCommand.Of(EndpointCommandKind.Shutdown)));
-            Step(owner);
-            Step(owner);
+            TestSupport.Step(owner);
+            TestSupport.Step(owner);
             Assert.Equal(EndpointEventKind.Closed, ports.Poll()?.Kind);
-            Step(owner);
+            TestSupport.Step(owner);
             Assert.Equal(EndpointEventKind.Stopped, ports.Poll()?.Kind);
-            Assert.Null(owner.Step(s_now, out bool worked));
-            Assert.False(worked);
+            Assert.False(TestSupport.Step(owner));
         });
     }
 
@@ -150,12 +139,12 @@ public sealed class NativeOwnerTests
         WithFixture(false, (owner, ports, device, control, parked) =>
         {
             AssertOpened(OpenedEvent(owner, ports));
-            Assert.True(ports.TrySend(EndpointCommand.Start(Start(control, parked))));
+            Assert.True(ports.TrySend(EndpointCommand.Start(TestSupport.StartParked(control, parked))));
             Accepted(owner, ports);
 
             device.Last!.LostStatus = OutputStatus.Lost;
-            Step(owner);
-            Step(owner);
+            TestSupport.Step(owner);
+            TestSupport.Step(owner);
             EndpointEvent? lost = ports.Poll();
             Assert.Equal(EndpointEventKind.Parked, lost?.Kind);
             Assert.True(lost!.Value.Failure!.Value.Reopens);
@@ -174,7 +163,7 @@ public sealed class NativeOwnerTests
         WithFixture(false, (owner, ports, device, control, parked) =>
         {
             AssertOpened(OpenedEvent(owner, ports));
-            Assert.True(ports.TrySend(EndpointCommand.Start(Start(control, parked))));
+            Assert.True(ports.TrySend(EndpointCommand.Start(TestSupport.StartParked(control, parked))));
             Accepted(owner, ports);
             FakeOutput output = device.Last!;
             ulong written = output.Written;
@@ -211,7 +200,7 @@ public sealed class NativeOwnerTests
         WithFixture(false, (owner, ports, device, control, parked) =>
         {
             AssertOpened(OpenedEvent(owner, ports));
-            Assert.True(ports.TrySend(EndpointCommand.Start(Start(control, parked))));
+            Assert.True(ports.TrySend(EndpointCommand.Start(TestSupport.StartParked(control, parked))));
             Accepted(owner, ports);
             FakeOutput output = device.Last!;
             ulong nanoseconds = 0UL;
@@ -245,13 +234,13 @@ public sealed class NativeOwnerTests
         WithFixture(false, (owner, ports, device, control, parked) =>
         {
             AssertOpened(OpenedEvent(owner, ports));
-            Assert.True(ports.TrySend(EndpointCommand.Start(Start(control, parked))));
+            Assert.True(ports.TrySend(EndpointCommand.Start(TestSupport.StartParked(control, parked))));
             FakeOutput output = device.Last!;
             // The renderer prepares one frame per batch: the four frames of content take four writes
             for (int index = 0; index < 16 && output.Writes == 0; index++)
             {
                 ulong turns = output.Turns;
-                Step(owner);
+                TestSupport.Step(owner);
                 if (output.Writes != 0)
                 {
                     Assert.Equal(1UL, output.Turns - turns);
@@ -272,19 +261,19 @@ public sealed class NativeOwnerTests
         WithStream(false, (owner, ports, device, control, parked, source) =>
         {
             AssertOpened(OpenedEvent(owner, ports));
-            Assert.True(ports.TrySend(EndpointCommand.Start(Start(control, parked))));
+            Assert.True(ports.TrySend(EndpointCommand.Start(TestSupport.StartParked(control, parked))));
             FakeOutput output = device.Last!;
             for (int index = 0; index < 16 && output.Written < 4; index++)
-                Step(owner);
+                TestSupport.Step(owner);
             Assert.Equal(4UL, output.Written);
             // The ring holds two periods: the turns wait for the content, with no silence
             for (int index = 0; index < 8; index++)
-                Step(owner);
+                TestSupport.Step(owner);
             Assert.Equal(4UL, output.Written);
 
             source.Publish(2);
             for (int index = 0; index < 16 && output.Written < 6; index++)
-                Step(owner);
+                TestSupport.Step(owner);
             Assert.Equal(6UL, output.Written);
             Assert.Equal(0UL, source.Storage.Underruns.Count);
         }, 4);
@@ -299,15 +288,15 @@ public sealed class NativeOwnerTests
         WithStream(false, (owner, ports, device, control, parked, source) =>
         {
             AssertOpened(OpenedEvent(owner, ports));
-            Assert.True(ports.TrySend(EndpointCommand.Start(Start(control, parked))));
+            Assert.True(ports.TrySend(EndpointCommand.Start(TestSupport.StartParked(control, parked))));
             FakeOutput output = device.Last!;
             for (int index = 0; index < 16 && output.Written < 4; index++)
-                Step(owner);
+                TestSupport.Step(owner);
             Assert.Equal(4UL, output.Written);
             // Less than two periods left: silence goes in while the content is late
             output.Play(3);
             for (int index = 0; index < 4; index++)
-                Step(owner);
+                TestSupport.Step(owner);
             Assert.True(output.Written > 4);
             Assert.Equal(0UL, source.Storage.Underruns.Count);
 
@@ -315,7 +304,7 @@ public sealed class NativeOwnerTests
             output.Play(FakeOutput.BufferFrames);
             source.Publish(2);
             for (int index = 0; index < 16 && output.Written < silence + 2; index++)
-                Step(owner);
+                TestSupport.Step(owner);
             Assert.Equal(1UL, source.Storage.Underruns.Count);
         }, 4);
     }
@@ -333,15 +322,15 @@ public sealed class NativeOwnerTests
         WithStream(false, (owner, ports, device, control, parked, source) =>
         {
             AssertOpened(OpenedEvent(owner, ports));
-            Assert.True(ports.TrySend(EndpointCommand.Start(Start(control, parked))));
+            Assert.True(ports.TrySend(EndpointCommand.Start(TestSupport.StartParked(control, parked))));
             FakeOutput output = device.Last!;
             source.Next(44_100);
             for (int index = 0; index < 16 && output.Written < 4; index++)
-                Step(owner);
+                TestSupport.Step(owner);
             Assert.Equal(4UL, output.Written);
             Assert.True(output.Playing);
             for (int index = 0; index < 4; index++)
-                Step(owner);
+                TestSupport.Step(owner);
             Assert.False(output.Playing);
             Assert.False(output.Disposed);
 
@@ -351,13 +340,38 @@ public sealed class NativeOwnerTests
             EndpointEvent? change = null;
             for (int index = 0; index < 4 && change is null; index++)
             {
-                Step(owner);
+                TestSupport.Step(owner);
                 change = ports.Poll();
             }
             Assert.Equal(EndpointEventKind.Parked, change?.Kind);
             Assert.True(output.Disposed);
             Assert.Equal(!plays, change!.Value.Failure is { Reopens: true });
         }, 4);
+    }
+
+    /// <summary>
+    /// DoP content of the renderer goes into the ring in the DoP format of the output, left-aligned in 32 bits with its
+    /// markers
+    /// </summary>
+    [Fact]
+    public void DopContentGoesIntoTheRingInTheFormatOfTheOutput()
+    {
+        StdoutTests.WithRenderer(StdoutTests.DopLayout, StdoutTests.DopBinding(), true, false, (control, parked) =>
+        {
+            FakeDevice device = new FakeDevice(false);
+            NativeOwner owner = Owner(device, OutputTarget.Alsa, out EndpointPorts ports);
+            Assert.Null(TestSupport.OpenOutput(owner, ports, StdoutTests.DopBinding()).Failure);
+            Assert.True(ports.TrySend(EndpointCommand.Start(TestSupport.StartParked(control, parked))));
+            FakeOutput output = device.Last!;
+            for (int index = 0; index < 16 && output.Written < 2; index++)
+                TestSupport.Step(owner);
+            Assert.Equal(
+                new byte[]
+                {
+                    0x00, 0x49, 0xd3, 0x05, 0x00, 0xb1, 0x2c, 0x05, 0x00, 0x69, 0x69, 0xfa, 0x00, 0x69, 0x69, 0xfa,
+                },
+                output.Start.AsSpan(0, 16).ToArray());
+        });
     }
 
     /// <summary>
@@ -374,7 +388,7 @@ public sealed class NativeOwnerTests
             WithFixture(false, (owner, ports, device, control, parked) =>
             {
                 AssertOpened(OpenedEvent(owner, ports));
-                Assert.True(ports.TrySend(EndpointCommand.Start(Start(control, parked))));
+                Assert.True(ports.TrySend(EndpointCommand.Start(TestSupport.StartParked(control, parked))));
                 Accepted(owner, ports);
                 FakeOutput output = device.Last!;
                 Assert.Single(changes);
@@ -384,7 +398,7 @@ public sealed class NativeOwnerTests
                 for (int index = 0; index < 4; index++)
                 {
                     output.Play(2);
-                    Step(owner);
+                    TestSupport.Step(owner);
                     ports.Position();
                 }
                 Assert.Equal(2, changes.Count);
@@ -398,12 +412,12 @@ public sealed class NativeOwnerTests
                 Assert.Same(changes[1], stream);
 
                 Assert.True(ports.TrySend(EndpointCommand.Of(EndpointCommandKind.Stop)));
-                Step(owner);
-                Step(owner);
+                TestSupport.Step(owner);
+                TestSupport.Step(owner);
                 ParkedEvent(ports, false);
                 Assert.True(ports.TrySend(EndpointCommand.Of(EndpointCommandKind.Shutdown)));
                 for (int index = 0; index < 4; index++)
-                    Step(owner);
+                    TestSupport.Step(owner);
                 Assert.Equal(3, changes.Count);
                 Assert.Null(changes[2]);
                 Assert.Null(PlayingStream.Read());
@@ -427,7 +441,7 @@ public sealed class NativeOwnerTests
     /// <param name="test">The test</param>
     /// <param name="frames">The frames of content</param>
     /// <param name="backend">The backend the owner drives</param>
-    private static void WithFixture(bool refuses, Fixture test, int frames = 1, OutputTarget backend = OutputTarget.Alsa) =>
+    internal static void WithFixture(bool refuses, Fixture test, int frames = 1, OutputTarget backend = OutputTarget.Alsa) =>
         WithStream(refuses, (owner, ports, device, control, parked, _) => test(owner, ports, device, control, parked), frames, true, backend);
 
     /// <summary>
@@ -480,9 +494,7 @@ public sealed class NativeOwnerTests
                 break;
         }
         FakeDevice device = new FakeDevice(refuses);
-        NativeOwner owner = new NativeOwner(
-            device, new NativeRequests((uint)PcmFormat.S32Le, DsdFormat.DopS32LeftLe, Access.Shared, VolumeMode.Software, backend),
-            new NativeLimits(8, TimeSpan.FromMilliseconds(1), TimeSpan.FromSeconds(2)), () => { }, out EndpointPorts? ports);
+        NativeOwner owner = Owner(device, backend, out EndpointPorts ports);
         test(owner, ports, device, control, parked, new Source(ledger, producer, renderStorage));
         if (!finish)
             Assert.Null(producer.Finish(ProductionOutcome.Complete));
@@ -493,10 +505,16 @@ public sealed class NativeOwnerTests
     }
 
     /// <summary>
-    /// One turn of <paramref name="owner"/>, which must succeed
+    /// An owner over <paramref name="device"/> that writes at most 8 frames a batch
     /// </summary>
-    /// <param name="owner">The owner</param>
-    private static void Step(NativeOwner owner) => Assert.Null(owner.Step(s_now, out _));
+    /// <param name="device">The device to open</param>
+    /// <param name="backend">The backend the owner drives</param>
+    /// <param name="ports">The ports of the owner</param>
+    /// <returns>The owner</returns>
+    private static NativeOwner Owner(FakeDevice device, OutputTarget backend, out EndpointPorts ports) =>
+        new NativeOwner(
+            device, new NativeRequests((uint)PcmFormat.S32Le, DsdFormat.DopS32LeftLe, Access.Shared, VolumeMode.Software, backend),
+            new NativeLimits(8, TimeSpan.FromMilliseconds(1), TimeSpan.FromSeconds(2)), () => { }, out ports);
 
     /// <summary>
     /// Opens the output of <paramref name="owner"/> at the binding of the tests
@@ -504,15 +522,8 @@ public sealed class NativeOwnerTests
     /// <param name="owner">The owner</param>
     /// <param name="ports">The ports of the owner</param>
     /// <returns>The answer of the owner</returns>
-    private static EndpointEvent OpenedEvent(NativeOwner owner, EndpointPorts ports)
-    {
-        Assert.True(ports.TrySend(EndpointCommand.Open(TestSupport.PcmBinding())));
-        Step(owner);
-        Step(owner);
-        EndpointEvent? opened = ports.Poll();
-        Assert.Equal(EndpointEventKind.Opened, opened?.Kind);
-        return opened!.Value;
-    }
+    private static EndpointEvent OpenedEvent(NativeOwner owner, EndpointPorts ports) =>
+        TestSupport.OpenOutput(owner, ports, TestSupport.PcmBinding());
 
     /// <summary>
     /// Takes the Parked event, with a failure when <paramref name="failed"/>
@@ -541,18 +552,6 @@ public sealed class NativeOwnerTests
     }
 
     /// <summary>
-    /// Starts <paramref name="parked"/> for <paramref name="control"/>
-    /// </summary>
-    /// <param name="control">The owner of the controls</param>
-    /// <param name="parked">The parked executor</param>
-    /// <returns>The running executor</returns>
-    private static Running Start(ControlOwner control, Parked parked)
-    {
-        Assert.Null(parked.Start(control, out Running running));
-        return running;
-    }
-
-    /// <summary>
     /// Turns until the owner publishes a position that accepted the first frame
     /// </summary>
     /// <param name="owner">The owner</param>
@@ -562,7 +561,7 @@ public sealed class NativeOwnerTests
     {
         for (int index = 0; index < 16; index++)
         {
-            Step(owner);
+            TestSupport.Step(owner);
             if (ports.Position() is { } sample && sample.Position.Committed.AcceptedTransport.Count >= 1)
                 return sample.Position;
         }
@@ -616,13 +615,17 @@ public sealed class NativeOwnerTests
         #region Constructor
 
         /// <summary>
-        /// An output of <paramref name="device"/> open in <paramref name="format"/>
+        /// An output of <paramref name="device"/> open as <paramref name="request"/> asks
         /// </summary>
-        public FakeOutput(FakeDevice device, PcmFormat format)
+        public FakeOutput(FakeDevice device, OutputRequest request)
         {
+            ulong width = request.Kind == SampleKind.Pcm
+                ? ((PcmFormat)request.Format).SampleBytes.Value
+                : ((DsdFormat)request.Format).SampleBytes;
+
             this._device = device;
             this.Opened = new OpenedOutput(
-                1, BufferFrames, PeriodFrames, SampleKind.Pcm, (uint)format, (uint)format.SampleBytes.Value * 2, Access.Shared, false, 0,
+                1, BufferFrames, PeriodFrames, request.Kind, request.Format, (uint)width * 2, Access.Shared, false, 0,
                 true, null, 0);
         }
 
@@ -644,6 +647,9 @@ public sealed class NativeOwnerTests
             this.Writes++;
             ulong taken = Math.Min((ulong)frames.Length / this.Opened.FrameBytes, this.Free);
             this._queued += taken;
+            int start = (int)Math.Min(this.Written * this.Opened.FrameBytes, (ulong)this.Start.Length);
+            int copied = Math.Min((int)(taken * this.Opened.FrameBytes), this.Start.Length - start);
+            frames.Slice(0, copied).CopyTo(this.Start.AsSpan(start));
             if (frames.ContainsAnyExcept((byte)0))
                 this._device.Hear();
             this.Written += taken;
@@ -721,6 +727,11 @@ public sealed class NativeOwnerTests
         /// The frames written into the ring
         /// </summary>
         public ulong Written { get; private set; }
+
+        /// <summary>
+        /// The first bytes written into the ring
+        /// </summary>
+        public byte[] Start { get; } = new byte[64];
 
         /// <summary>
         /// Calls of the library a playback turn makes: free frames, clock, writes and
@@ -855,7 +866,7 @@ public sealed class NativeOwnerTests
             this.Opens++;
             if (this.Refuses)
                 return new OutputFailure(OutputStatus.Native, "no such device");
-            this.Last = new FakeOutput(this, (PcmFormat)request.Format);
+            this.Last = new FakeOutput(this, request);
             output = this.Last;
             return null;
         }
@@ -908,7 +919,8 @@ public sealed class NativeOwnerTests
     /// <summary>
     /// A test on an owner, its ports, its fake device, the owner of the controls and the parked executor
     /// </summary>
-    private delegate void Fixture(NativeOwner owner, EndpointPorts ports, FakeDevice device, ControlOwner control, Parked parked);
+    internal delegate void Fixture(
+        NativeOwner owner, EndpointPorts ports, FakeDevice device, ControlOwner control, Parked parked);
 
     /// <summary>
     /// A test as <see cref="Fixture"/>, with the source of the content

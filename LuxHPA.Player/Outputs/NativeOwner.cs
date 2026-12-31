@@ -4,7 +4,6 @@
 using LuxHPA.Output;
 using LuxHPA.Player.App;
 using LuxHPA.Player.Configuration;
-using LuxHPA.Player.Diagnostics;
 using LuxHPA.Player.Domain;
 using LuxHPA.Player.Engine;
 
@@ -356,43 +355,12 @@ internal sealed class NativeStream
                 case PrepareOutcome.Batch:
                     break;
             }
-            PreparedAudioBatch batch = prepared.Batch;
-            BatchId id;
-            ulong remaining;
-            PcmPackingError? packing;
-            PcmOutputLayout layout = PcmOutputLayout.Interleaved(this._bytes, new PackedBytes(this._stride));
-            if (!batch.IsDsd && this._representation.Kind == RepresentationKind.Pcm)
-            {
-                PreparedBatch pcm = batch.Pcm;
-                if (pcm.Plan.Frames.Value < pcm.Accepted.Value)
-                    return EndpointError.Of(EndpointErrorKind.InvalidInput);
-                id = pcm.Plan.Id;
-                remaining = Math.Min(pcm.Plan.Frames.Value - pcm.Accepted.Value, frames);
-                packing = PcmPacker.Pack(
-                    pcm, new PcmDestination(pcm.Plan.Binding, this._representation.PcmFormat, layout), new PcmFrames(0),
-                    new PcmFrames(remaining));
-            }
-            else if (batch.IsDsd && this._representation.Kind != RepresentationKind.Pcm)
-            {
-                PreparedDsdBatch dsd = batch.Dsd;
-                if (dsd.Plan.Frames.Count < dsd.Accepted.Count)
-                    return EndpointError.Of(EndpointErrorKind.InvalidInput);
-                id = dsd.Plan.Id;
-                remaining = Math.Min(dsd.Plan.Frames.Count - dsd.Accepted.Count, frames);
-                packing = DsdPacker.Pack(
-                    dsd, new DsdDestination(dsd.Plan.Binding, this._representation.DsdFormat, layout), binding.Frames(0),
-                    binding.Frames(remaining));
-            }
-            else
-            {
-                return EndpointError.Of(EndpointErrorKind.InvalidInput);
-            }
-            if (packing is { } packingError)
-                return EndpointError.FromPacking(packingError);
-            if (remaining == 0)
-                return EndpointError.Of(EndpointErrorKind.InvalidInput);
-            ulong written = ring.Write(this._bytes.AsSpan(0, (int)(remaining * this._stride)));
-            if (written > remaining)
+            if (EndpointOwner.Pack(
+                    prepared.Batch, binding, this._representation, this._stride, frames, this._bytes, out BatchId id,
+                    out OutputFrames packed) is { } packError)
+                return packError;
+            ulong written = ring.Write(this._bytes.AsSpan(0, (int)(packed.Count * this._stride)));
+            if (written > packed.Count)
                 return EndpointError.Of(EndpointErrorKind.PartialFrame);
             if (running.Commit(id, binding, binding.Frames(written), out _) is { } commitError)
                 return EndpointError.FromCommit(commitError);
@@ -445,12 +413,9 @@ internal sealed class NativeStream
 }
 
 /// <summary>
-/// Owner of a native output, run as the body of the output thread: holds the open
-/// output and, during playback, the running render executor, and exchanges
-/// <see cref="EndpointCommand"/>s and <see cref="EndpointEvent"/>s with the control loop over
-/// <see cref="EndpointPorts"/>
+/// Owner of a native output: opens the device, serves its hardware volume and feeds its ring
 /// </summary>
-internal sealed class NativeOwner
+internal sealed class NativeOwner : EndpointOwner
 {
     #region Fields
 
@@ -470,11 +435,6 @@ internal sealed class NativeOwner
     private readonly NativeLimits _limits;
 
     /// <summary>
-    /// The lanes to the control loop
-    /// </summary>
-    private readonly EndpointPorts _ports;
-
-    /// <summary>
     /// The hardware-volume client the running executor pumps with
     /// </summary>
     private readonly VolumeClient _volumeClient;
@@ -490,39 +450,9 @@ internal sealed class NativeOwner
     private readonly Func<HardwareVolumeRequest, HardwareVolumeResult> _apply;
 
     /// <summary>
-    /// Wakes the control loop
-    /// </summary>
-    private readonly Action _reactor;
-
-    /// <summary>
-    /// Wakes the owner after a command or the abort
-    /// </summary>
-    private readonly AutoResetEvent _signal;
-
-    /// <summary>
-    /// The events waiting for the event lane
-    /// </summary>
-    private readonly Outbox _delivery = new Outbox(3);
-
-    /// <summary>
-    /// The sequence of the next position; null once it is exhausted
-    /// </summary>
-    private ObservationSeq? _sequence = new ObservationSeq(0);
-
-    /// <summary>
     /// The open output
     /// </summary>
     private NativeStream? _stream;
-
-    /// <summary>
-    /// The running render executor, during playback
-    /// </summary>
-    private Running? _running;
-
-    /// <summary>
-    /// Whether the owner loop has ended
-    /// </summary>
-    private bool _stopped;
 
     #endregion
 
@@ -540,15 +470,14 @@ internal sealed class NativeOwner
     /// <param name="ports">The connected ports</param>
     public NativeOwner(
         IOutputDevice device, NativeRequests requests, NativeLimits limits, Action reactor, out EndpointPorts ports)
+        : base("output", limits.OwnerPoll, reactor)
     {
         this._device = device;
         this._requests = requests;
         this._limits = limits;
-        this._reactor = reactor;
-        this._signal = new AutoResetEvent(false);
         this._volumeClient = VolumeClient.Connect(out this._volume);
-        ports = EndpointPorts.Native(this._volumeClient, () => this._signal.Set());
-        this._ports = ports;
+        ports = EndpointPorts.Native(this._volumeClient, this.Wake);
+        this.Ports = ports;
         this._apply = request =>
         {
             if (this._stream is not { } open || request.Context.Binding != open.Opened.Binding
@@ -564,66 +493,16 @@ internal sealed class NativeOwner
 
     #region Public methods
 
-    /// <summary>
-    /// Runs turns until <see cref="EndpointCommandKind.Shutdown"/> or the abort, and
-    /// returns once the final events are delivered
-    /// </summary>
-    /// <param name="clock">The clock of the turns</param>
-    /// <returns>The error that ended the loop, null after a clean end</returns>
-    public EndpointError? Run(IClockPort clock)
+    /// <inheritdoc/>
+    public override EndpointError? Step(MonotonicTime now, out bool worked)
     {
-        Log.Write(LogComponent.Output, LogLevel.Info, $"init output");
-        try
-        {
-            while (!this._stopped || !this._delivery.IsEmpty)
-            {
-                if (this.Step(clock.Now(), out bool worked) is { } error)
-                    return error;
-                if (!worked)
-                    this._signal.WaitOne(this._limits.OwnerPoll);
-            }
+        if (this.Deliver(out worked))
             return null;
-        }
-        finally
-        {
-            // An owner that ends on an error closes the output it holds
-            this._stream?.Output.Dispose();
-            this._stream = null;
-            PlayingStream.Closed();
-            this._running?.Dispose();
-            this._running = null;
-        }
-    }
-
-    /// <summary>
-    /// One bounded turn at <paramref name="now"/>; <paramref name="worked"/> tells
-    /// whether it did any work
-    /// </summary>
-    /// <param name="now">The time of the turn</param>
-    /// <param name="worked">Whether the turn did any work</param>
-    /// <returns>The error that ends the owner, null otherwise</returns>
-    public EndpointError? Step(MonotonicTime now, out bool worked)
-    {
-        worked = true;
-        if (!this._delivery.IsEmpty)
-        {
-            worked = this._delivery.Send(this._ports.Events);
-            if (worked)
-                this._reactor();
-            return null;
-        }
-        if (this._stopped)
-        {
-            worked = false;
-            return null;
-        }
-        if (this._ports.Aborted)
-            return this.Finish();
-        if (this._ports.Commands.TryPop(out EndpointCommand command) && this.TakeCommand(command, out EndpointError? commandError))
+        if (this.TakeCommand(out EndpointError? commandError))
             return commandError;
         if (this._volume.Service(this._apply))
-            this._reactor();
-        if (this._running is not { } current)
+            this.Reactor();
+        if (this.Running is not { } current)
         {
             worked = false;
             return null;
@@ -663,14 +542,8 @@ internal sealed class NativeOwner
         // observation and the position around them are taken once per turn
         EndpointError? stepError = open.Step(
             current, now, committed, statusFailure, state, kind == ExecutionStateKind.Running, out Progress progress, out FormatNeed? need);
-        if (this._sequence is not { } next)
-            return EndpointError.Of(EndpointErrorKind.InvalidInput);
-        // A position is taken only when the queue has room for it
-        if (!this._ports.Positions.IsFull && this._ports.Positions.TryPush(PositionSample.Of(next, now, current.PositionSnapshot())))
-        {
-            this._sequence = next.TryNext(out ObservationSeq following) ? following : null;
-            this._reactor();
-        }
+        if (this.Publish(this.Ports.Positions, current, now, out _) is { } sequenceError)
+            return sequenceError;
         if (stepError is { } failure)
             return this.Park(null, failure);
         switch (progress)
@@ -689,68 +562,23 @@ internal sealed class NativeOwner
 
     #endregion
 
-    #region Private methods
+    #region Protected methods
 
-    /// <summary>
-    /// Serves <paramref name="command"/> of the control loop; returns whether the turn ends with it, with its
-    /// <paramref name="error"/>. A refused Start returns the executor and the turn goes on.
-    /// </summary>
-    /// <param name="command">The command</param>
-    /// <param name="error">The error that ends the owner, null otherwise</param>
-    /// <returns>Whether the turn ends with the command</returns>
-    private bool TakeCommand(EndpointCommand command, out EndpointError? error)
-    {
-        error = null;
-        switch (command.Kind)
-        {
-            case EndpointCommandKind.Shutdown:
-                error = this.Finish();
-                return true;
-            case EndpointCommandKind.Stop:
-                error = this.Park(null, null) ?? this.Emit(EndpointEvent.Of(EndpointEventKind.Closed));
-                return true;
-            case EndpointCommandKind.Open:
-                error = this._stream is not null
-                    ? this.Emit(EndpointEvent.OpenFailed(EndpointError.Of(EndpointErrorKind.Busy)))
-                    : this.Open(command.Binding);
-                return true;
-            case EndpointCommandKind.Start:
-                Running executor = command.Executor;
-                if (this._running is not null || this._stream is null
-                    || executor.PositionSnapshot().Committed.Binding != this._stream.Opened.Binding)
-                {
-                    error = this.Emit(EndpointEvent.ParkedExecutor(executor.Park(), null, EndpointError.Of(EndpointErrorKind.InvalidInput)));
-                    return error is not null;
-                }
-                this._stream.Start(executor);
-                this._running = executor;
-                // The control loop may have served the executor after now: pump from the next
-                // turn
-                return true;
-            default:
-                // The ports refuse QualifySink to the native output
-                return false;
-        }
-    }
-
-    /// <summary>
-    /// Opens the device at <paramref name="binding"/> and reports the opened output, or the failure, to the
-    /// control loop
-    /// </summary>
-    /// <param name="binding">The binding to open</param>
-    /// <returns>The error that ends the owner, null otherwise</returns>
-    private EndpointError? Open(OutputBinding binding)
+    /// <inheritdoc/>
+    protected override EndpointError? Open(OutputBinding binding, out OpenedEndpoint endpoint)
     {
         OutputFailure? openFailure = null;
         IAudioOutput? output = null;
         OutputRepresentation? representation = null;
         EndpointError? refused = null;
         OpenedOutput opened;
-        OpenedEndpoint endpoint;
         OutputRepresentation played;
         StreamEncoding encoding;
         ulong startFrames;
 
+        endpoint = null!;
+        if (this._stream is not null)
+            return EndpointError.Of(EndpointErrorKind.Busy);
         if (binding.IsBitstream)
         {
             openFailure = this._device.Open(new OutputRequest(binding.ClientRate, SampleKind.Dsd, (uint)this._requests.Dsd, 0), out output);
@@ -775,7 +603,7 @@ internal sealed class NativeOwner
             }
         }
         if (openFailure is { } failed)
-            return this.Emit(EndpointEvent.OpenFailed(EndpointError.FromNative(failed)));
+            return EndpointError.FromNative(failed);
         opened = output!.Opened;
         // The ring holds the format the library reports, in the mode of the binding
         if (opened.Kind == SampleKind.Pcm && !binding.IsBitstream)
@@ -797,7 +625,7 @@ internal sealed class NativeOwner
         if (refused is { } openError)
         {
             output.Dispose();
-            return this.Emit(EndpointEvent.OpenFailed(openError));
+            return openError;
         }
         // The output fills the device buffer as it starts, and a second one waits behind it. ASIO
         // reports its ring of driver buffers, which are its periods: two of them
@@ -820,59 +648,29 @@ internal sealed class NativeOwner
         PlayingStream.Opened(new PlayerStream(
             binding.ClientRate, encoding, played.Kind == RepresentationKind.Pcm ? played.PcmFormat : null,
             played.Kind == RepresentationKind.Pcm ? null : played.DsdFormat, binding.AsBitstream?.Bitrate.Value, 0), output);
-        return this.Emit(EndpointEvent.OpenedOk(endpoint));
-    }
-
-    /// <summary>
-    /// Queues <paramref name="endpointEvent"/> for the control loop and wakes it; fails when the outbox is full
-    /// </summary>
-    /// <param name="endpointEvent">The event</param>
-    /// <returns>The error when the outbox is full, null otherwise</returns>
-    private EndpointError? Emit(EndpointEvent endpointEvent)
-    {
-        if (!this._delivery.Push(endpointEvent))
-            return EndpointError.Of(EndpointErrorKind.Busy);
-        this._reactor();
         return null;
     }
 
-    /// <summary>
-    /// Closes the output and returns the executor with <paramref name="format"/> and <paramref name="failure"/>;
-    /// without an executor, reports the failure if any
-    /// </summary>
-    /// <param name="format">The format the engine needs next, if any</param>
-    /// <param name="failure">The failure that stops playback, if any</param>
-    /// <returns>The error when the outbox is full, null otherwise</returns>
-    private EndpointError? Park(FormatNeed? format, EndpointError? failure)
+    /// <inheritdoc/>
+    protected override void Start(Running executor) => this._stream!.Start(executor);
+
+    /// <inheritdoc/>
+    protected override void CloseOutput()
     {
-        // The output closes before the executor leaves this owner
         this._stream?.Output.Dispose();
         this._stream = null;
         PlayingStream.Closed();
-        if (this._running is { } current)
-        {
-            this._running = null;
-            return this.Emit(EndpointEvent.ParkedExecutor(current.Park(), format, failure));
-        }
-        return failure is { } error ? this.Emit(EndpointEvent.FailedWith(error)) : null;
     }
 
-    /// <summary>
-    /// Ends the owner loop: closes the output, returns the executor and reports Closed and Stopped
-    /// </summary>
-    /// <returns>The error when the outbox is full, null otherwise</returns>
-    private EndpointError? Finish()
-    {
-        Log.Write(LogComponent.Output, LogLevel.Info, $"close output");
-        if (this.Park(null, null) is { } error)
-            return error;
-        // A Start still queued holds the executor: return it
-        if (this._ports.Commands.TryPop(out EndpointCommand command) && command.Kind == EndpointCommandKind.Start
-            && this.Emit(EndpointEvent.ParkedExecutor(command.Executor.Park(), null, null)) is { } parkedError)
-            return parkedError;
-        this._stopped = true;
-        return this.Emit(EndpointEvent.Of(EndpointEventKind.Closed)) ?? this.Emit(EndpointEvent.Of(EndpointEventKind.Stopped));
-    }
+    #endregion
+
+    #region Properties
+
+    /// <inheritdoc/>
+    protected override EndpointPorts Ports { get; }
+
+    /// <inheritdoc/>
+    protected override OutputBinding? Bound => this._stream?.Opened.Binding;
 
     #endregion
 }

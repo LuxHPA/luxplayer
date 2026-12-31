@@ -656,7 +656,7 @@ internal sealed partial class StdoutWriter : IStdoutWriter, IDisposable
 /// without content it writes silence, in the last layout opened, and a failed write drops its
 /// block and playback goes on.
 /// </summary>
-internal sealed class StdoutOwner
+internal sealed class StdoutOwner : EndpointOwner
 {
     #region Fields
 
@@ -676,44 +676,9 @@ internal sealed class StdoutOwner
     private readonly uint _maximumFrames;
 
     /// <summary>
-    /// Wait after a turn that did no work
-    /// </summary>
-    private readonly TimeSpan _ownerPoll;
-
-    /// <summary>
-    /// The lanes to the control loop
-    /// </summary>
-    private readonly EndpointPorts _ports;
-
-    /// <summary>
-    /// Wakes the control loop
-    /// </summary>
-    private readonly Action _reactor;
-
-    /// <summary>
-    /// Wakes the owner after a command or the abort
-    /// </summary>
-    private readonly AutoResetEvent _signal = new AutoResetEvent(false);
-
-    /// <summary>
-    /// The events waiting for the event lane
-    /// </summary>
-    private readonly Outbox _delivery = new Outbox(3);
-
-    /// <summary>
     /// The packed bytes of the block being written
     /// </summary>
     private readonly byte[] _bytes;
-
-    /// <summary>
-    /// The sequence of the next position; null once it is exhausted
-    /// </summary>
-    private ObservationSeq? _sequence = new ObservationSeq(0);
-
-    /// <summary>
-    /// The running render executor, during playback
-    /// </summary>
-    private Running? _running;
 
     /// <summary>
     /// The open sink
@@ -750,11 +715,6 @@ internal sealed class StdoutOwner
     /// The blocks dropped by failed writes since a write last worked
     /// </summary>
     private long _dropped;
-
-    /// <summary>
-    /// Whether the owner loop has ended
-    /// </summary>
-    private bool _stopped;
 
     /// <summary>
     /// Whether the next batch is silence
@@ -803,15 +763,14 @@ internal sealed class StdoutOwner
     private StdoutOwner(
         IStdoutWriter writer, StdoutSelection selection, PcmFormat format, uint maximumFrames, TimeSpan ownerPoll,
         Action reactor)
+        : base("output stdout", ownerPoll, reactor)
     {
         this._writer = writer;
         this._selection = selection;
         this._maximumFrames = maximumFrames;
-        this._ownerPoll = ownerPoll;
-        this._reactor = reactor;
         this._bytes = new byte[checked((int)(maximumFrames * 8UL))];
         this._idle = OutputRepresentation.Pcm(format);
-        this._ports = EndpointPorts.Stdout(() => this._signal.Set());
+        this.Ports = EndpointPorts.Stdout(this.Wake);
     }
 
     #endregion
@@ -845,79 +804,33 @@ internal sealed class StdoutOwner
         if (StdoutSelection.Create(settings, rates, out StdoutSelection? selection) is { } error)
             return error;
         owner = new StdoutOwner(writer, selection, settings.Format, maximumFrames, ownerPoll, reactor);
-        ports = owner._ports;
+        ports = owner.Ports;
         return null;
     }
 
-    /// <summary>
-    /// Runs turns until <see cref="EndpointCommandKind.Shutdown"/> or the abort, and
-    /// returns once the final events are delivered
-    /// </summary>
-    /// <param name="clock">The clock of the turns</param>
-    /// <returns>The error that ended the loop, null after a clean end</returns>
-    public EndpointError? Run(IClockPort clock)
+    /// <inheritdoc/>
+    /// <remarks>A write to a file or a terminal may block</remarks>
+    public override EndpointError? Step(MonotonicTime now, out bool worked)
     {
-        Log.Write(LogComponent.Output, LogLevel.Info, $"init output stdout");
-        try
-        {
-            while (!this._stopped || !this._delivery.IsEmpty)
-            {
-                if (this.Step(clock.Now(), out bool worked) is { } error)
-                    return error;
-                if (!worked)
-                    this._signal.WaitOne(this._ownerPoll);
-            }
+        if (this.Deliver(out worked))
             return null;
-        }
-        finally
-        {
-            // An owner that ends on an error releases the executor it holds
-            this._running?.Dispose();
-            this._running = null;
-        }
-    }
-
-    /// <summary>
-    /// One bounded turn at <paramref name="now"/>; <paramref name="worked"/> tells
-    /// whether it did any work. A write to a file or a terminal may block.
-    /// </summary>
-    /// <param name="now">The time of the turn</param>
-    /// <param name="worked">Whether the turn did any work</param>
-    /// <returns>The error that ends the owner, null otherwise</returns>
-    public EndpointError? Step(MonotonicTime now, out bool worked)
-    {
-        worked = true;
-        if (!this._delivery.IsEmpty)
-        {
-            worked = this._delivery.Send(this._ports.Events);
-            if (worked)
-                this._reactor();
-            return null;
-        }
-        if (this._stopped)
-        {
-            worked = false;
-            return null;
-        }
         if (this._cursor == this._end && this._pendingSample is { } pending)
         {
             // The position covers the whole block, which reached the descriptor only now: the
             // observation holds from this instant
             PositionSample sample = pending with { CapturedAt = pending.CapturedAt > now ? pending.CapturedAt : now };
-            if (!this._ports.Written!.TryPush(sample))
+            if (!this.Ports.Written!.TryPush(sample))
             {
                 this._pendingSample = sample;
                 worked = false;
                 return null;
             }
             this._pendingSample = null;
-            this._reactor();
+            this.Reactor();
         }
-        if (this._ports.Aborted)
-            return this.Finish();
-        if (this._ports.Commands.TryPop(out EndpointCommand command) && this.TakeCommand(command, out EndpointError? commandError))
+        if (this.TakeCommand(out EndpointError? commandError))
             return commandError;
-        if (this._running is { } held)
+        if (this.Running is { } held)
         {
             if (held.PumpAt(now, out _) is { } pumpError)
                 return this.Park(null, EndpointError.FromControl(pumpError));
@@ -925,22 +838,17 @@ internal sealed class StdoutOwner
                 return this.Park(null, null);
             if (held.Service(out _) is { } serviceError)
                 return this.Park(null, EndpointError.FromRender(serviceError));
-            if (this._sequence is not { } next)
-                return EndpointError.Of(EndpointErrorKind.InvalidInput);
-            if (!this._ports.Positions.IsFull && this._ports.Positions.TryPush(PositionSample.Of(next, now, held.PositionSnapshot())))
-            {
-                this._sequence = next.TryNext(out ObservationSeq following) ? following : null;
-                this._reactor();
-            }
+            if (this.Publish(this.Ports.Positions, held, now, out _) is { } sequenceError)
+                return sequenceError;
         }
         if (this._cursor != this._end)
         {
             this.WriteOnce(out worked);
             return null;
         }
-        if (this._opened is not { } sink || this._running is not { } current)
+        if (this._opened is not { } sink || this.Running is not { } current)
         {
-            ulong width = this._idle.Kind == RepresentationKind.Pcm ? this._idle.PcmFormat.SampleBytes.Value : this._idle.DsdFormat.SampleBytes;
+            ulong width = this._idle.SampleBytes;
             int silenceEnd = (int)(this._maximumFrames * 2 * width);
             if (Packing.PrefillSilence(
                     this._idle, this._idlePhase, PcmOutputLayout.Interleaved(this._bytes.AsSpan(0, silenceEnd), new PackedBytes(2 * width)),
@@ -965,48 +873,10 @@ internal sealed class StdoutOwner
             }
             return this.Park(null, EndpointError.FromRender(renderError));
         }
-        BatchId batch;
-        OutputFrames frames;
-        ulong stride;
         switch (prepared.Outcome)
         {
-            case PrepareOutcome.Batch when !prepared.Batch.IsDsd:
-            {
-                if (this._openedRepresentation.Kind != RepresentationKind.Pcm)
-                    return EndpointError.Of(EndpointErrorKind.InvalidInput);
-                PreparedBatch pcm = prepared.Batch.Pcm;
-                if (pcm.Plan.Frames.Value < pcm.Accepted.Value || binding.AsPcm is not { } pcmBinding)
-                    return EndpointError.Of(EndpointErrorKind.InvalidInput);
-                PcmFrames count = new PcmFrames(pcm.Plan.Frames.Value - pcm.Accepted.Value);
-                stride = this._openedRepresentation.PcmFormat.SampleBytes.Value * 2;
-                if (PcmPacker.Pack(
-                        pcm,
-                        new PcmDestination(pcmBinding, this._openedRepresentation.PcmFormat,
-                            PcmOutputLayout.Interleaved(this._bytes, new PackedBytes(stride))),
-                        new PcmFrames(0), count) is { } packingError)
-                    return EndpointError.FromPacking(packingError);
-                batch = pcm.Plan.Id;
-                frames = binding.Frames(count.Value);
-                break;
-            }
             case PrepareOutcome.Batch:
-            {
-                if (this._openedRepresentation.Kind == RepresentationKind.Pcm)
-                    return EndpointError.Of(EndpointErrorKind.InvalidInput);
-                PreparedDsdBatch dsd = prepared.Batch.Dsd;
-                if (dsd.Plan.Frames.Count < dsd.Accepted.Count)
-                    return EndpointError.Of(EndpointErrorKind.InvalidInput);
-                frames = binding.Frames(dsd.Plan.Frames.Count - dsd.Accepted.Count);
-                stride = this._openedRepresentation.DsdFormat.SampleBytes * 2;
-                if (DsdPacker.Pack(
-                        dsd,
-                        new DsdDestination(dsd.Plan.Binding, this._openedRepresentation.DsdFormat,
-                            PcmOutputLayout.Interleaved(this._bytes, new PackedBytes(stride))),
-                        binding.Frames(0), frames) is { } packingError)
-                    return EndpointError.FromPacking(packingError);
-                batch = dsd.Plan.Id;
                 break;
-            }
             case PrepareOutcome.FormatRequired:
                 if (current.CheckedFormatNeed(prepared.Required, out FormatNeed? need) is { } controlError)
                     return EndpointError.FromControl(controlError);
@@ -1019,16 +889,14 @@ internal sealed class StdoutOwner
             case PrepareOutcome.Drained:
                 if (!this._drained)
                 {
-                    if (this._sequence is not { } next)
-                        return EndpointError.Of(EndpointErrorKind.InvalidInput);
-                    if (!this._ports.Drains!.TryPush(PositionSample.Of(next, now, current.PositionSnapshot())))
+                    if (this.Publish(this.Ports.Drains!, current, now, out bool published) is { } drainError)
+                        return drainError;
+                    if (!published)
                     {
                         worked = false;
                         return null;
                     }
-                    this._sequence = next.TryNext(out ObservationSeq following) ? following : null;
                     this._drained = true;
-                    this._reactor();
                 }
                 // The drained output goes on with silence
                 this._silence = true;
@@ -1040,19 +908,21 @@ internal sealed class StdoutOwner
                 worked = this._silence;
                 return null;
         }
-        if (frames.Count > (ulong)this._bytes.Length / stride || frames.Count == 0)
-            return EndpointError.Of(EndpointErrorKind.InvalidInput);
+        ulong stride = this._openedRepresentation.SampleBytes * 2;
+        if (Pack(
+                prepared.Batch, binding, this._openedRepresentation, stride, this._maximumFrames, this._bytes,
+                out BatchId batch, out OutputFrames frames) is { } packError)
+            return packError;
         ContentPosition start = current.PositionSnapshot().Committed.Content;
         // Commit before writing: a failed commit writes nothing
         if (current.Commit(batch, binding, frames, out _) is { } commitError)
             return this.Park(null, EndpointError.FromCommit(commitError));
-        if (this._sequence is not { } written)
-            return EndpointError.Of(EndpointErrorKind.InvalidInput);
-        this._pendingSample = PositionSample.Of(written, now, current.PositionSnapshot());
+        if (this.Sample(current, now, out PositionSample written) is { } writtenError)
+            return writtenError;
+        this._pendingSample = written;
         this._pendingStart = start;
         this._pendingFrames = frames.Count;
         this._pendingStride = stride;
-        this._sequence = written.TryNext(out ObservationSeq after) ? after : null;
         this._cursor = 0;
         this._end = (int)(frames.Count * stride);
         // Silence after the drain keeps it drained
@@ -1064,63 +934,74 @@ internal sealed class StdoutOwner
 
     #endregion
 
-    #region Private methods
+    #region Protected methods
 
-    /// <summary>
-    /// Serves <paramref name="command"/> of the control loop; returns whether the turn ends with it, with its
-    /// <paramref name="error"/>. A refused Start returns the executor and the turn goes on.
-    /// </summary>
-    /// <param name="command">The command</param>
-    /// <param name="error">The error that ends the owner, null otherwise</param>
-    /// <returns>Whether the turn ends with the command</returns>
-    private bool TakeCommand(EndpointCommand command, out EndpointError? error)
+    /// <inheritdoc/>
+    protected override EndpointError? Open(OutputBinding binding, out OpenedEndpoint endpoint)
     {
-        error = null;
-        switch (command.Kind)
-        {
-            case EndpointCommandKind.Shutdown:
-                error = this.Finish();
-                return true;
-            case EndpointCommandKind.Stop:
-                error = this.Park(null, null) ?? this.Emit(EndpointEvent.Of(EndpointEventKind.Closed));
-                return true;
-            case EndpointCommandKind.QualifySink:
-                error = this.Emit(EndpointEvent.Of(EndpointEventKind.QualifiedSink));
-                return true;
-            case EndpointCommandKind.Open:
-                EndpointError? refused;
-                if (this._running is not null)
-                    refused = EndpointError.Of(EndpointErrorKind.Busy);
-                else
-                    refused = this._selection.Open(command.Binding, out this._openedRepresentation);
-                if (refused is { } openError)
-                {
-                    error = this.Emit(EndpointEvent.OpenFailed(openError));
-                    return true;
-                }
-                this._opened = new OpenedEndpoint(command.Binding, command.Binding.Frames(4096), null);
-                this._idle = this._openedRepresentation;
-                // Answer at once, even with old bytes still pending: waiting on a full pipe
-                // would block power and shutdown in the session
-                error = this.Emit(EndpointEvent.OpenedOk(this._opened));
-                return true;
-            case EndpointCommandKind.Start:
-                Running executor = command.Executor;
-                if (this._running is not null || this._opened is null
-                    || executor.PositionSnapshot().Committed.Binding != this._opened.Binding)
-                {
-                    error = this.Emit(EndpointEvent.ParkedExecutor(executor.Park(), null, EndpointError.Of(EndpointErrorKind.InvalidInput)));
-                    return error is not null;
-                }
-                this._drained = false;
-                this._running = executor;
-                // The control loop may have served the executor after now: pump from the next
-                // turn
-                return true;
-            default:
-                return false;
-        }
+        endpoint = null!;
+        if (this.Running is not null)
+            return EndpointError.Of(EndpointErrorKind.Busy);
+        if (this._selection.Open(binding, out OutputRepresentation representation) is { } refused)
+            return refused;
+        // The answer goes out at once, even with old bytes still pending: waiting on a full pipe
+        // would block power and shutdown in the session
+        endpoint = new OpenedEndpoint(binding, binding.Frames(4096), null);
+        this._opened = endpoint;
+        this._openedRepresentation = representation;
+        this._idle = representation;
+        return null;
     }
+
+    /// <inheritdoc/>
+    protected override void Start(Running executor) => this._drained = false;
+
+    /// <inheritdoc/>
+    protected override void CloseOutput()
+    {
+        this._opened = null;
+        this._silence = false;
+    }
+
+    /// <inheritdoc/>
+    /// <remarks>The unwritten bytes are discarded</remarks>
+    protected override EndpointError? Finish()
+    {
+        if (this._dropped > 0)
+            Log.Write(LogComponent.Output, LogLevel.Debug, $"{this._dropped} blocks dropped before the close");
+        // Unwritten bytes are discarded only here and on a write error. The written position
+        // counts the whole frames of the discarded batch already out, with the content in
+        // proportion; a batch that changes segment is not split.
+        if (this._pendingSample is { } pending)
+        {
+            this._pendingSample = null;
+            ulong whole = (ulong)this._cursor / this._pendingStride;
+            ContentPosition content = pending.Position.Committed.Content;
+            if (this._pendingStart.Unit == content.Unit && content.Unit != ContentUnit.Unannounced
+                && content.Count >= this._pendingStart.Count)
+            {
+                ulong part = this._pendingStart.Count
+                           + (ulong)((UInt128)(content.Count - this._pendingStart.Count) * whole / this._pendingFrames);
+                AudioPositionSnapshot position = pending.Position with
+                {
+                    Committed = pending.Position.Committed with
+                    {
+                        Content = content.Unit == ContentUnit.Pcm
+                            ? ContentPosition.Pcm(new PcmFrames(part))
+                            : ContentPosition.Dsd(new DsdBits(part)),
+                    },
+                };
+                this.Ports.Written!.TryPush(pending with { Position = position });
+            }
+        }
+        this._cursor = 0;
+        this._end = 0;
+        return base.Finish();
+    }
+
+    #endregion
+
+    #region Private methods
 
     /// <summary>
     /// Writes once from the pending bytes; <paramref name="worked"/> tells whether the write made progress. A
@@ -1158,85 +1039,15 @@ internal sealed class StdoutOwner
         }
     }
 
-    /// <summary>
-    /// Queues <paramref name="endpointEvent"/> for the control loop and wakes it; fails when the outbox is full
-    /// </summary>
-    /// <param name="endpointEvent">The event</param>
-    /// <returns>The error when the outbox is full, null otherwise</returns>
-    private EndpointError? Emit(EndpointEvent endpointEvent)
-    {
-        // Events are queued during the abort too: the caller keeps polling until the owner
-        // thread ends
-        if (!this._delivery.Push(endpointEvent))
-            return EndpointError.Of(EndpointErrorKind.InvalidInput);
-        this._reactor();
-        return null;
-    }
+    #endregion
 
-    /// <summary>
-    /// Closes the sink and returns the executor with <paramref name="format"/> and <paramref name="failure"/>;
-    /// without an executor, reports the failure if any
-    /// </summary>
-    /// <param name="format">The format the engine needs next, if any</param>
-    /// <param name="failure">The failure that stops playback, if any</param>
-    /// <returns>The error when the outbox is full, null otherwise</returns>
-    private EndpointError? Park(FormatNeed? format, EndpointError? failure)
-    {
-        this._opened = null;
-        this._silence = false;
-        if (this._running is { } current)
-        {
-            this._running = null;
-            return this.Emit(EndpointEvent.ParkedExecutor(current.Park(), format, failure));
-        }
-        return failure is { } error ? this.Emit(EndpointEvent.FailedWith(error)) : null;
-    }
+    #region Properties
 
-    /// <summary>
-    /// Ends the owner loop: discards the unwritten bytes, returns the executor and reports Closed and Stopped
-    /// </summary>
-    /// <returns>The error when the outbox is full, null otherwise</returns>
-    private EndpointError? Finish()
-    {
-        if (this._dropped > 0)
-            Log.Write(LogComponent.Output, LogLevel.Debug, $"{this._dropped} blocks dropped before the close");
-        Log.Write(LogComponent.Output, LogLevel.Info, $"close output");
-        // Unwritten bytes are discarded only here and on a write error. The written position
-        // counts the whole frames of the discarded batch already out, with the content in
-        // proportion; a batch that changes segment is not split.
-        if (this._pendingSample is { } pending)
-        {
-            this._pendingSample = null;
-            ulong whole = (ulong)this._cursor / this._pendingStride;
-            ContentPosition content = pending.Position.Committed.Content;
-            if (this._pendingStart.Unit == content.Unit && content.Unit != ContentUnit.Unannounced
-                && content.Count >= this._pendingStart.Count)
-            {
-                ulong part = this._pendingStart.Count
-                           + (ulong)((UInt128)(content.Count - this._pendingStart.Count) * whole / this._pendingFrames);
-                AudioPositionSnapshot position = pending.Position with
-                {
-                    Committed = pending.Position.Committed with
-                    {
-                        Content = content.Unit == ContentUnit.Pcm
-                            ? ContentPosition.Pcm(new PcmFrames(part))
-                            : ContentPosition.Dsd(new DsdBits(part)),
-                    },
-                };
-                this._ports.Written!.TryPush(pending with { Position = position });
-            }
-        }
-        this._cursor = 0;
-        this._end = 0;
-        if (this.Park(null, null) is { } error)
-            return error;
-        // A Start still queued holds the executor: return it
-        if (this._ports.Commands.TryPop(out EndpointCommand command) && command.Kind == EndpointCommandKind.Start
-            && this.Emit(EndpointEvent.ParkedExecutor(command.Executor.Park(), null, null)) is { } parkedError)
-            return parkedError;
-        this._stopped = true;
-        return this.Emit(EndpointEvent.Of(EndpointEventKind.Closed)) ?? this.Emit(EndpointEvent.Of(EndpointEventKind.Stopped));
-    }
+    /// <inheritdoc/>
+    protected override EndpointPorts Ports { get; }
+
+    /// <inheritdoc/>
+    protected override OutputBinding? Bound => this._opened?.Binding;
 
     #endregion
 }
