@@ -1176,6 +1176,9 @@ public sealed class MiddlewareSessionTests
         server.ExpectStatus(PlaybackState.Playing);
         Assert.True(SpinWait.SpinUntil(() => device.Heard is not null, 10_000), "the device did not play");
         device.Plays = false;
+        // The device may have played all the blocks by now: these stay to play
+        for (ulong block = 4; block < 8; block++)
+            server.SendAudio(1, block, block * BlockUnits);
         Assert.Equal(FakeDevices.Quiet, device.Heard);
     }
 
@@ -1232,8 +1235,7 @@ public sealed class MiddlewareSessionTests
         for (ulong block = 0; block < 32; block++)
             server.SendAudio(1, block, block * BlockUnits);
         server.Send(new ControlMessage.Start { Session = s_session, Epoch = 1 });
-        server.ExpectStatus(PlaybackState.Playing);
-        server.AwaitPush();
+        server.AwaitBlocked();
     }
 
     /// <summary>
@@ -1787,6 +1789,26 @@ public sealed class MiddlewareSessionTests
                     statuses.Add(status);
             }
             return statuses;
+        }
+
+        /// <summary>
+        /// Waits until the output the test holds writes nothing more: the player that plays reports its clock alone
+        /// while the position stands still, here for two heartbeats in a row
+        /// </summary>
+        public void AwaitBlocked()
+        {
+            int still = 0;
+
+            this.ExpectStatus(PlaybackState.Playing);
+            while (still < 2)
+            {
+                ControlMessage message = this.ReadAnswered();
+
+                if (message is ControlMessage.ClockStatus)
+                    still++;
+                else if (message is ControlMessage.PlaybackStatus)
+                    still = 0;
+            }
         }
 
         /// <summary>
