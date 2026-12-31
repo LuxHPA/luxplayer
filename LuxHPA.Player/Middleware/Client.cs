@@ -929,11 +929,7 @@ internal sealed class Client
         {
             preflightError = primary.Message;
             ports.Abort();
-            while (!worker.Finished)
-            {
-                ports.Poll();
-                Wakeup.Wait(IoWait);
-            }
+            worker.JoinServing(() => ports.Poll());
         }
         worker.Join();
         if (preflightError is not null)
@@ -1489,6 +1485,22 @@ internal sealed class OutputWorker
     public void Join()
     {
         this._thread.Join();
+    }
+
+    /// <summary>
+    /// Waits for the thread of an aborted owner to end, however long the device takes. The thread ends once its last
+    /// events are taken, so <paramref name="serve"/> takes one at each turn, and the one left when the thread has ended
+    /// </summary>
+    /// <param name="serve">Takes an event of the owner, if one is there</param>
+    public void JoinServing(Action serve)
+    {
+        while (!this.Finished)
+        {
+            serve();
+            Wakeup.Wait(Client.IoWait);
+        }
+        serve();
+        this.Join();
     }
 
     #endregion

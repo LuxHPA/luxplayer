@@ -304,14 +304,7 @@ internal sealed class OutputCoordinator : IEndpointPowerPort
         if (this.Stopped)
             return null;
         this._ports.Abort();
-        // A refused Start left the executor here, never sent, so it is parked locally
-        if (this._starting is { } running)
-        {
-            if (this._parked is not null)
-                return EndpointError.Of(EndpointErrorKind.InvalidInput);
-            this._starting = null;
-            this._parked = running.Park();
-        }
+        // The event first: the owner ends only once its events are taken, whatever state the executor is in
         switch (this._ports.Poll())
         {
             case { Kind: EndpointEventKind.Parked } returned:
@@ -320,6 +313,14 @@ internal sealed class OutputCoordinator : IEndpointPowerPort
             case { Kind: EndpointEventKind.Stopped }:
                 this.Stopped = true;
                 break;
+        }
+        // A refused Start left the executor here, never sent, so it is parked locally
+        if (this._starting is { } running)
+        {
+            if (this._parked is not null)
+                return EndpointError.Of(EndpointErrorKind.InvalidInput);
+            this._starting = null;
+            this._parked = running.Park();
         }
         return null;
     }

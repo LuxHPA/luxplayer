@@ -934,8 +934,7 @@ internal sealed class OutputRun
     {
         string? failureText = closing.Failure;
         ClientException? terminal = closing.Terminal;
-        long stopDeadline = Client.After(Client.OutputTimeout);
-        string? cleanup = this.StopOwner(stopDeadline);
+        string? cleanup = this.StopOwner(Client.After(Client.OutputTimeout));
         WireU64? stoppedPosition;
         bool lost;
         Parked? returned = null;
@@ -957,7 +956,7 @@ internal sealed class OutputRun
             {
                 terminal = terminal.WithCleanup(cleanup);
             }
-            this.Teardown(stopDeadline);
+            this.Teardown();
         }
         stoppedPosition = closing.Epoch is { } closedEpoch
             ? this.ConfirmedStoppedPosition(closedEpoch.StartPosition, closedEpoch.Playback)
@@ -968,7 +967,7 @@ internal sealed class OutputRun
             returned = this._coordinator.IntoParked();
             if (returned is null)
             {
-                this.Teardown(stopDeadline);
+                this.Teardown();
                 failureText = "output owner did not return Parked";
             }
         }
@@ -1153,28 +1152,21 @@ internal sealed class OutputRun
     private void Abort(EndpointPorts ports, Parked parked)
     {
         ports.Abort();
-        while (!this._worker.Finished)
-        {
-            ports.Poll();
-            Wakeup.Wait(Client.IoWait);
-        }
-        this._worker.Join();
+        this._worker.JoinServing(() => ports.Poll());
         parked.Dispose();
     }
 
     /// <summary>
-    /// Aborts the output after a failed cleanup and tears it down
+    /// Aborts the output after a failed cleanup and tears it down, until its thread ends
     /// </summary>
-    /// <param name="deadline">The <see cref="Stopwatch"/> timestamp the teardown ends at</param>
-    private void Teardown(long deadline)
+    private void Teardown()
     {
         this._coordinator.Abort();
-        while (!this._coordinator.Stopped && !this._worker.Finished && !Client.Passed(deadline))
+        this._worker.JoinServing(() =>
         {
             if (this._coordinator.TeardownStep() is { } teardownError)
                 Log.Write(LogComponent.Output, LogLevel.Warn, $"native teardown: {teardownError}");
-            Wakeup.Wait(Client.IoWait);
-        }
+        });
     }
 
     /// <summary>

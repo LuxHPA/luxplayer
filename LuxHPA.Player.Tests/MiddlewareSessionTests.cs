@@ -892,17 +892,18 @@ public sealed class MiddlewareSessionTests
     [Fact]
     public void ABlockedOutputKeepsTheLatestVolumeAndEveryOtherControl()
     {
-        using FakeServer server = FakeServer.Start(Stdout(48_000));
+        NativeOwnerTests.FakeDevice device = FakeDevices.Dac("dac", FakeDevices.Quiet);
+        using FakeServer server = FakeServer.Start(FakeDevices.Output, new FakeDevices { Current = device });
         List<ControlMessage> controls = [Volume(1, 1, 1), PauseFor(1, 0)];
 
         for (int volume = 2; volume <= 90; volume++)
             controls.Add(Volume(1, 1, volume));
         controls.Add(PauseFor(2, 0));
-        PlayBlocked(server);
+        PlayBlocked(server, device);
 
         server.SendTogether([.. controls]);
         server.AwaitPush();
-        server.ReleaseOutput();
+        device.Holds = false;
         server.ExpectSoftwareVolume(1);
         server.ExpectResult(1, ControlPhase.Applied);
         server.ExpectResult(1, ControlPhase.Completed);
@@ -912,23 +913,40 @@ public sealed class MiddlewareSessionTests
     }
 
     /// <summary>
+    /// The player stops with an output that does not end its epoch in time: the output thread hands over its last events
+    /// and ends
+    /// </summary>
+    [Fact]
+    public void ABlockedOutputLetsThePlayerStop()
+    {
+        NativeOwnerTests.FakeDevice device = FakeDevices.Dac("dac", FakeDevices.Quiet);
+        using FakeServer server = FakeServer.Start(FakeDevices.Output, new FakeDevices { Current = device });
+
+        PlayBlocked(server, device);
+        server.Disconnect();
+        Assert.True(server.StopEmbedded(Client.OutputTimeout + TimeSpan.FromSeconds(10)), "the player did not stop");
+        Assert.True(device.Last!.Disposed);
+    }
+
+    /// <summary>
     /// A full control queue answers the control it has no room for, plays those it holds, and still takes the latest
     /// volume
     /// </summary>
     [Fact]
     public void AFullControlQueueRejectsAControlAndKeepsTheVolume()
     {
-        using FakeServer server = FakeServer.Start(Stdout(48_000));
+        NativeOwnerTests.FakeDevice device = FakeDevices.Dac("dac", FakeDevices.Quiet);
+        using FakeServer server = FakeServer.Start(FakeDevices.Output, new FakeDevices { Current = device });
         List<ControlMessage> controls = [Volume(1, 1, 1)];
 
         for (ulong command = 1; command <= Epoch.MaxDeferred + 1; command++)
             controls.Add(PauseFor(command, 0));
         controls.Add(Volume(1, 1, 2));
-        PlayBlocked(server);
+        PlayBlocked(server, device);
 
         server.SendTogether([.. controls]);
         Assert.Equal(ErrorCode.BufferOverflow, server.ExpectResult(Epoch.MaxDeferred + 1, ControlPhase.Rejected).Error);
-        server.ReleaseOutput();
+        device.Holds = false;
         server.ExpectSoftwareVolume(1);
         for (ulong command = 1; command <= Epoch.MaxDeferred; command++)
         {
@@ -1196,15 +1214,29 @@ public sealed class MiddlewareSessionTests
     }
 
     /// <summary>
+    /// Sends the whole stream of <paramref name="epoch"/>, prepared, and its end
+    /// </summary>
+    /// <param name="server">The server</param>
+    /// <param name="epoch">The epoch</param>
+    /// <param name="blocks">The blocks of the stream</param>
+    private static void SendStream(FakeServer server, ulong epoch, ulong blocks)
+    {
+        for (ulong block = 0; block < blocks; block++)
+            server.SendAudio(epoch, block, block * BlockUnits);
+        server.Send(new ControlMessage.EndOfStream
+        {
+            Session = s_session, Epoch = epoch, NextSequence = blocks, EndPosition = blocks * BlockUnits,
+        });
+    }
+
+    /// <summary>
     /// Plays the four blocks of <paramref name="epoch"/>, prepared, to its end, and stops it
     /// </summary>
     /// <param name="server">The server</param>
     /// <param name="epoch">The epoch</param>
     private static void PlayToTheEnd(FakeServer server, ulong epoch)
     {
-        for (ulong block = 0; block < 4; block++)
-            server.SendAudio(epoch, block, block * BlockUnits);
-        server.Send(new ControlMessage.EndOfStream { Session = s_session, Epoch = epoch, NextSequence = 4, EndPosition = 4 * BlockUnits });
+        SendStream(server, epoch, 4);
         server.Send(new ControlMessage.Start { Session = s_session, Epoch = epoch });
         server.ExpectStatus(PlaybackState.Ended);
         server.Send(new ControlMessage.Stop { Session = s_session, Epoch = epoch });
@@ -1289,18 +1321,23 @@ public sealed class MiddlewareSessionTests
     }
 
     /// <summary>
-    /// Plays an epoch of PCM on <paramref name="server"/> until its output blocks
+    /// Plays the epoch 1 on <paramref name="device"/> until it holds a batch, which makes every control wait. The whole
+    /// stream comes before the start and stays to play, so the player has no action of its own under way
     /// </summary>
     /// <param name="server">The server</param>
-    private static void PlayBlocked(FakeServer server)
+    /// <param name="device">The device, which plays nothing yet</param>
+    private static void PlayBlocked(FakeServer server, NativeOwnerTests.FakeDevice device)
     {
+        device.Plays = false;
         server.Handshake();
-        server.PrepareEpoch(1, Pcm(48_000));
-        server.HoldOutput();
-        for (ulong block = 0; block < 32; block++)
-            server.SendAudio(1, block, block * BlockUnits);
+        OpenDevice(server, 1);
+        SendStream(server, 1, 32);
         server.Send(new ControlMessage.Start { Session = s_session, Epoch = 1 });
-        server.AwaitBlocked();
+        server.ExpectStatus(PlaybackState.Playing);
+        device.Holds = true;
+        // The ring has room again, so the player writes the next batch
+        device.Plays = true;
+        Assert.True(SpinWait.SpinUntil(() => device.Last!.Blocked, 10_000), "the output did not block");
     }
 
     /// <summary>
@@ -1369,6 +1406,9 @@ public sealed class MiddlewareSessionTests
         /// <summary>Reads what the player writes to stdout, and drops it</summary>
         private readonly Task _drain;
 
+        /// <summary>The devices of a player in the process of the tests</summary>
+        private readonly FakeDevices? _devices;
+
         /// <summary>Set while the drain reads stdout</summary>
         private readonly ManualResetEventSlim _draining = new ManualResetEventSlim(true);
 
@@ -1420,17 +1460,20 @@ public sealed class MiddlewareSessionTests
         /// </summary>
         /// <param name="output">The output configuration the server sends at each handshake</param>
         /// <param name="devices">The devices of the player</param>
-        private FakeServer(OutputConfig output, IOutputDevices devices)
+        private FakeServer(OutputConfig output, FakeDevices devices)
             : this(output)
         {
             AppConfig config = new AppConfig { Middleware = this.Address, PlayerId = "luxplayer-0123456789abcdef" };
 
+            this._devices = devices;
             Shutdown.Clear();
             this._embedded = new Thread(() => Client.Run(config, record =>
             {
                 lock (this._errors)
                     this._errors.AppendLine(record.Message);
             }, ConfigSource.Server, devices));
+            // A player that does not stop fails its test and leaves the process of the tests free to end
+            this._embedded.IsBackground = true;
             this._embedded.Start();
         }
 
@@ -1488,7 +1531,7 @@ public sealed class MiddlewareSessionTests
         /// <param name="output">The output configuration the server sends at each handshake</param>
         /// <param name="devices">The devices of the player</param>
         /// <returns>The server</returns>
-        public static FakeServer Start(OutputConfig output, IOutputDevices devices)
+        public static FakeServer Start(OutputConfig output, FakeDevices devices)
         {
             return new FakeServer(output, devices);
         }
@@ -1857,26 +1900,6 @@ public sealed class MiddlewareSessionTests
         }
 
         /// <summary>
-        /// Waits until the output the test holds writes nothing more: the player that plays reports its clock alone
-        /// while the position stands still, here for two heartbeats in a row
-        /// </summary>
-        public void AwaitBlocked()
-        {
-            int still = 0;
-
-            this.ExpectStatus(PlaybackState.Playing);
-            while (still < 2)
-            {
-                ControlMessage message = this.ReadAnswered();
-
-                if (message is ControlMessage.ClockStatus)
-                    still++;
-                else if (message is ControlMessage.PlaybackStatus)
-                    still = 0;
-            }
-        }
-
-        /// <summary>
         /// Sends <paramref name="messages"/> on the control lane in one write
         /// </summary>
         /// <param name="messages">The messages</param>
@@ -1947,15 +1970,29 @@ public sealed class MiddlewareSessionTests
         }
 
         /// <summary>
+        /// Asks the player in the process of the tests to stop
+        /// </summary>
+        /// <param name="wait">How long it has</param>
+        /// <returns>Whether it stopped</returns>
+        public bool StopEmbedded(TimeSpan wait)
+        {
+            Shutdown.Request();
+            return this._embedded!.Join(wait);
+        }
+
+        /// <summary>
         /// Stops the player and the listeners
         /// </summary>
         public void Dispose()
         {
+            bool stopped = true;
+
             this.Disconnect();
-            if (this._embedded is { } embedded)
+            if (this._embedded is not null)
             {
-                Shutdown.Request();
-                embedded.Join();
+                // The player stops once its output takes the batch it holds
+                this._devices!.Current.Holds = false;
+                stopped = this.StopEmbedded(TimeSpan.FromSeconds(10));
                 Shutdown.Clear();
             }
             if (this._player is { HasExited: false })
@@ -1977,6 +2014,7 @@ public sealed class MiddlewareSessionTests
             this._player?.Dispose();
             this._listener.Stop();
             Directory.Delete(this._state, true);
+            Assert.True(stopped, "the player did not stop");
         }
 
         #endregion
