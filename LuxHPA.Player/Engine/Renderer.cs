@@ -403,6 +403,7 @@ internal sealed partial class Renderer : IDisposable
             this._timeline.InvalidatePrefix();
             this._pendingBoundary = null;
             this._formatDelay = null;
+            this._storage.Underruns.EndStream();
             this._position.InvalidatePlayback(request.Playback);
         }
         if (request.Endpoint != snapshot.Endpoint)

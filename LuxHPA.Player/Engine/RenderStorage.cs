@@ -68,9 +68,7 @@ internal sealed class Underruns
                 this._fed = false;
                 return;
             case PrepareOutcome.Drained:
-                this._fed = false;
-                this._starved = false;
-                this._silenced = false;
+                this.EndStream();
                 return;
             default:
                 return;
@@ -87,6 +85,16 @@ internal sealed class Underruns
         {
             this._silenced = true;
         }
+    }
+
+    /// <summary>
+    /// The stream ended, played out or invalidated: silence up to the content of the next one is no gap
+    /// </summary>
+    public void EndStream()
+    {
+        this._fed = false;
+        this._starved = false;
+        this._silenced = false;
     }
 
     #endregion
