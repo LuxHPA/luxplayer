@@ -36,7 +36,7 @@ public sealed class ExecutionTests
         Assert.Null(Renderer.AttachHeld(
             storage, receiver, new PlaybackEpoch(1), new EndpointEpoch(1), VolumeMode.Fixed, out Renderer? attached));
         Rig renderer = Rig.Create(attached);
-        Bind(renderer, 1);
+        renderer.Bind(1);
 
         Assert.Null(renderer.Prepare(Request(1, PrepareMode.Content, 2), out PrepareResult result));
         Assert.True(result.Outcome == PrepareOutcome.Batch && !result.Batch.IsDsd, "expected pending audio batch");
@@ -55,7 +55,7 @@ public sealed class ExecutionTests
         Assert.Equal(audioId, pending.Plan.Id);
         Assert.Equal(audioSamples, pending.Samples.ToArray());
         Assert.Equal(audioExecution, pending.Plan.Execution);
-        Assert.Null(renderer.Commit(audioId, Binding(1), OutputFrames.Pcm(new PcmFrames(2)), out _));
+        Assert.Null(renderer.Commit(audioId, TestSupport.PcmBinding(), OutputFrames.Pcm(new PcmFrames(2)), out _));
 
         Assert.Null(renderer.Prepare(Request(1, PrepareMode.Content, 1), out result));
         Assert.True(result.Outcome == PrepareOutcome.Batch && !result.Batch.IsDsd, "expected held silence");
@@ -66,7 +66,7 @@ public sealed class ExecutionTests
         Assert.Equal(ExecutionState.Held, holdState.State);
         Assert.Equal(new CommandSeq(1), holdState.Sequence);
         Assert.Equal(new CanonicalPcmFrame(0, 0), holdSample);
-        Assert.Null(renderer.Commit(holdId, Binding(1), OutputFrames.Pcm(new PcmFrames(1)), out _));
+        Assert.Null(renderer.Commit(holdId, TestSupport.PcmBinding(), OutputFrames.Pcm(new PcmFrames(1)), out _));
 
         Assert.Null(renderer.SubmitExecution(Command(1, ExecutionAction.PauseFor(Control(1, 2)))));
         Assert.Null(renderer.Prepare(Request(1, PrepareMode.Silence, 2), out result));
@@ -74,9 +74,10 @@ public sealed class ExecutionTests
         batch = result.Batch.Pcm;
         BatchId pauseId = batch.Plan.Id;
         PlanExecutionSnapshot pauseState = batch.Plan.Execution;
-        Assert.Equal(ExecutionState.Paused(new ControlFrames(2), Binding(1)), pauseState.State);
-        Assert.Null(renderer.Commit(pauseId, Binding(1), OutputFrames.Pcm(new PcmFrames(1)), out _));
-        Assert.Equal(ExecutionState.Paused(new ControlFrames(1), Binding(1)), renderer.ExecutionSnapshot().State);
+        Assert.Equal(ExecutionState.Paused(new ControlFrames(2), TestSupport.PcmBinding()), pauseState.State);
+        Assert.Null(renderer.Commit(pauseId, TestSupport.PcmBinding(), OutputFrames.Pcm(new PcmFrames(1)), out _));
+        Assert.Equal(
+            ExecutionState.Paused(new ControlFrames(1), TestSupport.PcmBinding()), renderer.ExecutionSnapshot().State);
 
         Assert.Null(renderer.Prepare(Request(1, PrepareMode.Silence, 1), out result));
         Assert.True(result.Outcome == PrepareOutcome.Batch && !result.Batch.IsDsd, "expected immutable paused suffix");
@@ -84,7 +85,7 @@ public sealed class ExecutionTests
         Assert.Equal(pauseId, samePause.Plan.Id);
         Assert.Equal(pauseState, samePause.Plan.Execution);
         Assert.Equal(new CanonicalPcmFrame[] { new CanonicalPcmFrame(0, 0) }, samePause.Samples.ToArray());
-        Assert.Null(renderer.Commit(pauseId, Binding(1), OutputFrames.Pcm(new PcmFrames(0)), out _));
+        Assert.Null(renderer.Commit(pauseId, TestSupport.PcmBinding(), OutputFrames.Pcm(new PcmFrames(0)), out _));
         Assert.Null(renderer.Prepare(Request(1, PrepareMode.Silence, 1), out result));
         Assert.True(result.Outcome == PrepareOutcome.Batch && !result.Batch.IsDsd, "expected paused zero-commit retry");
         PreparedBatch retryPause = result.Batch.Pcm;
@@ -92,8 +93,9 @@ public sealed class ExecutionTests
         Assert.Null(renderer.InvalidateEndpoint(new EndpointEpoch(2)));
         Assert.Equal(ContentPosition.Pcm(new PcmFrames(2)), renderer.Snapshot().Position.Content);
         Assert.Equal(0UL, renderer.Snapshot().Position.AcceptedTransport.Count);
-        Assert.Equal(ExecutionState.Paused(new ControlFrames(1), Binding(1)), renderer.ExecutionSnapshot().State);
-        Bind(renderer, 2);
+        Assert.Equal(
+            ExecutionState.Paused(new ControlFrames(1), TestSupport.PcmBinding()), renderer.ExecutionSnapshot().State);
+        renderer.Bind(2);
         Assert.Null(renderer.Prepare(Request(2, PrepareMode.Silence, 1), out result));
         Assert.True(result.Outcome == PrepareOutcome.Batch && !result.Batch.IsDsd, "expected rebound paused silence");
         batch = result.Batch.Pcm;
@@ -101,9 +103,9 @@ public sealed class ExecutionTests
         PlanExecutionSnapshot reboundExecution = batch.Plan.Execution;
         CanonicalPcmFrame reboundSamples = batch.Samples[0];
         Assert.NotEqual(pauseId, reboundId);
-        Assert.Equal(ExecutionState.Paused(new ControlFrames(1), Binding(1)), reboundExecution.State);
+        Assert.Equal(ExecutionState.Paused(new ControlFrames(1), TestSupport.PcmBinding()), reboundExecution.State);
         Assert.Equal(new CanonicalPcmFrame(0, 0), reboundSamples);
-        Assert.Null(renderer.Commit(reboundId, Binding(2), OutputFrames.Pcm(new PcmFrames(1)), out _));
+        Assert.Null(renderer.Commit(reboundId, TestSupport.PcmBinding(2), OutputFrames.Pcm(new PcmFrames(1)), out _));
         Assert.Equal(ExecutionState.Running, renderer.ExecutionSnapshot().State);
 
         Assert.Null(renderer.SubmitExecution(Command(2, ExecutionAction.PauseFor(Control(2, 0)))));
@@ -113,7 +115,7 @@ public sealed class ExecutionTests
         BatchId resumeId = batch.Plan.Id;
         PlanExecutionSnapshot resumeExecution = batch.Plan.Execution;
         Assert.Equal(ExecutionState.Running, resumeExecution.State);
-        Assert.Null(renderer.Commit(resumeId, Binding(2), OutputFrames.Pcm(new PcmFrames(1)), out _));
+        Assert.Null(renderer.Commit(resumeId, TestSupport.PcmBinding(2), OutputFrames.Pcm(new PcmFrames(1)), out _));
         Assert.Equal(
             ControlError.Of(ControlErrorKind.StaleSequence), renderer.SubmitExecution(Command(0, ExecutionAction.Resume)));
         renderer.Dispose();
@@ -142,12 +144,12 @@ public sealed class ExecutionTests
         Assert.Null(Renderer.AttachHeld(
             storage, receiver, new PlaybackEpoch(1), new EndpointEpoch(1), VolumeMode.Fixed, out Renderer? attached));
         Rig renderer = Rig.Create(attached);
-        Bind(renderer, 1);
+        renderer.Bind(1);
         Assert.Null(renderer.SubmitExecution(Command(0, ExecutionAction.Skip(Control(1, 99)))));
         Assert.Null(renderer.Prepare(Request(1, PrepareMode.Content, 8), out PrepareResult result));
         Assert.Equal(PrepareOutcome.Deferred, result.Outcome);
         Assert.Equal(
-            ExecutionState.Skipping(new ControlFrames(99), new ControlFrames(2), Binding(1)),
+            ExecutionState.Skipping(new ControlFrames(99), new ControlFrames(2), TestSupport.PcmBinding()),
             renderer.ExecutionSnapshot().State);
 
         Begin(ledger, producer, Descriptor(11, 1));
@@ -171,7 +173,7 @@ public sealed class ExecutionTests
         SkipResult completed = completedSkip.Value;
         Assert.Equal(new ControlFrames(99), completed.Requested);
         Assert.Equal(new ControlFrames(6), completed.Advanced);
-        Assert.Equal(Binding(1), completed.Origin);
+        Assert.Equal(TestSupport.PcmBinding(), completed.Origin);
         Assert.Equal(ContentPosition.Pcm(new PcmFrames(6)), renderer.Snapshot().Position.Content);
         Assert.Equal(0UL, renderer.Snapshot().Position.AcceptedTransport.Count);
 
@@ -184,8 +186,8 @@ public sealed class ExecutionTests
         Assert.Equal(ExecutionState.Held, holdExecution.State);
         Assert.Equal(new CommandSeq(3), renderer.ExecutionSnapshot().LastSkip!.Value.Sequence);
         Assert.Equal(new ControlFrames(0), renderer.ExecutionSnapshot().LastSkip!.Value.Advanced);
-        Assert.Equal(Binding(1), renderer.ExecutionSnapshot().LastSkip!.Value.Origin);
-        Assert.Null(renderer.Commit(holdId, Binding(1), OutputFrames.Pcm(new PcmFrames(1)), out _));
+        Assert.Equal(TestSupport.PcmBinding(), renderer.ExecutionSnapshot().LastSkip!.Value.Origin);
+        Assert.Null(renderer.Commit(holdId, TestSupport.PcmBinding(), OutputFrames.Pcm(new PcmFrames(1)), out _));
 
         Assert.Null(renderer.SubmitExecution(Command(4, ExecutionAction.Resume)));
         SegmentDescriptor? kind = null;
@@ -253,7 +255,7 @@ public sealed class ExecutionTests
         Assert.Null(Renderer.AttachHeld(
             storage, receiver, new PlaybackEpoch(1), new EndpointEpoch(1), VolumeMode.Fixed, out Renderer? attached));
         Rig renderer = Rig.Create(attached);
-        Bind(renderer, 1);
+        renderer.Bind(1);
         MonotonicTime deadline = now.CheckedAdd(20_834)!.Value;
         Assert.Null(renderer.SubmitExecution(Command(0, ExecutionAction.StartAt(deadline))));
         Assert.Null(renderer.PrepareAt(Request(1, PrepareMode.Content, 4), now, out PrepareResult result));
@@ -275,7 +277,7 @@ public sealed class ExecutionTests
         Assert.Equal(silenceId, immutable.Plan.Id);
         Assert.Equal(silenceExecution, immutable.Plan.Execution);
         Assert.Equal(new CanonicalPcmFrame[] { new CanonicalPcmFrame(0, 0) }, immutable.Samples.ToArray());
-        Assert.Null(renderer.Commit(silenceId, Binding(1), OutputFrames.Pcm(new PcmFrames(1)), out _));
+        Assert.Null(renderer.Commit(silenceId, TestSupport.PcmBinding(), OutputFrames.Pcm(new PcmFrames(1)), out _));
         RenderSnapshot beforeBackwards = renderer.Snapshot();
         Assert.Equal(RenderError.BackwardsTime, renderer.PrepareAt(Request(1, PrepareMode.Content, 1), now, out _));
         Assert.Equal(beforeBackwards.Position.Content, renderer.Snapshot().Position.Content);
@@ -286,7 +288,7 @@ public sealed class ExecutionTests
         Assert.Null(renderer.QueueExecution(Command(4, ExecutionAction.Hold)));
         Assert.Null(renderer.Invalidate(new PlaybackEpoch(1), new EndpointEpoch(2), new CommandSeq(6)));
         Assert.Equal(ExecutionState.Scheduled(deadline), renderer.ExecutionSnapshot().State);
-        Bind(renderer, 2);
+        renderer.Bind(2);
         Assert.Equal(
             ControlError.Of(ControlErrorKind.StaleSequence), renderer.SubmitExecution(Command(5, ExecutionAction.Resume)));
         Assert.Null(renderer.PrepareAt(
@@ -331,10 +333,11 @@ public sealed class ExecutionTests
         Assert.Null(Renderer.AttachHeld(
             storage, receiver, new PlaybackEpoch(1), new EndpointEpoch(1), VolumeMode.Fixed, out Renderer? attached));
         Rig renderer = Rig.Create(attached);
-        Bind(renderer, 1);
+        renderer.Bind(1);
         Assert.Null(renderer.Prepare(Request(1, PrepareMode.Content, 2), out result));
         Assert.True(result.Outcome == PrepareOutcome.Batch && !result.Batch.IsDsd, "expected the Opus audio");
-        Assert.Null(renderer.Commit(result.Batch.Pcm.Plan.Id, Binding(1), OutputFrames.Pcm(new PcmFrames(2)), out _));
+        Assert.Null(
+            renderer.Commit(result.Batch.Pcm.Plan.Id, TestSupport.PcmBinding(), OutputFrames.Pcm(new PcmFrames(2)), out _));
         Assert.Null(renderer.InvalidatePlayback(new PlaybackEpoch(2)));
         for (int turn = 0; turn < 64 && !released; turn++)
         {
@@ -430,31 +433,18 @@ public sealed class ExecutionTests
     private static void Finish(PoolProducer producer, ProductionOutcome outcome) => Assert.Null(producer.Finish(outcome));
 
     /// <summary>
-    /// Binds the renderer to <paramref name="endpoint"/>
-    /// </summary>
-    private static void Bind(Rig renderer, ulong endpoint) => Assert.Null(renderer.BindEndpoint(Binding(endpoint)));
-
-    /// <summary>
-    /// A 48 kHz PCM binding of <paramref name="endpoint"/>
-    /// </summary>
-    private static OutputBinding Binding(ulong endpoint)
-    {
-        Assert.Null(SampleRate.Create(48_000, out SampleRate rate));
-        return OutputBinding.Pcm(new PcmBinding(new EndpointEpoch(endpoint), rate));
-    }
-
-    /// <summary>
     /// A request for <paramref name="frames"/> PCM frames on <paramref name="endpoint"/>
     /// </summary>
     private static PrepareRequest Request(ulong endpoint, PrepareMode mode, ulong frames) =>
-        new PrepareRequest(Binding(endpoint), mode, OutputFrames.Pcm(new PcmFrames(frames)));
+        new PrepareRequest(TestSupport.PcmBinding(endpoint), mode, OutputFrames.Pcm(new PcmFrames(frames)));
 
     /// <summary>
     /// A count of <paramref name="frames"/> PCM frames on <paramref name="endpoint"/>
     /// </summary>
     private static FrameControl Control(ulong endpoint, ulong frames)
     {
-        Assert.True(FrameControl.TryCreate(Binding(endpoint), OutputFrames.Pcm(new PcmFrames(frames)), out FrameControl control));
+        Assert.True(
+            FrameControl.TryCreate(TestSupport.PcmBinding(endpoint), OutputFrames.Pcm(new PcmFrames(frames)), out FrameControl control));
         return control;
     }
 

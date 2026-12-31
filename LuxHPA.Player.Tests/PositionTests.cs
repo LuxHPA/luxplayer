@@ -33,7 +33,7 @@ public sealed class PositionTests
             ledger, producer, TestSupport.PcmDescriptor(2), [new CanonicalPcmFrame(50, 51), new CanonicalPcmFrame(60, 61), new CanonicalPcmFrame(70, 71), new CanonicalPcmFrame(80, 81)]);
         RenderStorage storage = Storage(validated, 4, 8);
         Rig renderer = Attach(storage, receiver);
-        Assert.Null(renderer.BindEndpoint(PcmBinding(1)));
+        renderer.Bind(1);
 
         Assert.Null(renderer.PrepareAt(
             PcmRequest(PrepareMode.Content, 4), new MonotonicTime(10_000_000), out PrepareResult first));
@@ -45,7 +45,7 @@ public sealed class PositionTests
             new MonotonicTime(10_000_000),
             renderer.PositionSnapshot().Committed.Boundary!.Value.ObservedAt);
 
-        OutputBinding binding = PcmBinding(1);
+        OutputBinding binding = TestSupport.PcmBinding();
         long before = GC.GetAllocatedBytesForCurrentThread();
         CommitError? commitTwo = renderer.Commit(firstId, binding, OutputFrames.Pcm(new PcmFrames(2)), out _);
         long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
@@ -91,10 +91,11 @@ public sealed class PositionTests
         Assert.Equal(
             new MonotonicTime(10_000_000),
             renderer.PositionSnapshot().Committed.Boundary!.Value.ObservedAt);
-        Assert.Null(renderer.Commit(secondId, PcmBinding(1), OutputFrames.Pcm(new PcmFrames(1)), out _));
+        Assert.Null(renderer.Commit(secondId, TestSupport.PcmBinding(), OutputFrames.Pcm(new PcmFrames(1)), out _));
         Assert.Equal(handleB.Pcm, CommitContent(renderer, new PcmFrames(1), new PcmFrames(1)));
 
-        Assert.True(FrameControl.TryCreate(PcmBinding(1), OutputFrames.Pcm(new PcmFrames(1)), out FrameControl skip));
+        Assert.True(
+            FrameControl.TryCreate(TestSupport.PcmBinding(), OutputFrames.Pcm(new PcmFrames(1)), out FrameControl skip));
         Assert.Null(renderer.SubmitExecution(
             new ExecutionCommand(new PlaybackEpoch(1), new CommandSeq(1), ExecutionAction.Skip(skip))));
         for (int index = 0; index < 32; index++)
@@ -114,7 +115,7 @@ public sealed class PositionTests
             $"expected post-skip silence batch, got {silence.Outcome}");
         Assert.Null(silence.Batch.Pcm.Plan.Content);
         BatchId silenceId = silence.Batch.Pcm.Plan.Id;
-        Assert.Null(renderer.Commit(silenceId, PcmBinding(1), OutputFrames.Pcm(new PcmFrames(1)), out _));
+        Assert.Null(renderer.Commit(silenceId, TestSupport.PcmBinding(), OutputFrames.Pcm(new PcmFrames(1)), out _));
         ClockObservation clock = Observation(1, 30, Presentation.Measured(OutputFrames.Pcm(new PcmFrames(8))), false);
         before = GC.GetAllocatedBytesForCurrentThread();
         ClockObservationError? observed = renderer.ObserveClock(clock);
@@ -140,13 +141,13 @@ public sealed class PositionTests
         Produce(ledger, producer, TestSupport.PcmDescriptor(50), [new CanonicalPcmFrame(1, 1), new CanonicalPcmFrame(2, 2)]);
         RenderStorage storage = Storage(validated, 2, 8);
         Rig renderer = Attach(storage, receiver);
-        Assert.Null(renderer.BindEndpoint(PcmBinding(1)));
+        renderer.Bind(1);
         Assert.Null(renderer.Prepare(PcmRequest(PrepareMode.Content, 2), out PrepareResult result));
         Assert.True(
             result.Outcome == PrepareOutcome.Batch && !result.Batch.IsDsd,
             $"expected playback flush batch, got {result.Outcome}");
         BatchId batchId = result.Batch.Pcm.Plan.Id;
-        Assert.Null(renderer.Commit(batchId, PcmBinding(1), OutputFrames.Pcm(new PcmFrames(2)), out _));
+        Assert.Null(renderer.Commit(batchId, TestSupport.PcmBinding(), OutputFrames.Pcm(new PcmFrames(2)), out _));
         Assert.Null(renderer.ObserveClock(Observation(1, 1, Presentation.Measured(OutputFrames.Pcm(new PcmFrames(2))), false)));
         Assert.Null(renderer.InvalidatePlayback(new PlaybackEpoch(2)));
         AudioPositionSnapshot flushed = renderer.PositionSnapshot();
@@ -178,7 +179,7 @@ public sealed class PositionTests
         SegmentHandle handleC = Produce(ledger, producer, TestSupport.PcmDescriptor(62), [new CanonicalPcmFrame(5, 5), new CanonicalPcmFrame(6, 6)]);
         RenderStorage storage = Storage(validated, 2, 2);
         Rig renderer = Attach(storage, receiver);
-        Assert.Null(renderer.BindEndpoint(PcmBinding(1)));
+        renderer.Bind(1);
 
         Assert.Equal(handleA.Pcm, CommitContent(renderer, new PcmFrames(2), new PcmFrames(1)));
         Assert.Equal(handleA.Pcm, CommitContent(renderer, new PcmFrames(1), new PcmFrames(1)));
@@ -237,7 +238,7 @@ public sealed class PositionTests
             $"expected reopened silence batch, got {silence.Outcome}");
         Assert.Null(silence.Batch.Pcm.Plan.Content);
         BatchId silenceId = silence.Batch.Pcm.Plan.Id;
-        Assert.Null(renderer.Commit(silenceId, PcmBinding(1), OutputFrames.Pcm(new PcmFrames(1)), out _));
+        Assert.Null(renderer.Commit(silenceId, TestSupport.PcmBinding(), OutputFrames.Pcm(new PcmFrames(1)), out _));
         AudioPositionSnapshot beforeDuplicateDiscontinuity = renderer.PositionSnapshot();
         Assert.NotNull(beforeDuplicateDiscontinuity.Coverage);
         Assert.Null(renderer.ObserveClock(discontinuity));
@@ -301,24 +302,13 @@ public sealed class PositionTests
     }
 
     /// <summary>
-    /// The PCM binding at 48 kHz of <paramref name="endpoint"/>
-    /// </summary>
-    /// <param name="endpoint">The endpoint epoch</param>
-    /// <returns>The binding</returns>
-    private static OutputBinding PcmBinding(ulong endpoint)
-    {
-        Assert.Null(SampleRate.Create(48_000, out SampleRate rate));
-        return OutputBinding.Pcm(new PcmBinding(new EndpointEpoch(endpoint), rate));
-    }
-
-    /// <summary>
     /// A prepare of <paramref name="frames"/> PCM frames on the binding of endpoint 1
     /// </summary>
     /// <param name="mode">Content or silence only</param>
     /// <param name="frames">Most frames the batch may hold</param>
     /// <returns>The request</returns>
     private static PrepareRequest PcmRequest(PrepareMode mode, ulong frames) =>
-        new PrepareRequest(PcmBinding(1), mode, OutputFrames.Pcm(new PcmFrames(frames)));
+        new PrepareRequest(TestSupport.PcmBinding(), mode, OutputFrames.Pcm(new PcmFrames(frames)));
 
     /// <summary>
     /// A clock reading of the PCM binding of <paramref name="endpoint"/>
@@ -329,7 +319,8 @@ public sealed class PositionTests
     /// <param name="discontinuity">The output restarted its count</param>
     /// <returns>The observation</returns>
     private static ClockObservation Observation(ulong endpoint, long atMillis, Presentation presentation, bool discontinuity) =>
-        new ClockObservation(PcmBinding(endpoint), new MonotonicTime((ulong)atMillis * 1_000_000), presentation, discontinuity);
+        new ClockObservation(
+            TestSupport.PcmBinding(endpoint), new MonotonicTime((ulong)atMillis * 1_000_000), presentation, discontinuity);
 
     /// <summary>
     /// Render storage over <paramref name="layout"/>
@@ -371,12 +362,13 @@ public sealed class PositionTests
         for (int index = 0; index < 128; index++)
         {
             Assert.Null(renderer.Prepare(
-                new PrepareRequest(PcmBinding(1), PrepareMode.Content, OutputFrames.Pcm(requestFrames)), out PrepareResult result));
+                new PrepareRequest(
+                    TestSupport.PcmBinding(), PrepareMode.Content, OutputFrames.Pcm(requestFrames)), out PrepareResult result));
             if (result.Outcome == PrepareOutcome.Batch && !result.Batch.IsDsd)
             {
                 BatchId id = result.Batch.Pcm.Plan.Id;
                 SegmentDescriptor? kind = result.Batch.Pcm.Plan.Content;
-                Assert.Null(renderer.Commit(id, PcmBinding(1), OutputFrames.Pcm(commitFrames), out _));
+                Assert.Null(renderer.Commit(id, TestSupport.PcmBinding(), OutputFrames.Pcm(commitFrames), out _));
                 return kind;
             }
             Assert.True(

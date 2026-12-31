@@ -63,7 +63,7 @@ internal sealed class OutputCoordinator : IEndpointPowerPort
     /// The interval between two attempts to open or reopen the output, in
     /// nanoseconds
     /// </summary>
-    private const ulong ReopenInterval = 5_000_000_000;
+    public const ulong ReopenInterval = 5_000_000_000;
 
     #endregion
 
@@ -338,6 +338,17 @@ internal sealed class OutputCoordinator : IEndpointPowerPort
                && this._change is null && this._opening is null && !this._nativeOpen && this._closeDone
                && this._parked is not null && (this._parkedReceivedAt is not { } receivedAt || receivedAt < now)
                && !model.OutputAdmissionClosed;
+    }
+
+    /// <summary>
+    /// Puts the reopen of the lost output off by the reopen interval, with <paramref name="cause"/> as its failure
+    /// </summary>
+    /// <param name="cause">Why the output does not reopen now</param>
+    /// <param name="now">The time of the turn</param>
+    public void PutOffReopen(EndpointError cause, MonotonicTime now)
+    {
+        this._nativeFailure = cause;
+        this._reopenAt = now.CheckedAdd(ReopenInterval);
     }
 
     /// <summary>

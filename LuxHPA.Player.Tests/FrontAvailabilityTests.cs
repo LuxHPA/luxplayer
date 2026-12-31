@@ -74,8 +74,7 @@ public sealed class FrontAvailabilityTests
         Assert.Equal(FrontContent.Pcm(new PcmFrames(5)), unbound.Value.Content);
         Assert.Null(unbound.Value.Projected);
 
-        Assert.Null(SampleRate.Create(48_000, out SampleRate bindingRate));
-        Assert.Null(parked.Bind(owner, OutputBinding.Pcm(new PcmBinding(new EndpointEpoch(1), bindingRate))));
+        Assert.Null(parked.Bind(owner, TestSupport.PcmBinding()));
         while (owner.PollObservation() is not null)
         {
         }

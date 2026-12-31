@@ -123,7 +123,7 @@ internal sealed class OutputRun
         // A new read comes before the output, which opens what the read resolved
         if (cached is null)
         {
-            failure = Endpoints.QueryDevice(this._config, out query);
+            failure = Endpoints.QueryDevice(this._client.Outputs, this._config, out query);
             if (this._client.Missing(failure))
             {
                 this._client.LoseDevice(this._link);
@@ -174,13 +174,15 @@ internal sealed class OutputRun
     /// <summary>
     /// Opens the output the engine has closed, by the engine's path for playback after an idle close: the open
     /// applies a Hold, so nothing plays until a control resumes it. A default device the system moved is declared
-    /// before the open, which fails at once when that device does not offer the format. An output that does not open is
-    /// retried every 5 s, and the last cause goes in the error if it is still closed after the output timeout
+    /// before the open, which fails at once when that device does not offer the format. An output that does not open, or
+    /// whose default does not read, is retried every 5 s, and the last cause goes in the error if it is still closed
+    /// after the output timeout
     /// </summary>
     /// <param name="fail">Builds the exception thrown for an error text</param>
     public void OpenOutput(Func<string, ClientException> fail)
     {
         long deadline = Client.After(Client.OutputTimeout);
+        long openAt = Stopwatch.GetTimestamp();
         string? refused = null;
         CommandSeq? hold = null;
         bool queued = false;
@@ -200,15 +202,23 @@ internal sealed class OutputRun
             }
             controller = this._model.Controller;
             // A close in flight completes first
-            if (!queued && !controller.PowerBusy)
+            if (!queued && !controller.PowerBusy && Client.Passed(openAt))
             {
                 if (!controller.OutputRequiresOpen)
                     return;
-                this.FollowDefault();
-                this.OfferedBinding(fail);
-                if (controller.QueueOffHoldTracked() is { } rejected)
-                    throw fail(rejected.ToString());
-                queued = true;
+                if (this.FollowDefault() is { } unread)
+                {
+                    Log.Write(LogComponent.Output, LogLevel.Warn, $"output open: {unread}");
+                    refused = unread.ToString();
+                    openAt = Client.After(TimeSpan.FromMicroseconds(OutputCoordinator.ReopenInterval / 1000));
+                }
+                else
+                {
+                    this.OfferedBinding(fail);
+                    if (controller.QueueOffHoldTracked() is { } rejected)
+                        throw fail(rejected.ToString());
+                    queued = true;
+                }
             }
             if (controller.TakeOffHoldAdmission() is { } admission)
             {
@@ -430,7 +440,8 @@ internal sealed class OutputRun
         if (controls.Split().Wrap(renderer, out this._owner, out parked) is { } wrapError)
             throw ClientException.Prepare(wrapError.ToString());
         this._producer = this._parts.Producer;
-        if (Endpoints.Create(this._config, this._client.Clock, Wakeup.Output, out ports, out Func<EndpointError?> run)
+        if (Endpoints.Create(
+                this._client.Outputs, this._config, this._client.Clock, Wakeup.Output, out ports, out Func<EndpointError?> run)
             is { } createError)
             throw ClientException.Prepare(createError.ToString());
         this._worker = OutputWorker.Start(run);
@@ -504,42 +515,41 @@ internal sealed class OutputRun
     }
 
     /// <summary>
-    /// Keeps what a read of the device found. A default of the system that is another device than the last read found
-    /// starts at volume 0, which stays until the server sends a volume; a fixed volume and the volume of an embedding
-    /// application stay as they are
+    /// Keeps what a read of the device found, as <see cref="Client.KeepRead"/>; the epoch playing drops the volumes of
+    /// the last device when the volume went to 0
     /// </summary>
     /// <param name="query">What the read found</param>
     /// <returns>Whether the volume went to 0</returns>
     private bool KeepRead(DeviceQuery query)
     {
-        Declared declared = this._client.Declared!;
-        bool silenced = this.StartsDefaultSilent && query.Id != declared.Query?.Id;
+        bool silenced = this._client.KeepRead(query);
 
-        declared.Query = query;
-        if (!silenced)
-            return false;
-        this._client.Gains.Set(0, 0);
-        this.Silenced?.Invoke();
-        return true;
+        if (silenced)
+            this.Silenced?.Invoke();
+        return silenced;
     }
 
     /// <summary>
     /// Reads the default device of the system again when it moved since the last read, and declares it, so that the
     /// server knows the device before it opens; one that is another device plays only once its volume 0 is written. A
-    /// default that does not read is left to the open, which reports it
+    /// default that does not read may be another device, at any level: it does not open until it reads
     /// </summary>
-    private void FollowDefault()
+    /// <returns>Why the default does not read, null when the output may open</returns>
+    private EndpointError? FollowDefault()
     {
         Declared declared = this._client.Declared!;
 
-        if (!Endpoints.DefaultMoved(this._config, declared.Query?.Id)
-            || Endpoints.QueryDevice(this._config, out DeviceQuery? query) is not null
-            || Selection.Create(this._config, null, query, out Selection selection) is not null)
-            return;
+        if (!Endpoints.DefaultMoved(this._client.Outputs, this._config, declared.Query?.Id))
+            return null;
+        if (Endpoints.QueryDevice(this._client.Outputs, this._config, out DeviceQuery? query) is { } unread)
+            return unread;
+        if (Selection.Create(this._config, null, query, out Selection selection) is { } unusable)
+            return unusable;
         if (this.KeepRead(query!))
             this._coordinator.AwaitVolume();
         this._coordinator.Selection = selection;
         this.DeclareRead(selection, null, query);
+        return null;
     }
 
     /// <summary>
@@ -719,15 +729,9 @@ internal sealed class OutputRun
             throw ClientException.Prepare(streamError.ToString());
         this._stream = stream;
         this.OpenOutput(ClientException.Prepare);
-        this._client.ReportDeviceVolume(this._link, this._link.VolumeReturns);
         // A level the ALSA mixer control took outside the player, while no epoch ran or since this one opened, replaces the
         // last acknowledged volume before it is written again
-        if (this._client.FollowedVolume() is { } followed)
-        {
-            if (this._link.VolumeReturns)
-                Client.SendDeviceVolume(this._link, followed);
-            this._client.Gains.Set(followed.LeftGain, followed.RightGain);
-        }
+        this._client.AdoptDeviceVolume(this._link);
         this.ApplyVolume(ClientException.Prepare);
         if (this._coordinator.Opened is not { } openedEndpoint || this._owner.Context.Binding is not { } openedContext)
             throw ClientException.Prepare("output Prepare did not produce a real Opened receipt");
@@ -941,7 +945,7 @@ internal sealed class OutputRun
             }
             else
             {
-                terminal = new ClientException(terminal.Kind, $"{terminal.Message}; cleanup: {cleanup}");
+                terminal = terminal.WithCleanup(cleanup);
             }
             this.Teardown(stopDeadline);
         }
@@ -1106,10 +1110,10 @@ internal sealed class OutputRun
 
         if (this._coordinator.ReopenDue(this._model, now))
         {
-            this.FollowDefault();
-            // The device that left took no volume: the one that opens gets it before it plays
-            if (this.StartsDefaultSilent && this._config.Volume == VolumeMode.Hardware
-                && this._model.OutputExecution?.HardwareLevel is null)
+            if (this.FollowDefault() is { } unread)
+                this._coordinator.PutOffReopen(unread, now);
+            // The device that opens holds a level of its own, even the one that left: it gets the volume before it plays
+            if (this._config.Volume == VolumeMode.Hardware)
                 this._coordinator.AwaitVolume();
         }
         if (this._coordinator.Service(this._model, this._owner, now) is { } serviceError)
@@ -1254,19 +1258,6 @@ internal sealed class OutputRun
     /// The output coordinator
     /// </summary>
     public OutputCoordinator Coordinator { get { return this._coordinator; } }
-
-    /// <summary>
-    /// Whether another default of the system starts at volume 0: the volume is neither fixed nor of an embedding
-    /// application
-    /// </summary>
-    private bool StartsDefaultSilent
-    {
-        get
-        {
-            return Endpoints.FollowsDefault(this._config) && this._config.Volume != VolumeMode.Fixed
-                   && this._config.EmbedderVolume is null;
-        }
-    }
 
     /// <summary>
     /// What the epoch playing does when its output moves to another device, which starts at volume 0

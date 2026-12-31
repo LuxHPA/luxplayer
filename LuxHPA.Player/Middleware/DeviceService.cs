@@ -39,7 +39,7 @@ internal sealed record DeviceReply(SessionId Session, ControlMessage Message) : 
 /// the server whose device did not read, which the player tries again</param>
 /// <param name="Declared">What the player declares, with <see cref="ConfigResult.Applied"/></param>
 /// <param name="Result">The outcome</param>
-/// <param name="Code">Why the configuration was refused, with <see cref="ConfigResult.Rejected"/></param>
+/// <param name="Code">Why the configuration does not apply, null with <see cref="ConfigResult.Applied"/></param>
 /// <param name="Message">The readable detail of <paramref name="Code"/></param>
 internal sealed record OutputCheck(
     SessionId? Session, WireU64? RequestId, OutputConfig Output, AppConfig? Config, Declared? Declared, ConfigResult Result,
@@ -84,7 +84,7 @@ internal sealed class DeviceService : IDisposable
     private readonly ConcurrentQueue<DeviceOutcome> _outcomes = new ConcurrentQueue<DeviceOutcome>();
 
     /// <summary>The devices</summary>
-    private readonly IDeviceReader _reader;
+    private readonly IOutputDevices _devices;
 
     /// <summary>The jobs given whose outcome the control loop has not taken; its thread alone uses it</summary>
     private int _pending;
@@ -99,10 +99,10 @@ internal sealed class DeviceService : IDisposable
     /// <summary>
     /// Starts the thread of the jobs
     /// </summary>
-    /// <param name="reader">The devices</param>
-    public DeviceService(IDeviceReader reader)
+    /// <param name="devices">The devices</param>
+    public DeviceService(IOutputDevices devices)
     {
-        this._reader = reader;
+        this._devices = devices;
         this._thread = new Thread(this.Body) { Name = "devices" };
         this._thread.Start();
     }
@@ -191,7 +191,7 @@ internal sealed class DeviceService : IDisposable
 
         try
         {
-            devices = this._reader.Devices();
+            devices = this._devices.List();
         }
         catch (OutputException failed)
         {
@@ -270,7 +270,7 @@ internal sealed class DeviceService : IDisposable
 
         try
         {
-            devices = this._reader.Devices();
+            devices = this._devices.List();
         }
         catch (OutputException failed)
         {
@@ -362,7 +362,7 @@ internal sealed class DeviceService : IDisposable
             }
             else
             {
-                failure = this._reader.Query(config, out query);
+                failure = Endpoints.QueryDevice(this._devices, config, out query);
                 if (failure is { } firstFailure)
                     Log.Write(LogComponent.Output, LogLevel.Warn,
                         $"device {device.Id ?? "default"}: the {probe.Access.ToString().ToLowerInvariant()} read failed: {firstFailure}");
@@ -374,7 +374,7 @@ internal sealed class DeviceService : IDisposable
                 {
                     DeviceQuery first = query!;
 
-                    if (this._reader.Query(wider, out DeviceQuery? more) is { } secondFailure)
+                    if (Endpoints.QueryDevice(this._devices, wider, out DeviceQuery? more) is { } secondFailure)
                         Log.Write(LogComponent.Output, LogLevel.Warn,
                             $"device {device.Id ?? "default"}: the {second.Access.ToString().ToLowerInvariant()} read with DSD {second.Dsd.ToString().ToLowerInvariant()} failed, the {probe.Access.ToString().ToLowerInvariant()} read stands: {secondFailure}");
                     else
@@ -417,7 +417,6 @@ internal sealed class DeviceService : IDisposable
     private OutputCheck Read(
         SessionId? session, WireU64? requestId, OutputConfig output, AppConfig config, bool start, bool saved, DeviceQuery? open)
     {
-        OutputCheck absent = new OutputCheck(session, requestId, output, config, null, ConfigResult.DeviceAbsent, null, null);
         bool stdout = output.Device.Backend.Kind == OutputBackendKind.Stdout;
         EndpointError? failure = null;
         DeviceQuery? query = null;
@@ -425,7 +424,7 @@ internal sealed class DeviceService : IDisposable
         Selection selection;
 
         if (!stdout && output.Device.Id is { } id && !this.Listed(output.Device))
-            return start ? absent : Rejected(ConfigError.DeviceUnreadable, $"device {id} is not connected");
+            return Missing($"device {id} is not connected");
         if (output.Mixer is { } mixer && config.Output is OutputTarget.Alsa or OutputTarget.Asio)
         {
             IReadOnlyList<MixerControl> controls = config.Output == OutputTarget.Alsa
@@ -442,10 +441,10 @@ internal sealed class DeviceService : IDisposable
             if (open is { } kept)
                 query = Endpoints.Adopt(config, kept);
             else
-                failure = this._reader.Query(config, out query);
+                failure = Endpoints.QueryDevice(this._devices, config, out query);
             if (failure is { } unread)
                 return start && output.Device.Id is null
-                    ? absent
+                    ? Missing(unread.ToString())
                     : Rejected(ConfigError.DeviceUnreadable, unread.ToString()) with { Config = saved ? config : null };
         }
         if (Selection.Create(config, failure, query, out selection) is { } unselected)
@@ -456,6 +455,13 @@ internal sealed class DeviceService : IDisposable
         return new OutputCheck(session, requestId, output, config,
             new Declared(capabilities, Info.PlayerInfo(config, failure, query), selection) { Query = query },
             ConfigResult.Applied, null, null);
+
+        OutputCheck Missing(string message)
+        {
+            OutputCheck rejected = Rejected(ConfigError.DeviceUnreadable, message);
+
+            return start ? rejected with { Config = config, Result = ConfigResult.DeviceAbsent } : rejected;
+        }
 
         OutputCheck Rejected(ConfigError code, string message) =>
             new OutputCheck(session, requestId, output, null, null, ConfigResult.Rejected, code, Info.Text(message) ?? code.ToString());

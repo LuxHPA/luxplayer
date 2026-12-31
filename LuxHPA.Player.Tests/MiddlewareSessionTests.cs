@@ -42,9 +42,6 @@ public sealed class MiddlewareSessionTests
     /// <summary>The frames the stdout output takes before it starts or resumes</summary>
     private const ulong StdoutStartFrames = 4096;
 
-    /// <summary>Unity gain in 16.16</summary>
-    private const int UnityGain = 65_536;
-
     /// <summary>A pause that cannot elapse during a test</summary>
     private const uint HourMs = 3_600_000;
 
@@ -129,7 +126,7 @@ public sealed class MiddlewareSessionTests
         Assert.Null(prepared.Output.Access);
         Assert.Null(prepared.Output.DelayUs);
         Assert.Equal(48_000u, Assert.IsType<DeviceFormat.Pcm>(prepared.Output.Format).SampleRateHz);
-        server.SetVolume(2, UnityGain);
+        server.SetVolume(2, ProtocolLimits.UnityGainQ16_16);
         for (ulong block = 0; block < 4; block++)
             server.SendAudio(2, block, block * BlockUnits);
         server.Send(new ControlMessage.EndOfStream { Session = s_session, Epoch = 2, NextSequence = 4, EndPosition = 4 * BlockUnits });
@@ -198,7 +195,7 @@ public sealed class MiddlewareSessionTests
 
         server.Handshake();
         server.PrepareEpoch(2, Pcm(48_000));
-        server.SetVolume(2, UnityGain);
+        server.SetVolume(2, ProtocolLimits.UnityGainQ16_16);
         for (ulong block = 0; block < 4; block++)
             server.SendAudio(2, block, block * BlockUnits);
 
@@ -277,7 +274,7 @@ public sealed class MiddlewareSessionTests
 
         server.Handshake();
         server.PrepareEpoch(2, Pcm(48_000), out _);
-        server.SetVolume(2, UnityGain);
+        server.SetVolume(2, ProtocolLimits.UnityGainQ16_16);
         for (ulong block = 0; block < sent; block++)
             server.SendAudio(2, block, block * BlockUnits);
         server.Send(new ControlMessage.Start { Session = s_session, Epoch = 2 });
@@ -319,7 +316,7 @@ public sealed class MiddlewareSessionTests
 
         server.Handshake();
         server.PrepareEpoch(2, Pcm(48_000));
-        server.SetVolume(2, UnityGain);
+        server.SetVolume(2, ProtocolLimits.UnityGainQ16_16);
         for (ulong block = 0; block < sent; block++)
             server.SendAudio(2, block, block * BlockUnits);
         server.Send(new ControlMessage.Start { Session = s_session, Epoch = 2 });
@@ -340,7 +337,7 @@ public sealed class MiddlewareSessionTests
             {
                 Session = s_session, Epoch = 2, NextSequence = blocks, EndPosition = blocks * BlockUnits,
             },
-            Volume(2, UnityGain));
+            Volume(2, ProtocolLimits.UnityGainQ16_16));
         server.Expect<ControlMessage.VolumeApplied>();
         ended = server.ExpectStatus(PlaybackState.Ended);
         Assert.Equal(new WireU64(blocks * BlockUnits), ended.Position);
@@ -360,7 +357,7 @@ public sealed class MiddlewareSessionTests
 
         server.Handshake();
         server.PrepareEpoch(2, Pcm(48_000), out _);
-        server.SetVolume(2, UnityGain);
+        server.SetVolume(2, ProtocolLimits.UnityGainQ16_16);
         for (ulong block = 0; block < sent; block++)
             server.SendAudio(2, block, block * BlockUnits);
         server.Send(new ControlMessage.Start { Session = s_session, Epoch = 2 });
@@ -390,7 +387,7 @@ public sealed class MiddlewareSessionTests
 
         server.Handshake();
         server.PrepareEpoch(2, Pcm(48_000), out window);
-        server.SetVolume(2, UnityGain);
+        server.SetVolume(2, ProtocolLimits.UnityGainQ16_16);
         blocks = window / BlockBytes;
         for (ulong block = 0; block < blocks; block++)
             server.SendAudio(2, block, block * BlockUnits);
@@ -457,7 +454,7 @@ public sealed class MiddlewareSessionTests
 
         // An epoch at unity gain is heard
         server.PrepareEpoch(3, Pcm(48_000));
-        server.SetVolume(3, UnityGain);
+        server.SetVolume(3, ProtocolLimits.UnityGainQ16_16);
         PlayToTheEnd(server, 3);
         Assert.True(server.Audible(4 * BlockBytes) > 0);
 
@@ -509,7 +506,7 @@ public sealed class MiddlewareSessionTests
 
         // The saved configuration, the change, then one more try while the device does not read
         devices.WaitForReads(3);
-        devices.Read = FakeDevices.Pcm(44_100, 48_000);
+        devices.Current.Read = FakeDevices.Pcm(44_100, 48_000);
         server.ExpectDeclaration();
         Assert.Contains(Pcm(48_000), server.Capabilities!.Formats.AsSpan().ToArray());
         Assert.Equal(3, server.Errors.Split("the device is in use").Length);
@@ -523,19 +520,19 @@ public sealed class MiddlewareSessionTests
     [Fact]
     public void ARefusedOutputIsNotTriedAgain()
     {
-        FakeDevices devices = new FakeDevices { Read = FakeDevices.Pcm() };
+        FakeDevices devices = new FakeDevices { Current = { Read = FakeDevices.Pcm() } };
         using FakeServer server = FakeServer.Start(FakeDevices.Output, devices);
 
         server.AcceptHello();
         server.Open(false, UnhurriedMs);
         Assert.Equal(ConfigError.NoFormats, server.SetOutput(FakeDevices.Output).Code);
         server.SetLogLevel();
-        devices.Read = null;
+        devices.Current.Read = null;
         Assert.Equal(ConfigError.DeviceUnreadable, server.SetOutput(FakeDevices.Output).Code);
 
         // Past the 5 s between two tries
         Thread.Sleep(6000);
-        Assert.Equal(2, devices.Reads);
+        Assert.Equal(2, devices.Current.Reads);
     }
 
     /// <summary>
@@ -689,7 +686,7 @@ public sealed class MiddlewareSessionTests
             deadline = Stopwatch.GetTimestamp() + 30 * Stopwatch.Frequency;
             while (expected < FloodMessages * FloodFrames)
             {
-                if (connection.Next(false) is not { } frame)
+                if (connection.Next() is not { } frame)
                 {
                     Assert.True(Stopwatch.GetTimestamp() < deadline, "the frames stopped coming");
                     await Task.Delay(1);
@@ -771,7 +768,7 @@ public sealed class MiddlewareSessionTests
 
         server.Handshake();
         server.PrepareEpoch(1, Pcm(48_000));
-        server.SetVolume(1, UnityGain);
+        server.SetVolume(1, ProtocolLimits.UnityGainQ16_16);
         for (ulong block = 0; block < 16; block++)
             server.SendAudio(1, block, block * BlockUnits);
         server.Send(new ControlMessage.Start { Session = s_session, Epoch = 1 });
@@ -874,7 +871,7 @@ public sealed class MiddlewareSessionTests
 
         // The next epoch plays
         server.PrepareEpoch(3, Pcm(48_000));
-        server.SetVolume(3, UnityGain);
+        server.SetVolume(3, ProtocolLimits.UnityGainQ16_16);
         server.SendAudio(3, 0, 0);
         server.Send(new ControlMessage.EndOfStream { Session = s_session, Epoch = 3, NextSequence = 1, EndPosition = BlockUnits });
         server.Send(new ControlMessage.Start { Session = s_session, Epoch = 3 });
@@ -886,6 +883,217 @@ public sealed class MiddlewareSessionTests
         server.AcceptHello();
         server.Send(new ControlMessage.Reject { Code = RejectCode.IdentityCollision, Message = "collides" });
         Assert.Equal(1, server.WaitForExit());
+    }
+
+    /// <summary>
+    /// The volumes that come while the output is blocked wait as one, the latest, and leave the queue to the other
+    /// controls, which keep their order and their answers
+    /// </summary>
+    [Fact]
+    public void ABlockedOutputKeepsTheLatestVolumeAndEveryOtherControl()
+    {
+        using FakeServer server = FakeServer.Start(Stdout(48_000));
+        List<ControlMessage> controls = [Volume(1, 1, 1), PauseFor(1, 0)];
+
+        for (int volume = 2; volume <= 90; volume++)
+            controls.Add(Volume(1, 1, volume));
+        controls.Add(PauseFor(2, 0));
+        server.Handshake();
+        server.PrepareEpoch(1, Pcm(48_000));
+        server.HoldOutput();
+        for (ulong block = 0; block < 32; block++)
+            server.SendAudio(1, block, block * BlockUnits);
+        server.Send(new ControlMessage.Start { Session = s_session, Epoch = 1 });
+        server.ExpectStatus(PlaybackState.Playing);
+        server.AwaitPush();
+
+        server.SendTogether([.. controls]);
+        server.AwaitPush();
+        server.ReleaseOutput();
+        ExpectSoftwareVolume(1);
+        server.ExpectResult(1, ControlPhase.Applied);
+        server.ExpectResult(1, ControlPhase.Completed);
+        ExpectSoftwareVolume(90);
+        server.ExpectResult(2, ControlPhase.Applied);
+        server.ExpectResult(2, ControlPhase.Completed);
+
+        void ExpectSoftwareVolume(int neutral) => Assert.Equal(
+            Client.NeutralGain(neutral, ProtocolLimits.SoftwareVolumeMinDb, 0.0),
+            server.Expect<ControlMessage.VolumeApplied>().LeftGainQ16_16);
+    }
+
+    /// <summary>
+    /// A configuration whose device is missing, checked behind the first one, leaves the output the player just took
+    /// </summary>
+    [Fact]
+    public void AMissingDeviceLeavesTheOutputThePlayerHas()
+    {
+        FakeDevices devices = new FakeDevices { Current = FakeDevices.Dac("dac", 0) };
+        using FakeServer server = FakeServer.Start(FakeDevices.Output, devices);
+
+        server.AcceptHello();
+        server.Open(false);
+        server.SendTogether(
+            new ControlMessage.SetOutputConfig { Session = s_session, RequestId = 1, Config = FakeDevices.Output },
+            new ControlMessage.SetOutputConfig
+            {
+                Session = s_session, RequestId = 2,
+                Config = FakeDevices.Output with { Device = FakeDevices.Output.Device with { Id = "unplugged" } },
+            });
+        Assert.Equal(ConfigResult.Applied, server.Expect<ControlMessage.OutputConfigApplied>().Result);
+        server.ExpectDeclaration();
+        Assert.NotEqual(ConfigResult.Applied, server.Expect<ControlMessage.OutputConfigApplied>().Result);
+        OpenDevice(server, 1);
+    }
+
+    /// <summary>
+    /// The default of the system moves while it plays: the new device is declared, and plays at volume 0 until the
+    /// server sends a volume, also when it does not read at first
+    /// </summary>
+    /// <param name="reads">Whether the new device reads at once</param>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AnotherDefaultPlaysFromVolumeZero(bool reads)
+    {
+        NativeOwnerTests.FakeDevice first = FakeDevices.Dac("first", 0);
+        NativeOwnerTests.FakeDevice second = FakeDevices.Dac("second", ProtocolLimits.UnityGainQ16_16);
+        DeviceQuery read = second.Read!;
+        FakeDevices devices = new FakeDevices { Current = first };
+
+        if (!FakeDevices.FollowsDefault)
+            return;
+        using FakeServer server = FakeServer.Start(FakeDevices.Default, devices);
+        PlayOnDevice(server, first);
+
+        if (!reads)
+            second.Read = null;
+        devices.Current = second;
+        first.Last!.LostStatus = OutputStatus.Lost;
+        if (!reads)
+        {
+            Assert.True(SpinWait.SpinUntil(() => second.Reads >= 2, 10_000), "the player did not read the new default");
+            Thread.Sleep(100);
+            Assert.Null(second.Heard);
+            second.Read = read;
+        }
+        Assert.Equal("second", server.Expect<ControlMessage.PlayerInfoChanged>().Info.Device!.Id);
+        Assert.True(SpinWait.SpinUntil(() => second.Heard is not null, 10_000), "the new default did not play");
+        Assert.Equal(0, second.Heard);
+        server.Send(Volume(1, FakeDevices.Quiet));
+        Assert.Equal(FakeDevices.Quiet, server.Expect<ControlMessage.VolumeApplied>().LeftGainQ16_16);
+        Assert.Equal(FakeDevices.Quiet, second.Level);
+    }
+
+    /// <summary>
+    /// A device that comes back at a level of its own gets the volume before it plays: the last one applied, or the one
+    /// the server sent while the device was gone
+    /// </summary>
+    /// <param name="gain">The volume the server sends meanwhile, null for none</param>
+    [Theory]
+    [InlineData(null)]
+    [InlineData(1)]
+    public void ADeviceThatReturnsPlaysAtTheVolumeOfThePlayer(int? gain)
+    {
+        NativeOwnerTests.FakeDevice device = FakeDevices.Dac("dac", 0);
+        NativeOwnerTests.FakeDevice returned = FakeDevices.Dac("dac", ProtocolLimits.UnityGainQ16_16);
+        FakeDevices devices = new FakeDevices { Current = device };
+        using FakeServer server = FakeServer.Start(FakeDevices.Output with { Volume = VolumeControl.Hardware }, devices);
+
+        PlayOnDevice(server, device);
+        returned.Refuses = true;
+        devices.Current = returned;
+        device.Last!.LostStatus = OutputStatus.Lost;
+        Assert.True(SpinWait.SpinUntil(() => returned.Opens > 0, 10_000), "the player did not open the device again");
+        if (gain is { } sent)
+        {
+            server.Send(Volume(1, sent));
+            server.Expect<ControlMessage.VolumeApplied>();
+        }
+        returned.Refuses = false;
+        Assert.True(SpinWait.SpinUntil(() => returned.Heard is not null, 10_000), "the device did not play again");
+        Assert.Equal(gain ?? FakeDevices.Quiet, returned.Heard);
+    }
+
+    /// <summary>
+    /// The default of the system moves between two epochs: the output that opens for the next one opens on a device
+    /// the player read, at volume 0
+    /// </summary>
+    [Fact]
+    public void TheNextEpochOpensAnotherDefaultAtVolumeZero()
+    {
+        NativeOwnerTests.FakeDevice first = FakeDevices.Dac("first", 0);
+        NativeOwnerTests.FakeDevice second = FakeDevices.Dac("second", ProtocolLimits.UnityGainQ16_16);
+        DeviceQuery read = second.Read!;
+        FakeDevices devices = new FakeDevices { Current = first };
+
+        if (!FakeDevices.FollowsDefault)
+            return;
+        using FakeServer server = FakeServer.Start(FakeDevices.Default, devices);
+        PlayOnDevice(server, first);
+        server.Send(new ControlMessage.Stop { Session = s_session, Epoch = 1 });
+        server.Expect<ControlMessage.Stopped>();
+
+        second.Read = null;
+        devices.Current = second;
+        server.Send(Prepare(s_session, 2, Pcm(44_100)));
+        Assert.True(SpinWait.SpinUntil(() => second.Reads >= 2, 10_000), "the player did not read the new default");
+        Thread.Sleep(100);
+        Assert.Equal(0, second.Opens);
+        second.Read = read;
+        Assert.Equal("second", server.Expect<ControlMessage.PlayerInfoChanged>().Info.Device!.Id);
+        server.Expect<ControlMessage.PlayerInfoChanged>();
+        server.Expect<ControlMessage.Prepared>();
+        Assert.Equal(0, second.Level);
+    }
+
+    /// <summary>
+    /// The default of the system disappears while it plays: the epoch answers its Stop, the next one finds the device
+    /// absent, and the default that comes back, another device, is declared and opens at volume 0
+    /// </summary>
+    [Fact]
+    public void ADefaultThatDisappearsIsLookedForUntilOneReturns()
+    {
+        NativeOwnerTests.FakeDevice first = FakeDevices.Dac("first", 0);
+        NativeOwnerTests.FakeDevice second = FakeDevices.Dac("second", ProtocolLimits.UnityGainQ16_16);
+        FakeDevices devices = new FakeDevices { Current = first };
+
+        if (!FakeDevices.FollowsDefault)
+            return;
+        using FakeServer server = FakeServer.Start(FakeDevices.Default, devices);
+        PlayOnDevice(server, first);
+
+        devices.Current = new NativeOwnerTests.FakeDevice(true);
+        first.Last!.LostStatus = OutputStatus.Lost;
+        devices.WaitForReads(1);
+        server.Send(new ControlMessage.Stop { Session = s_session, Epoch = 1 });
+        server.Expect<ControlMessage.Stopped>();
+        server.Send(Prepare(s_session, 2, Pcm(48_000)));
+        Assert.Null(server.Expect<ControlMessage.DeviceAbsent>().Device.Id);
+        server.Expect<ControlMessage.PrepareFailed>();
+
+        devices.Current = second;
+        server.ExpectDeclaration();
+        Assert.Equal("second", server.Info!.Device!.Id);
+        OpenDevice(server, 3);
+        Assert.Equal(0, second.Level);
+    }
+
+    /// <summary>
+    /// A refusal of the server whose cleanup fails as well still tells the application why the server refused
+    /// </summary>
+    [Fact]
+    public void ARefusalKeepsItsCauseWhenTheCleanupFails()
+    {
+        ClientException refused = new ClientException(ClientErrorKind.Rejected, "refused")
+        {
+            Rejection = RejectCode.IdentityCollision, SessionRefused = true,
+        }.WithCleanup("the output did not close");
+
+        Assert.Equal(ClientErrorKind.Rejected, refused.Kind);
+        Assert.Equal(RejectCode.IdentityCollision, refused.Rejection);
+        Assert.True(refused.SessionRefused);
+        Assert.Equal("refused; cleanup: the output did not close", refused.Message);
     }
 
     #endregion
@@ -920,6 +1128,39 @@ public sealed class MiddlewareSessionTests
         server.ExpectStatus(PlaybackState.Ended);
         server.Send(new ControlMessage.Stop { Session = s_session, Epoch = epoch });
         Assert.Equal(new WireU64(epoch), server.Expect<ControlMessage.Stopped>().Epoch);
+    }
+
+    /// <summary>
+    /// Prepares <paramref name="epoch"/> on a device just declared: the player declares the buffer it opens with, then
+    /// answers
+    /// </summary>
+    /// <param name="server">The server</param>
+    /// <param name="epoch">The epoch</param>
+    private static void OpenDevice(FakeServer server, ulong epoch)
+    {
+        server.Send(Prepare(s_session, epoch, Pcm(48_000)));
+        server.Expect<ControlMessage.PlayerInfoChanged>();
+        server.Expect<ControlMessage.Prepared>();
+    }
+
+    /// <summary>
+    /// Plays the epoch 1 on <paramref name="device"/>, which stops with content left to play
+    /// </summary>
+    /// <param name="server">The server</param>
+    /// <param name="device">The device</param>
+    private static void PlayOnDevice(FakeServer server, NativeOwnerTests.FakeDevice device)
+    {
+        server.Handshake();
+        OpenDevice(server, 1);
+        server.Send(Volume(1, FakeDevices.Quiet));
+        server.Expect<ControlMessage.VolumeApplied>();
+        for (ulong block = 0; block < 4; block++)
+            server.SendAudio(1, block, block * BlockUnits);
+        server.Send(new ControlMessage.Start { Session = s_session, Epoch = 1 });
+        server.ExpectStatus(PlaybackState.Playing);
+        Assert.True(SpinWait.SpinUntil(() => device.Heard is not null, 10_000), "the device did not play");
+        device.Plays = false;
+        Assert.Equal(FakeDevices.Quiet, device.Heard);
     }
 
     /// <summary>
@@ -968,12 +1209,13 @@ public sealed class MiddlewareSessionTests
     /// </summary>
     /// <param name="epoch">The epoch</param>
     /// <param name="gain">The gain in 16.16</param>
+    /// <param name="neutral">The neutral volume</param>
     /// <returns>The message</returns>
-    private static ControlMessage.Volume Volume(ulong epoch, int gain)
+    private static ControlMessage.Volume Volume(ulong epoch, int gain, int neutral = ProtocolLimits.MaxVolume)
     {
         return new ControlMessage.Volume
         {
-            Session = s_session, Epoch = epoch, LeftGainQ16_16 = gain, RightGainQ16_16 = gain, NeutralVolume = 100,
+            Session = s_session, Epoch = epoch, LeftGainQ16_16 = gain, RightGainQ16_16 = gain, NeutralVolume = neutral,
             Fixed = false, Reported = false,
         };
     }
@@ -1079,7 +1321,7 @@ public sealed class MiddlewareSessionTests
         /// </summary>
         /// <param name="output">The output configuration the server sends at each handshake</param>
         /// <param name="devices">The devices of the player</param>
-        private FakeServer(OutputConfig output, IDeviceReader devices)
+        private FakeServer(OutputConfig output, IOutputDevices devices)
             : this(output)
         {
             AppConfig config = new AppConfig { Middleware = this.Address, PlayerId = "luxplayer-0123456789abcdef" };
@@ -1147,7 +1389,7 @@ public sealed class MiddlewareSessionTests
         /// <param name="output">The output configuration the server sends at each handshake</param>
         /// <param name="devices">The devices of the player</param>
         /// <returns>The server</returns>
-        public static FakeServer Start(OutputConfig output, IDeviceReader devices)
+        public static FakeServer Start(OutputConfig output, IOutputDevices devices)
         {
             return new FakeServer(output, devices);
         }
@@ -1747,22 +1989,12 @@ public sealed class MiddlewareSessionTests
         #endregion
     }
 
-
     /// <summary>
-    /// One device of a backend of this system, which another program holds until <see cref="Read"/> is set
+    /// The devices of a backend of this system that follows its default: the listed one, which is
+    /// <see cref="Current"/> whoever asks for it
     /// </summary>
-    private sealed class FakeDevices : IDeviceReader
+    private sealed class FakeDevices : IOutputDevices, IOutputDevice
     {
-        #region Fields
-
-        /// <summary>The reads of the device</summary>
-        private int _reads;
-
-        /// <summary>What the device takes, null while another program holds it</summary>
-        private volatile DeviceQuery? _read;
-
-        #endregion
-
         #region Public methods
 
         /// <summary>
@@ -1773,16 +2005,34 @@ public sealed class MiddlewareSessionTests
         public static DeviceQuery Pcm(params uint[] rates) => new DeviceQuery(
             null, null, rates.Length == 0 ? [] : [new Support(SupportKind.Pcm, (uint)PcmFormat.S32Le, Access.Any, rates, 0, 0)], false, null, null);
 
-        /// <inheritdoc/>
-        public IReadOnlyList<Device> Devices() => [new Device(NativeOutput.Backends[0], "dac", "DAC", null)];
+        /// <summary>
+        /// A device that takes 44.1 kHz at 32 bits and 48 kHz at 16 and 32 bits, and has a volume control
+        /// </summary>
+        /// <param name="id">Its id</param>
+        /// <param name="level">The gain its volume control holds</param>
+        /// <returns>The device</returns>
+        public static NativeOwnerTests.FakeDevice Dac(string id, int level) => new NativeOwnerTests.FakeDevice(false)
+        {
+            Read = new DeviceQuery(
+                id, null,
+                [
+                    new Support(SupportKind.Pcm, (uint)PcmFormat.S32Le, Access.Any, [44_100, 48_000], 0, 0),
+                    new Support(SupportKind.Pcm, (uint)PcmFormat.S16Le, Access.Any, [48_000], 0, 0),
+                ], true, null, null),
+            Level = level, Plays = true,
+        };
 
         /// <inheritdoc/>
-        public EndpointError? Query(AppConfig config, out DeviceQuery? query)
-        {
-            query = this._read;
-            Interlocked.Increment(ref this._reads);
-            return query is null ? EndpointError.FromNative(new OutputFailure(OutputStatus.Lost, "the device is in use")) : null;
-        }
+        public IReadOnlyList<Device> List() => [new Device(NativeOutput.Backends[0], "dac", "DAC", null)];
+
+        /// <inheritdoc/>
+        public IOutputDevice Device(LuxHPA.Output.OutputConfig config) => this;
+
+        /// <inheritdoc/>
+        public OutputFailure? Query(out DeviceQuery? query) => this.Current.Query(out query);
+
+        /// <inheritdoc/>
+        public OutputFailure? Open(OutputRequest request, out IAudioOutput? output) => this.Current.Open(request, out output);
 
         /// <summary>
         /// Waits up to 10 s for the player to read the device <paramref name="reads"/> times
@@ -1790,7 +2040,7 @@ public sealed class MiddlewareSessionTests
         /// <param name="reads">The reads</param>
         public void WaitForReads(int reads)
         {
-            Assert.True(SpinWait.SpinUntil(() => this.Reads >= reads, 10_000), "the player did not read the device again");
+            Assert.True(SpinWait.SpinUntil(() => this.Current.Reads >= reads, 10_000), "the player did not read the device again");
         }
 
         #endregion
@@ -1798,7 +2048,7 @@ public sealed class MiddlewareSessionTests
         #region Properties
 
         /// <summary>
-        /// An output configuration on the device
+        /// An output configuration on the listed device
         /// </summary>
         public static OutputConfig Output => Stdout() with
         {
@@ -1806,18 +2056,27 @@ public sealed class MiddlewareSessionTests
         };
 
         /// <summary>
-        /// What the device takes, null while another program holds it
+        /// An output configuration on the default of the system, with hardware volume
         /// </summary>
-        public DeviceQuery? Read
+        public static OutputConfig Default => Output with
         {
-            get { return this._read; }
-            set { this._read = value; }
-        }
+            Device = new DeviceRef { Backend = Output.Device.Backend }, Volume = VolumeControl.Hardware,
+        };
 
         /// <summary>
-        /// The reads of the device
+        /// Whether the backend follows the default of the system: Core Audio and WASAPI
         /// </summary>
-        public int Reads => Volatile.Read(ref this._reads);
+        public static bool FollowsDefault => NativeOutput.Backends[0] is Backend.CoreAudio or Backend.Wasapi;
+
+        /// <summary>
+        /// A low gain
+        /// </summary>
+        public static int Quiet => ProtocolLimits.UnityGainQ16_16 / 1000;
+
+        /// <summary>
+        /// The device behind the listed one and behind the default of the system
+        /// </summary>
+        public NativeOwnerTests.FakeDevice Current { get; set; } = new NativeOwnerTests.FakeDevice(false);
 
         #endregion
     }

@@ -38,7 +38,7 @@ public sealed class RenderTests
                 new CanonicalPcmFrame(1, -1), new PcmGainSnapshot(int.MinValue, int.MinValue), new CanonicalPcmFrame(-32768, 32768)),
             new GainCase(
                 FixedGain.Unity, FixedGain.Unity,
-                new CanonicalPcmFrame(int.MinValue, int.MaxValue), new PcmGainSnapshot(0x10000, 0x10000),
+                new CanonicalPcmFrame(int.MinValue, int.MaxValue), PcmGainSnapshot.Unity,
                 new CanonicalPcmFrame(int.MinValue, int.MaxValue)),
             new GainCase(
                 FixedGain.Zero, FixedGain.Zero,
@@ -55,16 +55,16 @@ public sealed class RenderTests
             SegmentDescriptor segment = Descriptor(1, 1, 48_000, 20);
             Produce(ledger, producer, segment, [gainCase.Input]);
             Rig renderer = Attach(validated, receiver, 1, 1, 1, VolumeMode.Software);
-            Bind(renderer, 1, 48_000);
+            renderer.Bind(1);
             renderer.SetPcmControls(new PcmControls(gainCase.UserLeft, gainCase.UserRight));
-            OutputBinding binding = Binding(1, 48_000);
+            OutputBinding binding = TestSupport.PcmBinding();
             Assert.Null(renderer.Prepare(new PrepareRequest(binding, PrepareMode.Content, binding.Frames(1)), out PrepareResult result));
             Assert.True(result.Outcome == PrepareOutcome.Batch && !result.Batch.IsDsd, $"expected gain batch, got {result.Outcome}");
             PreparedBatch batch = result.Batch.Pcm;
             BatchId batchId = batch.Plan.Id;
             Assert.Equal(gainCase.ExpectedGain, batch.Plan.PcmGain);
             Assert.Equal(gainCase.ExpectedSample, batch.Samples[0]);
-            Assert.Null(renderer.Commit(batchId, CommitBinding(1), Pcm(1), out _));
+            Assert.Null(renderer.Commit(batchId, TestSupport.PcmBinding(), Pcm(1), out _));
             renderer.Dispose();
             Assert.True(parts.Recover().Complete);
         }
@@ -86,9 +86,9 @@ public sealed class RenderTests
         SegmentDescriptor segmentB = Descriptor(42, 1, 48_000, 20);
         Produce(ledger, producer, segmentB, Samples(8, -8));
         Rig renderer = Attach(validated, receiver, 2, 1, 1, VolumeMode.Software);
-        Bind(renderer, 1, 48_000);
+        renderer.Bind(1);
         PcmControls controlsA = new PcmControls(new FixedGain(0x08000), new FixedGain(0x08000));
-        PcmControls controlsB = new PcmControls(new FixedGain(0x02000), new FixedGain(0x10000));
+        PcmControls controlsB = new PcmControls(new FixedGain(0x02000), FixedGain.Unity);
         renderer.SetPcmControls(controlsA);
 
         Assert.Null(renderer.Prepare(Request(1, 48_000, PrepareMode.Content, 2), out PrepareResult result));
@@ -98,7 +98,7 @@ public sealed class RenderTests
         CanonicalPcmFrame[] firstSamples = result.Batch.Pcm.Samples.Slice(0, 2).ToArray();
         Assert.Equal(new PcmGainSnapshot(0x08000, 0x08000), oldGain);
         Assert.Equal(Samples(5, -5, 10, -10), firstSamples);
-        Assert.Null(renderer.Commit(oldBatch, CommitBinding(1), Pcm(1), out CommitResult firstCommit));
+        Assert.Null(renderer.Commit(oldBatch, TestSupport.PcmBinding(), Pcm(1), out CommitResult firstCommit));
         Assert.Equal(Pcm(1), firstCommit.Accepted);
         Assert.Equal(Pcm(1), firstCommit.Remaining);
 
@@ -111,9 +111,9 @@ public sealed class RenderTests
         Assert.Equal(new CanonicalPcmFrame(10, -10), pendingSample);
 
         Assert.Null(renderer.InvalidateEndpoint(new EndpointEpoch(2)));
-        Bind(renderer, 2, 48_000);
+        renderer.Bind(2);
         renderer.SetPcmControls(controlsB);
-        Assert.Equal(CommitError.StaleBatch, renderer.Commit(oldBatch, CommitBinding(2), Pcm(1), out _));
+        Assert.Equal(CommitError.StaleBatch, renderer.Commit(oldBatch, TestSupport.PcmBinding(2), Pcm(1), out _));
         Assert.Null(renderer.Prepare(Request(2, 48_000, PrepareMode.Content, 2), out result));
         Assert.True(result.Outcome == PrepareOutcome.Batch && !result.Batch.IsDsd, $"expected rebuilt gain batch, got {result.Outcome}");
         BatchId newBatch = result.Batch.Pcm.Plan.Id;
@@ -121,10 +121,10 @@ public sealed class RenderTests
         CanonicalPcmFrame[] newSamples = result.Batch.Pcm.Samples.Slice(0, 2).ToArray();
         ContentPosition contentBase = result.Batch.Pcm.Plan.ContentBase;
         Assert.NotEqual(oldBatch, newBatch);
-        Assert.Equal(new PcmGainSnapshot(0x02000, 0x10000), newGain);
+        Assert.Equal(new PcmGainSnapshot(0x02000, FixedGain.Unity.Raw), newGain);
         Assert.Equal(Samples(2, -20, 3, -30), newSamples);
         Assert.Equal(ContentPosition.Pcm(new PcmFrames(1)), contentBase);
-        Assert.Null(renderer.Commit(newBatch, CommitBinding(2), Pcm(2), out _));
+        Assert.Null(renderer.Commit(newBatch, TestSupport.PcmBinding(2), Pcm(2), out _));
         Assert.Null(renderer.Service(out _));
 
         Assert.Null(renderer.Prepare(Request(2, 48_000, PrepareMode.Content, 1), out result));
@@ -133,9 +133,9 @@ public sealed class RenderTests
         PcmGainSnapshot gainB = result.Batch.Pcm.Plan.PcmGain;
         CanonicalPcmFrame sampleB = result.Batch.Pcm.Samples[0];
         Assert.NotEqual(newBatch, batchB);
-        Assert.Equal(new PcmGainSnapshot(0x02000, 0x10000), gainB);
+        Assert.Equal(new PcmGainSnapshot(0x02000, FixedGain.Unity.Raw), gainB);
         Assert.Equal(new CanonicalPcmFrame(1, -8), sampleB);
-        Assert.Null(renderer.Commit(batchB, CommitBinding(2), Pcm(1), out _));
+        Assert.Null(renderer.Commit(batchB, TestSupport.PcmBinding(2), Pcm(1), out _));
         renderer.Dispose();
         Assert.True(parts.Recover().Complete);
     }
@@ -165,10 +165,10 @@ public sealed class RenderTests
                 SegmentDescriptor segment = Descriptor(51, 1, 48_000, 20);
                 Produce(ledger, producer, segment, Samples(1000, -1000));
                 Rig renderer = Attach(validated, receiver, 1, 1, 1, volumeCase.Mode);
-                Bind(renderer, 1, 48_000);
+                renderer.Bind(1);
                 PcmControls controls = new PcmControls(new FixedGain(0x04000), new FixedGain(0x20000));
                 PrepareRequest request = Request(1, 48_000, PrepareMode.Content, 1);
-                OutputBinding commitBinding = CommitBinding(1);
+                OutputBinding commitBinding = TestSupport.PcmBinding();
                 OutputFrames commitFrames = Pcm(1);
                 bool observed = false;
                 PcmGainSnapshot gain = default;
@@ -215,7 +215,7 @@ public sealed class RenderTests
         Produce(ledger, producer, Descriptor(1, 1, 48_000, 20), Samples(1, 10, 2, 20));
         Produce(ledger, producer, Descriptor(2, 1, 48_000, 24), Samples(3, 30, 4, 40));
         Rig renderer = Attach(validated, receiver, 4, 1, 1, VolumeMode.Fixed);
-        Bind(renderer, 1, 48_000);
+        renderer.Bind(1);
 
         Assert.Null(renderer.Prepare(Request(1, 48_000, PrepareMode.Content, 4), out PrepareResult result));
         Assert.True(result.Outcome == PrepareOutcome.Batch && !result.Batch.IsDsd, $"expected first content batch, got {result.Outcome}");
@@ -224,7 +224,7 @@ public sealed class RenderTests
         BatchPlan firstPlan = result.Batch.Pcm.Plan;
         Assert.Equal(Samples(1, 10, 2, 20), firstSamples);
         Assert.True(firstPlan.Content is { } content && content.Id == new SegmentId(1));
-        Assert.Null(renderer.Commit(firstId, CommitBinding(1), Pcm(2), out CommitResult firstCommit));
+        Assert.Null(renderer.Commit(firstId, TestSupport.PcmBinding(), Pcm(2), out CommitResult firstCommit));
         Assert.Equal(Pcm(2), firstCommit.Accepted);
         Assert.Equal(Pcm(0), firstCommit.Remaining);
         Assert.True(firstCommit.MaintenancePending);
@@ -237,7 +237,7 @@ public sealed class RenderTests
         OutputFrames secondTransportBase = result.Batch.Pcm.Plan.TransportBase;
         Assert.Equal(Samples(3, 30, 4, 40), secondSamples);
         Assert.Equal(2UL, secondTransportBase.Count);
-        Assert.Null(renderer.Commit(secondId, CommitBinding(1), Pcm(2), out CommitResult secondCommit));
+        Assert.Null(renderer.Commit(secondId, TestSupport.PcmBinding(), Pcm(2), out CommitResult secondCommit));
         Assert.Equal(Pcm(2), secondCommit.Accepted);
         renderer.Dispose();
         Assert.True(parts.Recover().Complete);
@@ -256,14 +256,14 @@ public sealed class RenderTests
         PoolReceiver receiver = parts.Receiver;
         Produce(ledger, producer, Descriptor(3, 1, 48_000, 20), Samples(11, 1, 12, 2, 13, 3, 14, 4));
         Rig renderer = Attach(validated, receiver, 4, 1, 1, VolumeMode.Fixed);
-        Bind(renderer, 1, 48_000);
+        renderer.Bind(1);
 
         Assert.Null(renderer.Prepare(Request(1, 48_000, PrepareMode.Content, 4), out PrepareResult result));
         Assert.True(result.Outcome == PrepareOutcome.Batch && !result.Batch.IsDsd, $"expected batch, got {result.Outcome}");
         BatchId batchId = result.Batch.Pcm.Plan.Id;
         CanonicalPcmFrame[] suffix = result.Batch.Pcm.Samples.Slice(0, 4).ToArray();
         Assert.Equal(Samples(11, 1, 12, 2, 13, 3, 14, 4), suffix);
-        Assert.Null(renderer.Commit(batchId, CommitBinding(1), Pcm(0), out CommitResult zero));
+        Assert.Null(renderer.Commit(batchId, TestSupport.PcmBinding(), Pcm(0), out CommitResult zero));
         Assert.Equal(Pcm(0), zero.Accepted);
         Assert.Equal(Pcm(4), zero.Remaining);
 
@@ -271,17 +271,17 @@ public sealed class RenderTests
         Assert.True(result.Outcome == PrepareOutcome.Batch && !result.Batch.IsDsd, $"expected same active batch, got {result.Outcome}");
         CanonicalPcmFrame[] same = result.Batch.Pcm.Samples.Slice(0, 4).ToArray();
         Assert.Equal(suffix, same);
-        Assert.Null(renderer.Commit(batchId, CommitBinding(1), Pcm(1), out CommitResult partial));
+        Assert.Null(renderer.Commit(batchId, TestSupport.PcmBinding(), Pcm(1), out CommitResult partial));
         Assert.Equal(Pcm(1), partial.Accepted);
         Assert.Equal(Pcm(3), partial.Remaining);
-        Assert.Equal(CommitError.ExcessFrames, renderer.Commit(batchId, CommitBinding(1), Pcm(4), out _));
+        Assert.Equal(CommitError.ExcessFrames, renderer.Commit(batchId, TestSupport.PcmBinding(), Pcm(4), out _));
 
         Assert.Null(renderer.Prepare(Request(1, 48_000, PrepareMode.Content, 1), out result));
         Assert.True(result.Outcome == PrepareOutcome.Batch && !result.Batch.IsDsd, $"expected suffix after rejected commit, got {result.Outcome}");
         CanonicalPcmFrame[] suffixAfterError = result.Batch.Pcm.Samples.Slice(0, 3).ToArray();
         Assert.Equal(Samples(12, 2, 13, 3, 14, 4), suffixAfterError);
-        Assert.Null(renderer.Commit(batchId, CommitBinding(1), Pcm(3), out _));
-        Assert.Equal(CommitError.StaleBatch, renderer.Commit(batchId, CommitBinding(1), Pcm(0), out _));
+        Assert.Null(renderer.Commit(batchId, TestSupport.PcmBinding(), Pcm(3), out _));
+        Assert.Equal(CommitError.StaleBatch, renderer.Commit(batchId, TestSupport.PcmBinding(), Pcm(0), out _));
         renderer.Dispose();
         Assert.True(parts.Recover().Complete);
     }
@@ -296,14 +296,14 @@ public sealed class RenderTests
         PoolParts parts = new PoolStorage(validated).Split();
         PoolReceiver receiver = parts.Receiver;
         Rig renderer = Attach(validated, receiver, 3, 1, 1, VolumeMode.Fixed);
-        Bind(renderer, 1, 48_000);
+        renderer.Bind(1);
 
         Assert.Null(renderer.Prepare(Request(1, 48_000, PrepareMode.Silence, 3), out PrepareResult result));
         Assert.True(result.Outcome == PrepareOutcome.Batch && !result.Batch.IsDsd, $"expected silence batch, got {result.Outcome}");
         BatchId batchId = result.Batch.Pcm.Plan.Id;
         CanonicalPcmFrame[] samples = result.Batch.Pcm.Samples.Slice(0, 3).ToArray();
         Assert.Equal(Samples(0, 0, 0, 0, 0, 0), samples);
-        Assert.Null(renderer.Commit(batchId, CommitBinding(1), Pcm(3), out CommitResult committed));
+        Assert.Null(renderer.Commit(batchId, TestSupport.PcmBinding(), Pcm(3), out CommitResult committed));
         Assert.Equal(Pcm(3), committed.Accepted);
         RenderSnapshot snapshot = renderer.Snapshot();
         Assert.Equal(ContentPosition.Unannounced, snapshot.Position.Content);
@@ -327,7 +327,7 @@ public sealed class RenderTests
         PoolReceiver receiver = parts.Receiver;
         Produce(ledger, producer, Descriptor(5, 1, 44_100, 20), Samples(5, 50, 6, 60));
         Rig renderer = Attach(validated, receiver, 2, 1, 1, VolumeMode.Fixed);
-        Bind(renderer, 1, 48_000);
+        renderer.Bind(1);
         Assert.Null(renderer.InvalidateEndpoint(new EndpointEpoch(2)));
         Assert.Null(renderer.Prepare(Request(2, 48_000, PrepareMode.Content, 2), out PrepareResult result));
         Assert.Equal(PrepareOutcome.Unbound, result.Outcome);
@@ -341,7 +341,7 @@ public sealed class RenderTests
         receiver = parts.Receiver;
         Produce(ledger, producer, Descriptor(6, 1, 44_100, 20), Samples(7, 70, 8, 80));
         renderer = Attach(validated, receiver, 2, 1, 1, VolumeMode.Fixed);
-        Bind(renderer, 1, 48_000);
+        renderer.Bind(1);
         Assert.Null(SampleRate.Create(44_100, out SampleRate rate44100));
         Assert.Null(renderer.Prepare(Request(1, 48_000, PrepareMode.Content, 2), out result));
         Assert.True(
@@ -350,7 +350,7 @@ public sealed class RenderTests
             $"expected FormatRequired at 44100, got {result.Outcome}");
         Assert.Equal(0, CountReached(ledger));
         Assert.Null(renderer.InvalidateEndpoint(new EndpointEpoch(2)));
-        Assert.Null(renderer.BindEndpoint(Binding(2, 44_100)));
+        renderer.Bind(2, 44_100);
         Assert.Null(renderer.Prepare(Request(2, 44_100, PrepareMode.Content, 2), out result));
         Assert.Equal(PrepareOutcome.Batch, result.Outcome);
         Assert.Equal(1, CountReached(ledger));
@@ -368,14 +368,16 @@ public sealed class RenderTests
         PoolParts parts = new PoolStorage(validated).Split();
         PoolReceiver receiver = parts.Receiver;
         Rig renderer = Attach(validated, receiver, 2, 2, 2, VolumeMode.Fixed);
-        Bind(renderer, 2, 48_000);
-        Assert.Null(renderer.BindEndpoint(Binding(2, 48_000)));
-        Assert.Equal(ControlError.FromRender(RenderError.BindingConflict), renderer.BindEndpoint(Binding(2, 44_100)));
-        Assert.Equal(ControlError.FromRender(RenderError.BindingEpoch), renderer.BindEndpoint(Binding(3, 48_000)));
+        renderer.Bind(2);
+        renderer.Bind(2);
+        Assert.Equal(
+            ControlError.FromRender(RenderError.BindingConflict), renderer.BindEndpoint(TestSupport.PcmBinding(2, 44_100)));
+        Assert.Equal(
+            ControlError.FromRender(RenderError.BindingEpoch), renderer.BindEndpoint(TestSupport.PcmBinding(3)));
         Assert.Equal(ControlError.Of(ControlErrorKind.Regression), renderer.InvalidateEndpoint(new EndpointEpoch(1)));
         Assert.Null(renderer.InvalidateEndpoint(new EndpointEpoch(3)));
         Assert.Null(renderer.InvalidateEndpoint(new EndpointEpoch(3)));
-        Bind(renderer, 3, 44_100);
+        renderer.Bind(3, 44_100);
         Assert.Equal(ControlError.Of(ControlErrorKind.Regression), renderer.InvalidatePlayback(new PlaybackEpoch(1)));
         Assert.Null(renderer.InvalidatePlayback(new PlaybackEpoch(3)));
         Assert.Null(renderer.InvalidatePlayback(new PlaybackEpoch(3)));
@@ -399,7 +401,7 @@ public sealed class RenderTests
             PoolReceiver receiver = parts.Receiver;
             Produce(ledger, producer, Descriptor(7, 1, 48_000, 20), Samples(7, 70, 8, 80));
             Rig renderer = Attach(validated, receiver, 2, 1, 1, VolumeMode.Fixed);
-            Bind(renderer, 1, 48_000);
+            renderer.Bind(1);
             PrepareRequest request = Request(1, 48_000, PrepareMode.Content, 2);
             long before = GC.GetAllocatedBytesForCurrentThread();
             bool prepared = renderer.Prepare(request, out PrepareResult measuredResult) is null
@@ -412,7 +414,7 @@ public sealed class RenderTests
             Assert.Null(renderer.Prepare(Request(1, 48_000, PrepareMode.Content, 1), out PrepareResult result));
             Assert.True(result.Outcome == PrepareOutcome.Batch && !result.Batch.IsDsd, $"expected pending batch, got {result.Outcome}");
             BatchId batchId = result.Batch.Pcm.Plan.Id;
-            OutputBinding commitBinding = CommitBinding(1);
+            OutputBinding commitBinding = TestSupport.PcmBinding();
             OutputFrames commitFrames = Pcm(1);
             before = GC.GetAllocatedBytesForCurrentThread();
             bool committed = renderer.Commit(batchId, commitBinding, commitFrames, out _) is null;
@@ -438,25 +440,25 @@ public sealed class RenderTests
         PoolReceiver receiver = parts.Receiver;
         Produce(ledger, producer, Descriptor(8, 1, 48_000, 20), Samples(81, 1, 82, 2, 83, 3, 84, 4));
         Rig renderer = Attach(validated, receiver, 4, 1, 1, VolumeMode.Fixed);
-        Bind(renderer, 1, 48_000);
+        renderer.Bind(1);
         Assert.Null(renderer.Prepare(Request(1, 48_000, PrepareMode.Content, 4), out PrepareResult result));
         Assert.True(result.Outcome == PrepareOutcome.Batch && !result.Batch.IsDsd, $"expected content batch, got {result.Outcome}");
         BatchId batchId = result.Batch.Pcm.Plan.Id;
         int reached = CountReached(ledger);
         Assert.Equal(1, reached);
 
-        Assert.Null(renderer.Commit(batchId, CommitBinding(1), Pcm(0), out CommitResult zero));
+        Assert.Null(renderer.Commit(batchId, TestSupport.PcmBinding(), Pcm(0), out CommitResult zero));
         Assert.Equal(Pcm(4), zero.Remaining);
         Assert.Null(renderer.Prepare(Request(1, 48_000, PrepareMode.Silence, 1), out result));
         Assert.True(result.Outcome == PrepareOutcome.Batch && !result.Batch.IsDsd, $"expected active batch repeat, got {result.Outcome}");
         Assert.Equal(new PcmFrames(0), result.Batch.Pcm.Accepted);
         Assert.Equal(Samples(81, 1, 82, 2, 83, 3, 84, 4), result.Batch.Pcm.Samples.ToArray());
-        Assert.Null(renderer.Commit(batchId, CommitBinding(1), Pcm(1), out _));
+        Assert.Null(renderer.Commit(batchId, TestSupport.PcmBinding(), Pcm(1), out _));
         Assert.Null(renderer.Prepare(Request(1, 48_000, PrepareMode.Content, 1), out result));
         Assert.True(result.Outcome == PrepareOutcome.Batch && !result.Batch.IsDsd, $"expected partial active batch repeat, got {result.Outcome}");
         Assert.Equal(new PcmFrames(1), result.Batch.Pcm.Accepted);
         Assert.Equal(Samples(82, 2, 83, 3, 84, 4), result.Batch.Pcm.Samples.ToArray());
-        Assert.Null(renderer.Commit(batchId, CommitBinding(1), Pcm(3), out _));
+        Assert.Null(renderer.Commit(batchId, TestSupport.PcmBinding(), Pcm(3), out _));
         Assert.Null(renderer.Service(out _));
         reached += CountReached(ledger);
         Assert.Equal(1, reached);
@@ -477,7 +479,7 @@ public sealed class RenderTests
         PoolReceiver receiver = parts.Receiver;
         Produce(ledger, producer, Descriptor(9, 1, 48_000, 20), Samples(90, 0, 91, 1, 92, 2, 93, 3));
         Rig renderer = Attach(validated, receiver, 2, 1, 1, VolumeMode.Fixed);
-        Bind(renderer, 1, 48_000);
+        renderer.Bind(1);
 
         StagedBatch? first = null;
         for (int index = 0; index < 8; index++)
@@ -499,7 +501,7 @@ public sealed class RenderTests
 
         Produce(ledger, producer, Descriptor(10, 1, 48_000, 20), Samples(100, 10, 101, 11, 102, 12, 103, 13));
 
-        Assert.Null(renderer.Commit(first.Value.Id, CommitBinding(1), Pcm(0), out _));
+        Assert.Null(renderer.Commit(first.Value.Id, TestSupport.PcmBinding(), Pcm(0), out _));
         Assert.Null(renderer.Prepare(Request(1, 48_000, PrepareMode.Silence, 1), out PrepareResult pending));
         Assert.True(pending.Outcome == PrepareOutcome.Batch && !pending.Batch.IsDsd, $"expected exact pending A batch, got {pending.Outcome}");
         Assert.Equal(Samples(90, 0, 91, 1), pending.Batch.Pcm.Samples.ToArray());
@@ -507,14 +509,14 @@ public sealed class RenderTests
         Assert.Equal(new PcmFrames(8), renderer.Snapshot().TimelineFrames);
         Assert.Equal(Pcm(2), renderer.Snapshot().StagedRemaining);
 
-        Assert.Null(renderer.Commit(first.Value.Id, CommitBinding(1), Pcm(1), out _));
+        Assert.Null(renderer.Commit(first.Value.Id, TestSupport.PcmBinding(), Pcm(1), out _));
         Assert.Equal(new PcmFrames(7), renderer.Snapshot().TimelineFrames);
         Assert.Equal(Pcm(1), renderer.Snapshot().StagedRemaining);
         Assert.Null(renderer.Prepare(Request(1, 48_000, PrepareMode.Content, 1), out pending));
         Assert.True(pending.Outcome == PrepareOutcome.Batch && !pending.Batch.IsDsd, $"expected partial A suffix, got {pending.Outcome}");
         Assert.Equal(Samples(91, 1), pending.Batch.Pcm.Samples.ToArray());
         Assert.Equal(new PcmFrames(1), pending.Batch.Pcm.Accepted);
-        Assert.Null(renderer.Commit(first.Value.Id, CommitBinding(1), Pcm(1), out _));
+        Assert.Null(renderer.Commit(first.Value.Id, TestSupport.PcmBinding(), Pcm(1), out _));
 
         StagedBatch? aRest = null;
         for (int index = 0; index < 8; index++)
@@ -532,7 +534,7 @@ public sealed class RenderTests
         }
         Assert.True(aRest is not null, "A remainder should remain before B");
         Assert.Equal(Samples(92, 2, 93, 3), aRest.Value.FirstFrames);
-        Assert.Null(renderer.Commit(aRest.Value.Id, CommitBinding(1), Pcm(2), out _));
+        Assert.Null(renderer.Commit(aRest.Value.Id, TestSupport.PcmBinding(), Pcm(2), out _));
 
         StagedBatch? b = null;
         for (int index = 0; index < 16; index++)
@@ -552,7 +554,7 @@ public sealed class RenderTests
         Assert.Equal(Samples(100, 10, 101, 11), b.Value.FirstFrames);
         Assert.Equal(ContentPosition.Pcm(new PcmFrames(0)), b.Value.ContentBase);
         Assert.Equal(4UL, b.Value.TransportBase.Count);
-        Assert.Null(renderer.Commit(b.Value.Id, CommitBinding(1), Pcm(2), out _));
+        Assert.Null(renderer.Commit(b.Value.Id, TestSupport.PcmBinding(), Pcm(2), out _));
         Assert.Equal(ContentPosition.Pcm(new PcmFrames(2)), renderer.Snapshot().Position.Content);
         Assert.Equal(6UL, renderer.Snapshot().Position.AcceptedTransport.Count);
         Assert.Null(renderer.Service(out _));
@@ -579,11 +581,11 @@ public sealed class RenderTests
             validated, new RenderLimits(new PcmFrames(1), new RecordCount(8), new DsdBits(32)),
             out RenderStorage? foreignStorage));
         Rig renderer = Attach(validated, receiver, 4, 1, 1, VolumeMode.Fixed);
-        Bind(renderer, 1, 48_000);
+        renderer.Bind(1);
         Assert.Null(renderer.Prepare(Request(1, 48_000, PrepareMode.Content, 4), out PrepareResult result));
         Assert.True(result.Outcome == PrepareOutcome.Batch && !result.Batch.IsDsd, $"expected content batch, got {result.Outcome}");
         BatchId batchId = result.Batch.Pcm.Plan.Id;
-        Assert.Null(renderer.Commit(batchId, CommitBinding(1), Pcm(1), out _));
+        Assert.Null(renderer.Commit(batchId, TestSupport.PcmBinding(), Pcm(1), out _));
         RenderSnapshot committed = renderer.Snapshot();
         Assert.Equal(ContentPosition.Pcm(new PcmFrames(1)), committed.Position.Content);
         Assert.Equal(1UL, committed.Position.AcceptedTransport.Count);
@@ -594,14 +596,16 @@ public sealed class RenderTests
         Assert.Equal(1UL, renderer.Snapshot().Position.AcceptedTransport.Count);
         Assert.Equal(Pcm(3), renderer.Snapshot().StagedRemaining);
         Assert.Equal(committed.Bound, renderer.Snapshot().Bound);
-        Assert.Equal(ControlError.FromRender(RenderError.BindingConflict), renderer.BindEndpoint(Binding(1, 44_100)));
-        Assert.Equal(CommitError.Binding, renderer.Commit(batchId, CommitBinding(2), Pcm(1), out _));
+        Assert.Equal(
+            ControlError.FromRender(RenderError.BindingConflict), renderer.BindEndpoint(TestSupport.PcmBinding(1, 44_100)));
+        Assert.Equal(CommitError.Binding, renderer.Commit(batchId, TestSupport.PcmBinding(2), Pcm(1), out _));
         Assert.Equal(committed.Position.Content, renderer.Snapshot().Position.Content);
         Assert.Equal(committed.Position.AcceptedTransport, renderer.Snapshot().Position.AcceptedTransport);
         Assert.Equal(Pcm(3), renderer.Snapshot().StagedRemaining);
-        Assert.Equal(CommitError.Arithmetic, renderer.Commit(batchId, CommitBinding(1), Pcm(ulong.MaxValue), out _));
+        Assert.Equal(
+            CommitError.Arithmetic, renderer.Commit(batchId, TestSupport.PcmBinding(), Pcm(ulong.MaxValue), out _));
         Assert.Equal(Pcm(3), renderer.Snapshot().StagedRemaining);
-        Assert.Equal(CommitError.ExcessFrames, renderer.Commit(batchId, CommitBinding(1), Pcm(4), out _));
+        Assert.Equal(CommitError.ExcessFrames, renderer.Commit(batchId, TestSupport.PcmBinding(), Pcm(4), out _));
         Assert.Equal(committed.Position.Content, renderer.Snapshot().Position.Content);
         Assert.Equal(committed.Position.AcceptedTransport, renderer.Snapshot().Position.AcceptedTransport);
 
@@ -609,21 +613,22 @@ public sealed class RenderTests
             foreignStorage, foreignParts.Receiver, new PlaybackEpoch(1), new EndpointEpoch(1), VolumeMode.Fixed,
             out Renderer? foreignAttached));
         Rig foreignRenderer = Rig.Create(foreignAttached);
-        Bind(foreignRenderer, 1, 48_000);
+        foreignRenderer.Bind(1);
         Assert.Null(foreignRenderer.Prepare(Request(1, 48_000, PrepareMode.Silence, 1), out PrepareResult foreignResult));
         Assert.True(
             foreignResult.Outcome == PrepareOutcome.Batch && !foreignResult.Batch.IsDsd,
             $"expected foreign silence batch, got {foreignResult.Outcome}");
         Assert.Equal(
-            CommitError.StaleBatch, renderer.Commit(foreignResult.Batch.Pcm.Plan.Id, CommitBinding(1), Pcm(1), out _));
+            CommitError.StaleBatch,
+            renderer.Commit(foreignResult.Batch.Pcm.Plan.Id, TestSupport.PcmBinding(), Pcm(1), out _));
         Assert.Equal(Pcm(3), renderer.Snapshot().StagedRemaining);
 
         Assert.Null(renderer.InvalidateEndpoint(new EndpointEpoch(2)));
         Assert.Null(renderer.Snapshot().Bound);
         Assert.Equal(0UL, renderer.Snapshot().Position.AcceptedTransport.Count);
         Assert.Null(renderer.Snapshot().StagedRemaining);
-        Bind(renderer, 2, 48_000);
-        Assert.Equal(CommitError.StaleBatch, renderer.Commit(batchId, CommitBinding(2), Pcm(0), out _));
+        renderer.Bind(2);
+        Assert.Equal(CommitError.StaleBatch, renderer.Commit(batchId, TestSupport.PcmBinding(2), Pcm(0), out _));
         Assert.Null(renderer.Prepare(Request(2, 48_000, PrepareMode.Content, 4), out result));
         Assert.True(result.Outcome == PrepareOutcome.Batch && !result.Batch.IsDsd, $"expected committed suffix after endpoint reset, got {result.Outcome}");
         BatchId resumedId = result.Batch.Pcm.Plan.Id;
@@ -633,7 +638,7 @@ public sealed class RenderTests
         Assert.Equal(Samples(111, 1, 112, 2, 113, 3), resumedSamples);
         Assert.Equal(ContentPosition.Pcm(new PcmFrames(1)), resumedContentBase);
         Assert.Equal(0UL, resumedTransportBase.Count);
-        Assert.Null(renderer.Commit(resumedId, CommitBinding(2), Pcm(3), out _));
+        Assert.Null(renderer.Commit(resumedId, TestSupport.PcmBinding(2), Pcm(3), out _));
         Assert.Equal(ContentPosition.Pcm(new PcmFrames(4)), renderer.Snapshot().Position.Content);
         Assert.Equal(3UL, renderer.Snapshot().Position.AcceptedTransport.Count);
         foreignRenderer.Dispose();
@@ -658,17 +663,17 @@ public sealed class RenderTests
             PoolReceiver receiver = parts.Receiver;
             Produce(ledger, producer, Descriptor(16, 1, 48_000, 20), Samples(160, 0, 161, 1, 162, 2, 163, 3));
             Rig renderer = Attach(validated, receiver, 4, 1, 1, VolumeMode.Fixed);
-            Bind(renderer, 1, 48_000);
+            renderer.Bind(1);
             Assert.Null(renderer.Prepare(Request(1, 48_000, PrepareMode.Content, 4), out PrepareResult result));
             Assert.True(result.Outcome == PrepareOutcome.Batch && !result.Batch.IsDsd, $"expected allocation-test batch, got {result.Outcome}");
             BatchId batchId = result.Batch.Pcm.Plan.Id;
             PrepareRequest silence = Request(1, 48_000, PrepareMode.Silence, 1);
-            OutputBinding commitBinding = CommitBinding(1);
+            OutputBinding commitBinding = TestSupport.PcmBinding();
             OutputFrames zeroFrames = Pcm(0);
             OutputFrames oneFrame = Pcm(1);
             OutputFrames threeFrames = Pcm(3);
             OutputFrames maxFrames = Pcm(ulong.MaxValue);
-            OutputBinding conflicting = Binding(1, 44_100);
+            OutputBinding conflicting = TestSupport.PcmBinding(1, 44_100);
             EndpointEpoch nextEndpoint = new EndpointEpoch(2);
             long[] allocations = new long[9];
 
@@ -731,7 +736,7 @@ public sealed class RenderTests
             SegmentHandle handle = Produce(ledger, producer, Descriptor(18, 1, 48_000, 20), Samples(180, 0, 181, 1));
             Assert.Null(ledger.Cancel(handle));
             renderer = Attach(validated, receiver, 2, 1, 1, VolumeMode.Fixed);
-            Bind(renderer, 1, 48_000);
+            renderer.Bind(1);
             PlaybackEpoch nextPlayback = new PlaybackEpoch(2);
             allocations = new long[2];
 
@@ -749,6 +754,41 @@ public sealed class RenderTests
                 Assert.Equal(new long[2], allocations);
             renderer.Dispose();
             Assert.True(parts.Recover().Complete);
+        }
+    }
+
+    /// <summary>
+    /// The silence before the content of the next playback epoch is no gap, even when the last one ended starved
+    /// </summary>
+    [Fact]
+    public void ThePlaybackEpochAfterAStarvedOneBeginsWithoutAGap()
+    {
+        ValidatedPoolLayout validated = Layout();
+        PoolParts parts = new PoolStorage(validated).Split();
+        Rig renderer = Attach(validated, parts.Receiver, 1, 1, 1, VolumeMode.Fixed, out RenderStorage storage);
+
+        renderer.Bind(1);
+        Produce(parts.Ledger, parts.Producer, Descriptor(1, 1, 48_000, 20), Samples(7, 70), false);
+        Play(PrepareMode.Content);
+        Assert.Null(renderer.Prepare(Request(1, 48_000, PrepareMode.Content, 1), out PrepareResult starved));
+        Assert.Equal(PrepareOutcome.AwaitingInput, starved.Outcome);
+        Play(PrepareMode.Silence);
+
+        Assert.Null(renderer.InvalidatePlayback(new PlaybackEpoch(2)));
+        Assert.Null(parts.Producer.Finish(ProductionOutcome.Complete));
+        Produce(parts.Ledger, parts.Producer, Descriptor(2, 2, 48_000, 20), Samples(8, 80));
+        Assert.Null(renderer.SubmitExecution(new ExecutionCommand(new PlaybackEpoch(2), new CommandSeq(10), ExecutionAction.Resume)));
+        Play(PrepareMode.Content);
+        Assert.Equal(0UL, storage.Underruns.Count);
+        renderer.Dispose();
+        Assert.True(parts.Recover().Complete);
+
+        void Play(PrepareMode mode)
+        {
+            Assert.Null(renderer.Service(out _));
+            Assert.Null(renderer.Prepare(Request(1, 48_000, mode, 1), out PrepareResult result));
+            Assert.Equal(PrepareOutcome.Batch, result.Outcome);
+            Assert.Null(renderer.Commit(result.Batch.Pcm.Plan.Id, TestSupport.PcmBinding(), Pcm(1), out _));
         }
     }
 
@@ -780,10 +820,12 @@ public sealed class RenderTests
     }
 
     /// <summary>
-    /// Admits <paramref name="descriptor"/> and produces <paramref name="frames"/> as one complete block
+    /// Admits <paramref name="descriptor"/> and produces <paramref name="frames"/> as one block, which ends the segment
+    /// when <paramref name="finish"/>
     /// </summary>
     private static SegmentHandle Produce(
-        AdmissionLedger ledger, PoolProducer producer, SegmentDescriptor descriptor, CanonicalPcmFrame[] frames)
+        AdmissionLedger ledger, PoolProducer producer, SegmentDescriptor descriptor, CanonicalPcmFrame[] frames,
+        bool finish = true)
     {
         Assert.Null(ledger.TryAdmit(descriptor, out AdmissionTicket? ticket));
         SegmentHandle handle = ticket.Handle;
@@ -794,35 +836,16 @@ public sealed class RenderTests
         Assert.True(pcm.TryWriteFrames(new PcmFrames(0), frames));
         Assert.Null(pcm.Publish(new PcmFrames((ulong)frames.Length)));
         pcm.Dispose();
-        Assert.Null(producer.Finish(ProductionOutcome.Complete));
+        if (finish)
+            Assert.Null(producer.Finish(ProductionOutcome.Complete));
         return handle;
     }
-
-    /// <summary>
-    /// A PCM binding of <paramref name="endpoint"/> at <paramref name="rate"/>
-    /// </summary>
-    private static OutputBinding Binding(ulong endpoint, uint rate)
-    {
-        Assert.Null(SampleRate.Create(rate, out SampleRate sampleRate));
-        return OutputBinding.Pcm(new PcmBinding(new EndpointEpoch(endpoint), sampleRate));
-    }
-
-    /// <summary>
-    /// Binds the rig to <paramref name="endpoint"/> at <paramref name="rate"/>
-    /// </summary>
-    private static void Bind(Rig renderer, ulong endpoint, uint rate) =>
-        Assert.Null(renderer.BindEndpoint(Binding(endpoint, rate)));
-
-    /// <summary>
-    /// The 48 kHz binding of <paramref name="endpoint"/> commits use
-    /// </summary>
-    private static OutputBinding CommitBinding(ulong endpoint) => Binding(endpoint, 48_000);
 
     /// <summary>
     /// A PCM prepare request of <paramref name="frames"/> frames
     /// </summary>
     private static PrepareRequest Request(ulong endpoint, uint rate, PrepareMode mode, ulong frames) =>
-        new PrepareRequest(Binding(endpoint, rate), mode, OutputFrames.Pcm(new PcmFrames(frames)));
+        new PrepareRequest(TestSupport.PcmBinding(endpoint, rate), mode, OutputFrames.Pcm(new PcmFrames(frames)));
 
     /// <summary>
     /// <paramref name="frames"/> PCM output frames
@@ -846,13 +869,21 @@ public sealed class RenderTests
     /// </summary>
     private static Rig Attach(
         ValidatedPoolLayout validated, PoolReceiver receiver, ulong stagingFrames, ulong playback, ulong endpoint,
-        VolumeMode mode)
+        VolumeMode mode) =>
+        Attach(validated, receiver, stagingFrames, playback, endpoint, mode, out _);
+
+    /// <summary>
+    /// As the other <c>Attach</c>, with the storage of the renderer
+    /// </summary>
+    private static Rig Attach(
+        ValidatedPoolLayout validated, PoolReceiver receiver, ulong stagingFrames, ulong playback, ulong endpoint,
+        VolumeMode mode, out RenderStorage storage)
     {
         Assert.Null(RenderStorage.Create(
             validated, new RenderLimits(new PcmFrames(stagingFrames), new RecordCount(8), new DsdBits(32)),
-            out RenderStorage? renderStorage));
+            out storage));
         Assert.Null(Renderer.AttachHeld(
-            renderStorage, receiver, new PlaybackEpoch(playback), new EndpointEpoch(endpoint), mode, out Renderer? renderer));
+            storage, receiver, new PlaybackEpoch(playback), new EndpointEpoch(endpoint), mode, out Renderer? renderer));
         return Rig.Create(renderer);
     }
 

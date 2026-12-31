@@ -43,7 +43,7 @@ public sealed class OutputCoordinatorTests
             ulong now = Open(harness, Millisecond);
 
             Assert.Equal(1, harness.Device.Opens);
-            Assert.Equal(Binding(), harness.Coordinator.Opened!.Binding);
+            Assert.Equal(TestSupport.PcmBinding(2), harness.Coordinator.Opened!.Binding);
             Assert.False(harness.Coordinator.OutputLost);
             Assert.False(harness.Coordinator.OutputWasLost);
             Assert.Null(harness.Coordinator.TakeNativeFailure());
@@ -75,7 +75,7 @@ public sealed class OutputCoordinatorTests
             now = TurnUntil(harness, now, () => harness.Coordinator.Opened is not null && !harness.Coordinator.OutputLost);
             Assert.Equal(2, harness.Device.Opens);
             Assert.NotSame(first, harness.Device.Last);
-            Assert.Equal(Binding(), harness.Coordinator.Opened!.Binding);
+            Assert.Equal(TestSupport.PcmBinding(2), harness.Coordinator.Opened!.Binding);
             Assert.True(harness.Coordinator.OutputWasLost);
             Shutdown(harness, now);
         });
@@ -139,7 +139,7 @@ public sealed class OutputCoordinatorTests
             now = TurnUntil(harness, refusedAt + ReopenInterval, () => harness.Coordinator.Opened is not null);
             Assert.Equal(2, harness.Device.Opens);
             Assert.False(harness.Coordinator.OutputLost);
-            Assert.Equal(Binding(), harness.Coordinator.Opened!.Binding);
+            Assert.Equal(TestSupport.PcmBinding(2), harness.Coordinator.Opened!.Binding);
             Shutdown(harness, now);
         });
     }
@@ -147,16 +147,6 @@ public sealed class OutputCoordinatorTests
     #endregion
 
     #region Private methods
-
-    /// <summary>
-    /// The PCM binding at 48 kHz of endpoint 2, the endpoint of the first power open
-    /// </summary>
-    /// <returns>The binding</returns>
-    private static OutputBinding Binding()
-    {
-        Assert.Null(SampleRate.Create(48_000, out SampleRate rate));
-        return OutputBinding.Pcm(new PcmBinding(new EndpointEpoch(2), rate));
-    }
 
     /// <summary>
     /// Runs <paramref name="test"/> on an engine powered off, a coordinator and a native owner over a fake device,

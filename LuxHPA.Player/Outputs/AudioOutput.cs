@@ -171,6 +171,13 @@ internal ref struct RingTurn : IDisposable
 internal interface IOutputDevice
 {
     /// <summary>
+    /// What the device takes, read without keeping it open
+    /// </summary>
+    /// <param name="query">What the device takes, null on a failure</param>
+    /// <returns>The failure, null when the device was read</returns>
+    OutputFailure? Query(out DeviceQuery? query);
+
+    /// <summary>
     /// Opens the device as <paramref name="request"/> asks
     /// </summary>
     OutputFailure? Open(OutputRequest request, out IAudioOutput? output);
@@ -205,11 +212,7 @@ internal sealed class NativeDevice : IOutputDevice
 
     #region Public methods
 
-    /// <summary>
-    /// What the device takes, read without keeping it open
-    /// </summary>
-    /// <param name="query">What the device takes, null on a failure</param>
-    /// <returns>The failure, null when the device was read</returns>
+    /// <inheritdoc/>
     public OutputFailure? Query(out DeviceQuery? query)
     {
         query = null;

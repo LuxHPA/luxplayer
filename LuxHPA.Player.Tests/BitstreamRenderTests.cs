@@ -406,7 +406,7 @@ public sealed class BitstreamRenderTests
 
         Assert.Null(SampleRate.Create(44_100, out SampleRate pcmRate));
         Assert.Null(ValidBits.Create(20, out ValidBits pcmBits));
-        OutputBinding pcm = OutputBinding.Pcm(new PcmBinding(new EndpointEpoch(4), pcmRate));
+        OutputBinding pcm = TestSupport.PcmBinding(4, 44_100);
         SegmentDescriptor pcmDescriptor = new SegmentDescriptor(
             new SegmentId(32), new PlaybackEpoch(1), new CanonicalPcmFormat(pcmRate, pcmBits));
 

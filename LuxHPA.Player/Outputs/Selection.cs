@@ -542,15 +542,16 @@ internal static class Endpoints
     /// One read of the device of <paramref name="config"/>, which keeps nothing open, as <see cref="Adopt"/> takes it.
     /// Stdout has no device.
     /// </summary>
+    /// <param name="devices">The devices of the player</param>
     /// <param name="config">The configuration</param>
     /// <param name="query">What the device takes, null on an error</param>
     /// <returns>The error, null when the device was read</returns>
-    public static EndpointError? QueryDevice(AppConfig config, out DeviceQuery? query)
+    public static EndpointError? QueryDevice(IOutputDevices devices, AppConfig config, out DeviceQuery? query)
     {
         query = null;
         if (config.Output == OutputTarget.Stdout)
             return EndpointError.Of(EndpointErrorKind.InvalidInput);
-        if (new NativeDevice(OutputConfig(config)).Query(out DeviceQuery? read) is { } failure)
+        if (devices.Device(OutputConfig(config)).Query(out DeviceQuery? read) is { } failure)
             return EndpointError.FromNative(failure);
         query = Adopt(config, read!);
         return null;
@@ -572,17 +573,18 @@ internal static class Endpoints
     /// read, which leaves the rate and the format of the device as they are, tells the id of the default; a default
     /// that takes no shared stream counts as moved
     /// </summary>
+    /// <param name="devices">The devices of the player</param>
     /// <param name="config">The configuration</param>
     /// <param name="id">The id the last read of the default found</param>
     /// <returns>Whether the default is to be read again</returns>
-    public static bool DefaultMoved(AppConfig config, string? id)
+    public static bool DefaultMoved(IOutputDevices devices, AppConfig config, string? id)
     {
         OutputConfig device;
 
         if (!FollowsDefault(config))
             return false;
         device = OutputConfig(config) with { Access = Access.Shared, PcmFormat = null, DsdFormat = null };
-        return new NativeDevice(device).Query(out DeviceQuery? found) is not null || found!.Id != id;
+        return devices.Device(device).Query(out DeviceQuery? found) is not null || found!.Id != id;
     }
 
     /// <summary>
@@ -685,6 +687,7 @@ internal static class Endpoints
     /// nothing is opened until the owner runs and receives a command. <paramref name="reactor"/>
     /// wakes the control loop. Run the returned function on the output thread.
     /// </summary>
+    /// <param name="devices">The devices of the player</param>
     /// <param name="config">The configuration</param>
     /// <param name="clock">The clock of the owner turns</param>
     /// <param name="reactor">Wakes the control loop</param>
@@ -692,7 +695,8 @@ internal static class Endpoints
     /// <param name="run">The body of the output thread, null on an error</param>
     /// <returns>The error, null when the owner is created</returns>
     public static EndpointError? Create(
-        AppConfig config, IClockPort clock, Action reactor, out EndpointPorts ports, out Func<EndpointError?> run)
+        IOutputDevices devices, AppConfig config, IClockPort clock, Action reactor, out EndpointPorts ports,
+        out Func<EndpointError?> run)
     {
         run = null!;
         if (config.Output == OutputTarget.Stdout)
@@ -722,7 +726,7 @@ internal static class Endpoints
         NativeRequests requests = new NativeRequests(
             (uint)(device.PcmFormat ?? 0), device.DsdFormat ?? DsdFormat.DopS32LeftLe, config.Access, config.Volume,
             config.Output);
-        NativeOwner owner = new NativeOwner(new NativeDevice(device), requests, NativeLimits.Default, reactor, out ports);
+        NativeOwner owner = new NativeOwner(devices.Device(device), requests, NativeLimits.Default, reactor, out ports);
         run = () => owner.Run(clock);
         return null;
     }

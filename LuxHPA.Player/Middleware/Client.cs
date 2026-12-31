@@ -182,6 +182,9 @@ internal sealed class Client
     /// <summary>The output configuration of the server the player plays with, null until it has one</summary>
     private OutputConfig? _applied;
 
+    /// <summary>The id the last read of the device found, which outlasts a missing device</summary>
+    private string? _deviceId;
+
     /// <summary>The configuration whose device is missing or did not read, which the player looks for</summary>
     private Kept? _kept;
 
@@ -204,15 +207,20 @@ internal sealed class Client
     /// <param name="config">The configuration of the player</param>
     /// <param name="clock">The clock of the player</param>
     /// <param name="journal">The log lines on their way to the server</param>
+    /// <param name="outputs">The devices of the player</param>
     /// <param name="declared">What the player declares, null while the server has not configured it</param>
     /// <param name="applied">The output configuration of the server, null for a player that configures its own
     /// output or has none yet</param>
     /// <param name="devices">The service of the devices of a player the server configures, null otherwise</param>
-    private Client(AppConfig config, IClockPort clock, Journal journal, Declared? declared, OutputConfig? applied, DeviceService? devices)
+    private Client(
+        AppConfig config, IClockPort clock, Journal journal, IOutputDevices outputs, Declared? declared,
+        OutputConfig? applied, DeviceService? devices)
     {
         this.Config = config;
         this.Clock = clock;
         this.Journal = journal;
+        this.Outputs = outputs;
+        this._deviceId = declared?.Query?.Id;
         this.Declared = declared;
         this._applied = applied;
         this._devices = devices;
@@ -262,8 +270,8 @@ internal sealed class Client
     /// <param name="config">The configuration of the player</param>
     /// <param name="sink">Receives the log, or null for stderr</param>
     /// <param name="source">Who configures the output: the player, from <paramref name="config"/>, or the server</param>
-    /// <param name="reader">The devices the server configures the output from</param>
-    public static void Run(AppConfig config, Action<LogRecord>? sink, ConfigSource source, IDeviceReader reader)
+    /// <param name="outputs">The devices of the player</param>
+    public static void Run(AppConfig config, Action<LogRecord>? sink, ConfigSource source, IOutputDevices outputs)
     {
         Services services;
         IOException? written = null;
@@ -300,8 +308,10 @@ internal sealed class Client
         journal = new Journal(services, clock, config.LogLevelChanged);
         try
         {
-            using DeviceService? devices = source == ConfigSource.Server ? new DeviceService(reader) : null;
-            Client client = devices is null ? Start(config, clock, journal) : new Client(config, clock, journal, null, null, devices);
+            using DeviceService? devices = source == ConfigSource.Server ? new DeviceService(outputs) : null;
+            Client client = devices is null
+                ? Start(config, clock, journal, outputs)
+                : new Client(config, clock, journal, outputs, null, null, devices);
 
             if (client.Declared is { } declared)
                 LogDevice(declared.Info.Device!);
@@ -314,7 +324,7 @@ internal sealed class Client
                 while (client.Serve(ref address) is { } next)
                 {
                     Log.Write(LogComponent.Middleware, LogLevel.Info, $"output changed by the server: connecting again");
-                    client = new Client(next.Config!, clock, journal, next.Declared, next.Output, devices);
+                    client = new Client(next.Config!, clock, journal, outputs, next.Declared, next.Output, devices);
                     LogDevice(next.Declared!.Info.Device!);
                 }
             }
@@ -392,32 +402,31 @@ internal sealed class Client
     }
 
     /// <summary>
-    /// The latest level the ALSA mixer control took outside the player, once; with hardware volume on ALSA only
+    /// Takes the latest level the ALSA mixer control took outside the player, once, and tells the server of it while
+    /// the volume of the player returns to the music server; with hardware volume on ALSA only
     /// </summary>
+    /// <param name="link">The connection to the server</param>
     /// <returns>The level, null when there is none to take</returns>
-    public FollowedVolume? FollowedVolume()
+    public FollowedVolume? FollowDevice(Link link)
     {
         if (!this.FollowsDevice || NativeEvents.TakeFollowedVolume() is not { } followed)
             return null;
         this._deviceRange = new DeviceRange(followed.MinimumCentiDb, followed.MaximumCentiDb);
+        if (link.VolumeReturns)
+            SendDeviceVolume(link, followed);
         return followed;
     }
 
     /// <summary>
-    /// Once per session, when the volume returns to the music server, tells the server the level the ALSA mixer control
-    /// holds, once its card has been opened, and takes it as the volume of the player
+    /// Outside an epoch that plays, tells the server the level the ALSA mixer control holds, as
+    /// <see cref="ReportDeviceVolume"/>, and takes a level it took outside the player as the volume of the player
     /// </summary>
     /// <param name="link">The connection to the server</param>
-    /// <param name="returns">Whether the volume of the player returns to the music server</param>
-    public void ReportDeviceVolume(Link link, bool returns)
+    public void AdoptDeviceVolume(Link link)
     {
-        if (this.Declared is not { } declared || declared.VolumeReported || !returns || !this.FollowsDevice
-            || NativeOutput.DeviceVolume() is not { } level)
-            return;
-        this._deviceRange = new DeviceRange(level.MinimumCentiDb, level.MaximumCentiDb);
-        SendDeviceVolume(link, level);
-        this.Gains.Set(level.LeftGain, level.RightGain);
-        declared.VolumeReported = true;
+        this.ReportDeviceVolume(link);
+        if (this.FollowDevice(link) is { } followed)
+            this.Gains.Set(followed.LeftGain, followed.RightGain);
     }
 
     /// <summary>
@@ -677,16 +686,21 @@ internal sealed class Client
                     Log.Write(LogComponent.Middleware, LogLevel.Debug, $"{reply.Message}");
                     link.Send(reply.Message);
                     break;
-                case OutputCheck { RequestId: { } requestId } check when check.Session == link.Session:
+                case OutputCheck { RequestId: { } requestId } given when given.Session == link.Session:
+                    // The player took an output while this device was looked for: it stays as it is
+                    OutputCheck check = given.Result == ConfigResult.DeviceAbsent && this.Declared is not null
+                        ? given with { Result = ConfigResult.Rejected, Config = null }
+                        : given;
                     link.Send(new ControlMessage.OutputConfigApplied
                     {
-                        Session = link.Session, RequestId = requestId, Result = check.Result, Code = check.Code,
-                        Message = check.Message,
+                        Session = link.Session, RequestId = requestId, Result = check.Result,
+                        Code = check.Result == ConfigResult.Rejected ? check.Code : null,
+                        Message = check.Result == ConfigResult.Rejected ? check.Message : null,
                     });
                     if (check.Result == ConfigResult.Rejected)
                     {
                         Log.Write(LogComponent.Middleware, LogLevel.Warn, $"output configuration refused ({check.Code}): {check.Message}");
-                        if (check.Config is { } unread)
+                        if (!this.OutputInUse && check.Config is { } unread)
                             this.Keep(new Kept(unread, check.Output), "does not open");
                     }
                     else if (check.Result == ConfigResult.DeviceAbsent)
@@ -723,6 +737,24 @@ internal sealed class Client
         if (this._applied is not { } applied || applied.Device.Backend.Kind == OutputBackendKind.Stdout)
             return false;
         return applied.Device.Id is null ? failure is not null : !this._devices!.Listed(applied.Device);
+    }
+
+    /// <summary>
+    /// Keeps what a read of the device found. A default of the system that is another device than the last read found
+    /// starts at volume 0, which stays until the server sends a volume; a fixed volume and the volume of an embedding
+    /// application stay as they are
+    /// </summary>
+    /// <param name="query">What the read found, null for stdout, which has no device</param>
+    /// <returns>Whether the volume went to 0</returns>
+    public bool KeepRead(DeviceQuery? query)
+    {
+        bool silenced = this.StartsDefaultSilent && query?.Id != this._deviceId;
+
+        this.Declared!.Query = query;
+        this._deviceId = query?.Id;
+        if (silenced)
+            this.Gains.Set(0, 0);
+        return silenced;
     }
 
     /// <summary>
@@ -887,16 +919,33 @@ internal sealed class Client
     #region Private methods
 
     /// <summary>
+    /// Once per session, when the volume returns to the music server, tells the server the level the ALSA mixer control
+    /// holds, once its card has been opened, and takes it as the volume of the player
+    /// </summary>
+    /// <param name="link">The connection to the server</param>
+    private void ReportDeviceVolume(Link link)
+    {
+        if (this.Declared is not { } declared || declared.VolumeReported || !link.VolumeReturns || !this.FollowsDevice
+            || NativeOutput.DeviceVolume() is not { } level)
+            return;
+        this._deviceRange = new DeviceRange(level.MinimumCentiDb, level.MaximumCentiDb);
+        SendDeviceVolume(link, level);
+        this.Gains.Set(level.LeftGain, level.RightGain);
+        declared.VolumeReported = true;
+    }
+
+    /// <summary>
     /// Reads the device once and checks the output on it: the client of a player whose output takes what it declares
     /// </summary>
     /// <param name="config">The configuration of the player</param>
     /// <param name="clock">The clock of the player</param>
     /// <param name="journal">The log lines on their way to the server</param>
+    /// <param name="outputs">The devices of the player</param>
     /// <returns>The client</returns>
-    private static Client Start(AppConfig config, MonotonicClock clock, Journal journal)
+    private static Client Start(AppConfig config, MonotonicClock clock, Journal journal, IOutputDevices outputs)
     {
         // One read of the device gives its information and what the output takes
-        EndpointError? failure = Endpoints.QueryDevice(config, out DeviceQuery? query);
+        EndpointError? failure = Endpoints.QueryDevice(outputs, config, out DeviceQuery? query);
         PlayerInfo info = Info.PlayerInfo(config, failure, query);
         // What the output accepts, as the device read found it, and its selection
         Capabilities capabilities = null!;
@@ -904,7 +953,8 @@ internal sealed class Client
         OutputWorker worker;
         string? preflightError = null;
 
-        if (Endpoints.Create(config, clock, Wakeup.Output, out EndpointPorts ports, out Func<EndpointError?> run) is { } createError)
+        if (Endpoints.Create(outputs, config, clock, Wakeup.Output, out EndpointPorts ports, out Func<EndpointError?> run)
+            is { } createError)
             throw new PlayerException(createError.ToString());
         worker = OutputWorker.Start(run);
         try
@@ -928,7 +978,8 @@ internal sealed class Client
             throw new PlayerException("output preflight panicked");
         if (worker.Error is { } ownerError)
             throw new PlayerException($"output preflight: {ownerError}");
-        return new Client(config, clock, journal, new Declared(capabilities, info, selection) { Query = query }, null, null);
+        return new Client(
+            config, clock, journal, outputs, new Declared(capabilities, info, selection) { Query = query }, null, null);
     }
 
     /// <summary>
@@ -1070,35 +1121,14 @@ internal sealed class Client
         // The credit window of an epoch, the pool or the Opus queue with one block more, for the largest output budget:
         // the lanes outlive an output the server changes, and the pipes take memory only for what arrives
         ulong window = Math.Max(AppConfig.MaxOutputBytes, OpusStream.QUEUE_BYTES) + RawStream.BlockBytes;
-        Connection? control = null;
-        Connection? audio = null;
-        ControlMessage.Welcome welcome;
+        Lanes lanes;
         SessionId session;
         ControlMessage.Prepare? next = null;
 
         Log.Write(LogComponent.Middleware, LogLevel.Debug, $"connecting to {address}");
-        try
-        {
-            ControlMessage attached;
-
-            control = Connection.Connect(address, "control", window, this.Config.Cookie, this.Config.CertificateCheck);
-            control.Send(this.Hello(null));
-            welcome = Welcomed(WaitControl(control, HandshakeTimeout));
-            session = welcome.Session;
-            audio = Connection.Connect(new Uri(address, PlayerPaths.Audio), "audio", window, this.Config.Cookie, this.Config.CertificateCheck);
-            audio.Send(new ControlMessage.AttachAudio { Session = session, AudioToken = welcome.AudioToken });
-            attached = WaitControl(audio, HandshakeTimeout);
-            if (attached is not ControlMessage.AudioAttached confirmed || confirmed.Session != session)
-                throw ClientException.Network($"expected AudioAttached, received {attached}");
-            WaitSessionReady(control, session);
-        }
-        catch
-        {
-            audio?.Dispose();
-            control?.Dispose();
-            throw;
-        }
-        using Link link = new Link(this, address, window, welcome, control, audio);
+        lanes = Lanes.Open(this, address, window, null, null, CancellationToken.None)!;
+        session = lanes.Welcome.Session;
+        using Link link = new Link(this, address, window, lanes);
 
         this._backoff = s_reconnectFirst;
         // A reconnection asked for before the session was ready is served by this one
@@ -1159,28 +1189,6 @@ internal sealed class Client
     }
 
     /// <summary>
-    /// The <c>Welcome</c> the server answered <c>Hello</c> with, which must speak the protocol version of the player
-    /// </summary>
-    /// <param name="greeting">The answer of the server</param>
-    /// <returns>The <c>Welcome</c></returns>
-    public static ControlMessage.Welcome Welcomed(ControlMessage greeting)
-    {
-        if (greeting is ControlMessage.Welcome accepted)
-        {
-            if (accepted.ProtocolVersion != ProtocolVersion.Current)
-            {
-                throw new ClientException(ClientErrorKind.Rejected,
-                    $"middleware protocol version {accepted.ProtocolVersion}, player protocol version {ProtocolVersion.Current}: " +
-                    $"update the {(accepted.ProtocolVersion > ProtocolVersion.Current ? "player" : "server")}");
-            }
-            return accepted;
-        }
-        if (greeting is ControlMessage.Reject rejected)
-            throw new ClientException(ClientErrorKind.Rejected, $"middleware rejected player ({rejected.Code}): {rejected.Message}") { Rejection = rejected.Code };
-        throw ClientException.Network($"expected Welcome, received {greeting}");
-    }
-
-    /// <summary>
     /// Asks the client to give its lanes up and resume the session on new ones at once, as after a change of network;
     /// without a session, to connect at once
     /// </summary>
@@ -1234,6 +1242,7 @@ internal sealed class Client
         this.Declared = check.Declared!;
         this._applied = check.Output;
         this._kept = null;
+        this.KeepRead(this.Declared.Query);
         LogDevice(this.Declared.Info.Device!);
         Declare(link, this.Declared);
     }
@@ -1266,34 +1275,6 @@ internal sealed class Client
         if (open.Id is null || device.Id is null ? open.Id != device.Id : !Actions.SameId(open.Id, device.Id))
             return null;
         return this.Declared?.Query;
-    }
-
-    /// <summary>
-    /// Waits for the <c>SessionReady</c> of <paramref name="session"/>, answering the heartbeats meanwhile
-    /// </summary>
-    /// <param name="control">The control lane</param>
-    /// <param name="session">The session</param>
-    private static void WaitSessionReady(Connection control, SessionId session)
-    {
-        long readyDeadline = After(HandshakeTimeout);
-
-        while (true)
-        {
-            TimeSpan remaining = TimeSpan.FromSeconds((double)(readyDeadline - Stopwatch.GetTimestamp()) / Stopwatch.Frequency);
-            ControlMessage message;
-
-            if (remaining <= TimeSpan.Zero)
-                throw ClientException.Network("SessionReady timeout");
-            message = WaitControl(control, remaining);
-            if (message is ControlMessage.SessionReady ready && ready.Session == session)
-                return;
-            if (message is ControlMessage.Heartbeat heartbeat && heartbeat.Session == session)
-            {
-                control.Send(new ControlMessage.Heartbeat { Session = session, Nonce = heartbeat.Nonce });
-                continue;
-            }
-            throw ClientException.Network($"expected SessionReady, received {message}");
-        }
     }
 
     /// <summary>
@@ -1409,31 +1390,6 @@ internal sealed class Client
     }
 
     /// <summary>
-    /// The next control message of the handshake
-    /// </summary>
-    /// <param name="connection">The lane the message arrives on</param>
-    /// <param name="timeout">How long the message may take</param>
-    /// <returns>The message</returns>
-    private static ControlMessage WaitControl(Connection connection, TimeSpan timeout)
-    {
-        long deadline = After(timeout);
-
-        while (true)
-        {
-            if (Shutdown.Stopping)
-                throw ClientException.Shutdown();
-            if (connection.Next(true) is { } frame)
-            {
-                if (frame.Kind != FrameKind.Control)
-                    throw ClientException.Network("audio before handshake");
-                return frame.Control!;
-            }
-            if (Passed(deadline))
-                throw ClientException.Network("handshake timeout");
-        }
-    }
-
-    /// <summary>
     /// A duration of <paramref name="seconds"/>, unknown when out of range
     /// </summary>
     /// <param name="seconds">The duration in seconds</param>
@@ -1458,6 +1414,24 @@ internal sealed class Client
     /// The clock of the player
     /// </summary>
     public IClockPort Clock { get; }
+
+    /// <summary>
+    /// The devices of the player
+    /// </summary>
+    public IOutputDevices Outputs { get; }
+
+    /// <summary>
+    /// Whether another default of the system starts at volume 0: the volume is neither fixed nor of an embedding
+    /// application
+    /// </summary>
+    public bool StartsDefaultSilent
+    {
+        get
+        {
+            return Endpoints.FollowsDefault(this.Config) && this.Config.Volume != VolumeMode.Fixed
+                   && this.Config.EmbedderVolume is null;
+        }
+    }
 
     /// <summary>
     /// The log lines on their way to the server

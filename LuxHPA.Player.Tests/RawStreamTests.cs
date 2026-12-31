@@ -51,8 +51,7 @@ public sealed class RawStreamTests
         Assert.Equal(wire.Length, copied);
         Assert.Null(stream.TryFlush(parts.Producer));
 
-        Assert.Null(SampleRate.Create(48_000, out SampleRate rate));
-        OutputBinding binding = OutputBinding.Pcm(new PcmBinding(new EndpointEpoch(1), rate));
+        OutputBinding binding = TestSupport.PcmBinding();
         Assert.Null(rig.BindEndpoint(binding));
         Assert.Null(rig.Prepare(new PrepareRequest(binding, PrepareMode.Content, binding.Frames(2)), out PrepareResult result));
         Assert.Equal(PrepareOutcome.Batch, result.Outcome);
@@ -96,8 +95,7 @@ public sealed class RawStreamTests
         Assert.Null(stream.TryFlush(parts.Producer));
         Assert.Equal(0ul, stream.PassedUnits);
 
-        Assert.Null(SampleRate.Create(48_000, out SampleRate rate));
-        OutputBinding binding = OutputBinding.Pcm(new PcmBinding(new EndpointEpoch(1), rate));
+        OutputBinding binding = TestSupport.PcmBinding();
         Assert.Null(rig.BindEndpoint(binding));
         Assert.Null(rig.Prepare(new PrepareRequest(binding, PrepareMode.Content, binding.Frames(2)), out PrepareResult result));
         Assert.Equal(PrepareOutcome.Batch, result.Outcome);
@@ -449,8 +447,7 @@ public sealed class RawStreamTests
             Assert.Null(EngineController.WithOutput(parts.Ledger, new PlaybackEpoch(1), new CommandSeq(0), rig.Owner, out EngineController? controller));
             Assert.Null(OpusStream.Prepare(
                 controller, parts.Producer, new AudioFormat.Opus { SampleRateHz = 48_000, Channels = 2 }, preSkip, decoder, out stream));
-            Assert.Null(SampleRate.Create(48_000, out SampleRate rate));
-            OutputBinding binding = OutputBinding.Pcm(new PcmBinding(new EndpointEpoch(1), rate));
+            OutputBinding binding = TestSupport.PcmBinding();
             Assert.Null(rig.BindEndpoint(binding));
             return new OpusRig(rig, parts.Producer, binding);
         }

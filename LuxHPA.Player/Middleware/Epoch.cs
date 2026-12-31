@@ -26,7 +26,7 @@ internal sealed class Epoch
 {
     #region Constants
 
-    /// <summary>The most controls queued behind an action or volume change</summary>
+    /// <summary>The most controls queued behind an action or volume change, the volume beside them</summary>
     private const int MaxDeferred = 64;
 
     #endregion
@@ -633,7 +633,7 @@ internal sealed class Epoch
         }
         if (this._volume is { } pendingVolume)
             this.ProgressVolume(pendingVolume);
-        // A lost output that reopened on another device plays once it has the volume of that device
+        // A lost output that reopened plays once its device has the volume
         if (this._action is null && this._volume is null && this._output.Coordinator.VolumeDue
             && !this._output.Model.Controller.PowerBusy)
             this._output.ApplyVolume(ClientException.Playback);
@@ -723,18 +723,12 @@ internal sealed class Epoch
     }
 
     /// <summary>
-    /// Drops the volumes still queued when the output moves to another device, which starts at volume 0: the server
-    /// sent them for the last one. The one already in the engine ends as volume 0, which is written behind it
+    /// Drops the volume still queued when the output moves to another device, which starts at volume 0: the server
+    /// sent it for the last one. The one already in the engine ends as volume 0, which is written behind it
     /// </summary>
     private void DropVolumes()
     {
-        for (int queued = this._deferred.Count; queued > 0; queued--)
-        {
-            DeferredControl control = this._deferred.Dequeue();
-
-            if (control.Message is not ControlMessage.Volume)
-                this._deferred.Enqueue(control);
-        }
+        this.ReplaceVolume(null);
         if (this._volume is { } pending)
             this._volume = pending with { Left = 0, Right = 0 };
     }
@@ -761,12 +755,8 @@ internal sealed class Epoch
         gains = this._client.Config.EmbedderVolume?.Take();
         // A level of the hardware control is taken when it applies at once, so that a newer change replaces one that
         // waits
-        if (gains is null && this._action is null && this._volume is null && this._client.FollowedVolume() is { } followed)
-        {
-            if (this._link.VolumeReturns)
-                Client.SendDeviceVolume(this._link, followed);
+        if (gains is null && this._action is null && this._volume is null && this._client.FollowDevice(this._link) is { } followed)
             gains = new StereoGain(followed.LeftGain, followed.RightGain);
-        }
         if (gains is { } gain)
         {
             // A level of the player, which no level of the music server holds fixed and the player applies by its
@@ -918,15 +908,20 @@ internal sealed class Epoch
     }
 
     /// <summary>
-    /// Queues a control behind the action or volume still being applied; a full queue rejects a finite control and
-    /// reports any other as dropped
+    /// Queues a control behind the action or volume still being applied. The queue holds one volume, the latest, in the
+    /// place of the first, beside the other controls: a full queue rejects a finite control and reports any other as
+    /// dropped
     /// </summary>
     /// <param name="message">The control</param>
     /// <param name="incomingFinite">The finite command ID of the control, null for the other controls</param>
     /// <param name="finiteIdReserved">Whether its finite command ID was already checked and recorded</param>
     private void Defer(ControlMessage message, WireU64? incomingFinite, bool finiteIdReserved)
     {
-        if (this._deferred.Count < MaxDeferred)
+        bool volume = message is ControlMessage.Volume;
+
+        if (volume && this.ReplaceVolume(message))
+            return;
+        if (volume || this._deferred.Count < MaxDeferred)
         {
             this._deferred.Enqueue(new DeferredControl(message, incomingFinite is not null || finiteIdReserved));
             return;
@@ -942,6 +937,31 @@ internal sealed class Epoch
             Session = this._session, Epoch = this._epoch, Code = ErrorCode.BufferOverflow,
             Message = $"{message} dropped: the control queue is full", Fatal = false,
         });
+    }
+
+    /// <summary>
+    /// Puts <paramref name="latest"/> in the place of the volume queued, or drops that volume without one
+    /// </summary>
+    /// <param name="latest">The volume that takes its place, null for none</param>
+    /// <returns>Whether a volume was queued</returns>
+    private bool ReplaceVolume(ControlMessage? latest)
+    {
+        bool found = false;
+
+        for (int queued = this._deferred.Count; queued > 0; queued--)
+        {
+            DeferredControl control = this._deferred.Dequeue();
+
+            if (control.Message is not ControlMessage.Volume)
+            {
+                this._deferred.Enqueue(control);
+                continue;
+            }
+            found = true;
+            if (latest is not null)
+                this._deferred.Enqueue(control with { Message = latest });
+        }
+        return found;
     }
 
     /// <summary>

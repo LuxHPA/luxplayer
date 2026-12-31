@@ -41,8 +41,7 @@ public sealed class AccountingTests
         Assert.Null(RenderStorage.Create(
             validated, new RenderLimits(new PcmFrames(2), new RecordCount(4), new DsdBits(32)),
             out RenderStorage? renderStorage));
-        Assert.Null(SampleRate.Create(48_000, out SampleRate rate));
-        OutputBinding binding = OutputBinding.Pcm(new PcmBinding(new EndpointEpoch(1), rate));
+        OutputBinding binding = TestSupport.PcmBinding();
         Assert.Null(Renderer.AttachHeld(
             renderStorage, receiver, new PlaybackEpoch(1), new EndpointEpoch(1), VolumeMode.Fixed,
             out Renderer? attached));

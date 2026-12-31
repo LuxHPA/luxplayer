@@ -70,6 +70,21 @@ internal static class TestSupport
     }
 
     /// <summary>
+    /// The PCM binding of <paramref name="endpoint"/> at <paramref name="rate"/>
+    /// </summary>
+    public static OutputBinding PcmBinding(ulong endpoint = 1, uint rate = 48_000)
+    {
+        Assert.Null(SampleRate.Create(rate, out SampleRate sampleRate));
+        return OutputBinding.Pcm(new PcmBinding(new EndpointEpoch(endpoint), sampleRate));
+    }
+
+    /// <summary>
+    /// Binds <paramref name="renderer"/> to <paramref name="endpoint"/> at <paramref name="rate"/>
+    /// </summary>
+    public static void Bind(this Rig renderer, ulong endpoint, uint rate = 48_000) =>
+        Assert.Null(renderer.BindEndpoint(PcmBinding(endpoint, rate)));
+
+    /// <summary>
     /// The PCM lease of an ordinary slot for the active PCM segment
     /// </summary>
     public static PcmProducerLease PcmLease(PoolProducer producer)

@@ -40,7 +40,7 @@ public sealed class ControllerBarriersTests
         Assert.Null(Renderer.AttachHeld(
             renderStorage, parts.Receiver, new PlaybackEpoch(1), new EndpointEpoch(1), VolumeMode.Fixed,
             out Renderer? renderer));
-        Assert.Null(renderer.BindEndpoint(Binding(1)));
+        Assert.Null(renderer.BindEndpoint(TestSupport.PcmBinding(1, 100)));
         ControlParts controlParts = controlStorage.Split();
         Assert.Null(controlParts.Wrap(renderer, out ControlOwner? owner, out Parked parked));
         Assert.Null(parked.Start(owner, out Running running));
@@ -85,7 +85,7 @@ public sealed class ControllerBarriersTests
         Assert.Null(Renderer.AttachHeld(
             renderStorage, parts.Receiver, new PlaybackEpoch(1), new EndpointEpoch(1), VolumeMode.Fixed,
             out Renderer? renderer));
-        Assert.Null(renderer.BindEndpoint(Binding(1)));
+        Assert.Null(renderer.BindEndpoint(TestSupport.PcmBinding(1, 100)));
         ControlParts controlParts = controlStorage.Split();
         Assert.Null(controlParts.Wrap(renderer, out ControlOwner? owner, out Parked parked));
         Assert.Null(parked.Start(owner, out Running running));
@@ -142,7 +142,7 @@ public sealed class ControllerBarriersTests
         Assert.Null(controller.TakeBarrierCompletion(owner, out BarrierCompleted? completion));
         Assert.Equal(target, completion!.Value.Target);
 
-        OutputBinding binding2 = Binding(2);
+        OutputBinding binding2 = TestSupport.PcmBinding(2, 100);
         Parked parkedAgain = running.Park();
         Assert.Null(parkedAgain.Bind(owner, binding2));
         Assert.Equal(binding2, owner.Context.Binding);
@@ -166,15 +166,6 @@ public sealed class ControllerBarriersTests
             new FactCount(2), new FactCount(2));
         Assert.Null(layout.Validate(out ValidatedPoolLayout validated));
         return validated;
-    }
-
-    /// <summary>
-    /// A 100 Hz PCM binding of <paramref name="endpoint"/>
-    /// </summary>
-    private static OutputBinding Binding(ulong endpoint)
-    {
-        Assert.Null(SampleRate.Create(100, out SampleRate rate));
-        return OutputBinding.Pcm(new PcmBinding(new EndpointEpoch(endpoint), rate));
     }
 
     /// <summary>
@@ -228,7 +219,7 @@ public sealed class ControllerBarriersTests
         Assert.Null(Renderer.AttachHeld(
             renderStorage, receiver, new PlaybackEpoch(1), new EndpointEpoch(1), VolumeMode.Fixed,
             out Renderer? renderer));
-        Assert.Null(renderer.BindEndpoint(Binding(1)));
+        Assert.Null(renderer.BindEndpoint(TestSupport.PcmBinding(1, 100)));
         ControlParts controlParts = controlStorage.Split();
         Assert.Null(controlParts.Wrap(renderer, out ControlOwner? owner, out Parked parked));
         Assert.Null(parked.Start(owner, out Running running));

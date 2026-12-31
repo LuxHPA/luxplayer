@@ -143,7 +143,7 @@ internal sealed class Services
     /// Writes <paramref name="record"/> to the sink or to stderr, and keeps it for the LuxDSP server
     /// </summary>
     /// <param name="record">The line to write</param>
-    /// <param name="failure">Takes the failure to write on stderr</param>
+    /// <param name="failure">Takes the first failure to write on stderr</param>
     private void Write(LogRecord record, ref IOException? failure)
     {
         if (this._sink is not null)
@@ -158,7 +158,7 @@ internal sealed class Services
             }
             catch (IOException e)
             {
-                failure = e;
+                failure ??= e;
             }
         }
         Journal.Keep(record);

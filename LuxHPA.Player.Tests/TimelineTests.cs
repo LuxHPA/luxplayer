@@ -49,7 +49,7 @@ public sealed class TimelineTests
         Produce(ledger, producer, TestSupport.PcmDescriptor(2), []);
         RenderStorage renderStorage = Storage(validated, 2);
         Rig renderer = Attach(renderStorage, receiver);
-        Bind(renderer, 1);
+        renderer.Bind(1);
         Assert.Null(renderer.Prepare(PcmRequest(1, PrepareMode.Content, 1), out PrepareResult result));
         Assert.Equal(PrepareOutcome.Drained, result.Outcome);
         bool unused = false;
@@ -85,7 +85,7 @@ public sealed class TimelineTests
         Assert.Null(ledger.Cancel(handle));
         RenderStorage renderStorage = Storage(validated, 2);
         Rig renderer = Attach(renderStorage, receiver);
-        Bind(renderer, 1);
+        renderer.Bind(1);
         Assert.Null(renderer.Prepare(PcmRequest(1, PrepareMode.Content, 2), out PrepareResult result));
         Assert.NotEqual(PrepareOutcome.Batch, result.Outcome);
         Assert.Equal(new PcmFrames(0), renderer.Snapshot().TimelineFrames);
@@ -252,7 +252,7 @@ public sealed class TimelineTests
         Produce(ledger, producer, TestSupport.PcmDescriptor(4), [new CanonicalPcmFrame(41, 1), new CanonicalPcmFrame(42, 2)]);
         RenderStorage renderStorage = Storage(validated, 2);
         Rig renderer = Attach(renderStorage, receiver);
-        Bind(renderer, 1);
+        renderer.Bind(1);
         Assert.Null(renderer.Prepare(PcmRequest(1, PrepareMode.Content, 2), out PrepareResult old));
         Assert.True(
             old.Outcome == PrepareOutcome.Batch && !old.Batch.IsDsd, $"expected content batch, got {old.Outcome}");
@@ -263,8 +263,9 @@ public sealed class TimelineTests
         Assert.Null(renderer.Snapshot().Bound);
         Assert.Equal(new PcmFrames(2), renderer.Snapshot().TimelineFrames);
         Assert.Equal(
-            CommitError.Binding, renderer.Commit(oldId, PcmBinding(1), OutputFrames.Pcm(new PcmFrames(1)), out _));
-        Bind(renderer, 2);
+            CommitError.Binding,
+            renderer.Commit(oldId, TestSupport.PcmBinding(), OutputFrames.Pcm(new PcmFrames(1)), out _));
+        renderer.Bind(2);
         Assert.Null(renderer.Prepare(PcmRequest(2, PrepareMode.Content, 2), out PrepareResult retained));
         Assert.True(
             retained.Outcome == PrepareOutcome.Batch && !retained.Batch.IsDsd,
@@ -288,7 +289,7 @@ public sealed class TimelineTests
         Produce(ledger, producer, TestSupport.PcmDescriptor(5), [new CanonicalPcmFrame(51, 1), new CanonicalPcmFrame(52, 2)]);
         RenderStorage renderStorage = Storage(validated, 2);
         Rig renderer = Attach(renderStorage, receiver);
-        Bind(renderer, 1);
+        renderer.Bind(1);
         Assert.Null(renderer.InvalidatePlayback(new PlaybackEpoch(2)));
         Assert.Null(renderer.SubmitExecution(
             new ExecutionCommand(new PlaybackEpoch(2), new CommandSeq(1), ExecutionAction.Resume)));
@@ -324,14 +325,14 @@ public sealed class TimelineTests
             [new CanonicalPcmFrame(93, 3)]);
         RenderStorage renderStorage = Storage(validated, 2);
         Rig renderer = Attach(renderStorage, receiver);
-        Bind(renderer, 1);
+        renderer.Bind(1);
         Assert.Null(renderer.Prepare(PcmRequest(1, PrepareMode.Content, 2), out PrepareResult first));
         Assert.True(
             first.Outcome == PrepareOutcome.Batch && !first.Batch.IsDsd,
             $"expected epoch-1 batch before future input, got {first.Outcome}");
         Assert.Equal([new CanonicalPcmFrame(81, 1), new CanonicalPcmFrame(82, 2)], first.Batch.Pcm.Samples.ToArray());
         BatchId batchA = first.Batch.Pcm.Plan.Id;
-        Assert.Null(renderer.Commit(batchA, PcmBinding(1), OutputFrames.Pcm(new PcmFrames(2)), out _));
+        Assert.Null(renderer.Commit(batchA, TestSupport.PcmBinding(), OutputFrames.Pcm(new PcmFrames(2)), out _));
         Assert.Equal(RenderError.FuturePlaybackEpoch, renderer.Prepare(PcmRequest(1, PrepareMode.Content, 1), out _));
         Assert.Equal(ContentPosition.Pcm(new PcmFrames(2)), renderer.Snapshot().Position.Content);
 
@@ -356,7 +357,7 @@ public sealed class TimelineTests
                 $"expected epoch-2 batch after invalidation, got {result.Outcome}");
         }
         Assert.Equal(new CanonicalPcmFrame(93, 3), sampleB);
-        Assert.Null(renderer.Commit(batchB, PcmBinding(1), OutputFrames.Pcm(new PcmFrames(1)), out _));
+        Assert.Null(renderer.Commit(batchB, TestSupport.PcmBinding(), OutputFrames.Pcm(new PcmFrames(1)), out _));
         renderer.Dispose();
         Assert.True(parts.Recover().Complete);
     }
@@ -376,7 +377,7 @@ public sealed class TimelineTests
             Produce(ledger, producer, TestSupport.PcmDescriptor(id), []);
         RenderStorage renderStorage = Storage(validated, 1);
         Rig renderer = Attach(renderStorage, receiver);
-        Bind(renderer, 1);
+        renderer.Bind(1);
 
         BoundaryTally tally = new BoundaryTally();
         bool drained = false;
@@ -420,7 +421,7 @@ public sealed class TimelineTests
         Assert.Null(lease.Publish(new PcmFrames(2)));
         RenderStorage renderStorage = Storage(validated, 2);
         Rig renderer = Attach(renderStorage, receiver);
-        Bind(renderer, 1);
+        renderer.Bind(1);
         Assert.Null(renderer.Prepare(PcmRequest(1, PrepareMode.Content, 2), out PrepareResult result));
         Assert.True(result.Outcome == PrepareOutcome.Batch && !result.Batch.IsDsd);
         renderer.Dispose();
@@ -493,24 +494,10 @@ public sealed class TimelineTests
     }
 
     /// <summary>
-    /// Binds the renderer to <paramref name="endpoint"/>
-    /// </summary>
-    private static void Bind(Rig renderer, ulong endpoint) => Assert.Null(renderer.BindEndpoint(PcmBinding(endpoint)));
-
-    /// <summary>
-    /// A 48 kHz PCM binding of <paramref name="endpoint"/>
-    /// </summary>
-    private static OutputBinding PcmBinding(ulong endpoint)
-    {
-        Assert.Null(SampleRate.Create(48_000, out SampleRate rate));
-        return OutputBinding.Pcm(new PcmBinding(new EndpointEpoch(endpoint), rate));
-    }
-
-    /// <summary>
     /// A request for <paramref name="frames"/> PCM frames on <paramref name="endpoint"/>
     /// </summary>
     private static PrepareRequest PcmRequest(ulong endpoint, PrepareMode mode, ulong frames) =>
-        new PrepareRequest(PcmBinding(endpoint), mode, OutputFrames.Pcm(new PcmFrames(frames)));
+        new PrepareRequest(TestSupport.PcmBinding(endpoint), mode, OutputFrames.Pcm(new PcmFrames(frames)));
 
     #endregion
 
@@ -668,7 +655,7 @@ public sealed class TimelineTests
             try
             {
                 Rig renderer = Attach(this._renderStorage, this._receiver);
-                Bind(renderer, 1);
+                renderer.Bind(1);
                 bool finished = false;
                 for (int spin = 0; spin < Spins; spin++)
                 {
@@ -822,7 +809,7 @@ public sealed class TimelineTests
                 this.Output[expected + offset] = batch.Samples[offset];
             }
             this.OutputLength += frames;
-            Assert.Null(renderer.Commit(id, PcmBinding(1), OutputFrames.Pcm(new PcmFrames(0)), out _));
+            Assert.Null(renderer.Commit(id, TestSupport.PcmBinding(), OutputFrames.Pcm(new PcmFrames(0)), out _));
             ulong accepted = 0UL;
             for (ulong desired = 1UL; desired <= 2; desired++)
             {
@@ -832,14 +819,15 @@ public sealed class TimelineTests
                 Assert.Equal(
                     new CanonicalPcmFrame(expected + (int)accepted, -(expected + (int)accepted)), suffix.Samples[0]);
                 ulong delta = Math.Min(desired, (ulong)suffix.Samples.Length);
-                Assert.Null(renderer.Commit(id, PcmBinding(1), OutputFrames.Pcm(new PcmFrames(delta)), out _));
+                Assert.Null(
+                    renderer.Commit(id, TestSupport.PcmBinding(), OutputFrames.Pcm(new PcmFrames(delta)), out _));
                 accepted += delta;
             }
             if (accepted < (ulong)frames)
             {
                 PreparedBatch rest = PrepareSuffix(renderer, id, PrepareMode.Content, 4, "unexpected final suffix result");
                 Assert.Null(renderer.Commit(
-                    id, PcmBinding(1), OutputFrames.Pcm(new PcmFrames((ulong)rest.Samples.Length)), out _));
+                    id, TestSupport.PcmBinding(), OutputFrames.Pcm(new PcmFrames((ulong)rest.Samples.Length)), out _));
             }
         }
 

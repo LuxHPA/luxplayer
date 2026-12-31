@@ -45,7 +45,7 @@ public sealed class ControlsTests
         Assert.Null(Renderer.AttachHeld(
             renderStorage, receiver, new PlaybackEpoch(1), new EndpointEpoch(1), VolumeMode.Software,
             out Renderer? renderer));
-        Assert.Null(renderer.BindEndpoint(PcmBinding(1)));
+        Assert.Null(renderer.BindEndpoint(TestSupport.PcmBinding()));
 
         ControlParts controlParts = controlStorage.Split();
         Assert.Null(controlParts.Wrap(renderer, out ControlOwner? owner, out Parked parked));
@@ -99,7 +99,7 @@ public sealed class ControlsTests
         BatchId batchId = batch.Plan.Id;
         CanonicalPcmFrame firstSample = batch.Samples[0];
         Assert.Equal(new CanonicalPcmFrame(10, 10), firstSample);
-        Assert.Null(running.Commit(batchId, PcmBinding(1), OutputFrames.Pcm(new PcmFrames(1)), out _));
+        Assert.Null(running.Commit(batchId, TestSupport.PcmBinding(), OutputFrames.Pcm(new PcmFrames(1)), out _));
         Assert.Null(running.PrepareAt(PcmRequest(PrepareMode.Content, 1), TestSupport.Start, out result));
         Assert.True(result.Outcome == PrepareOutcome.Batch && !result.Batch.IsDsd, "expected identical PCM suffix");
         batch = result.Batch.Pcm;
@@ -133,7 +133,7 @@ public sealed class ControlsTests
         Assert.Equal(new CommandSeq(3), batch.Plan.Execution.Sequence);
         BatchId suffixId = batch.Plan.Id;
 
-        Assert.Null(running.Commit(suffixId, PcmBinding(1), OutputFrames.Pcm(new PcmFrames(1)), out _));
+        Assert.Null(running.Commit(suffixId, TestSupport.PcmBinding(), OutputFrames.Pcm(new PcmFrames(1)), out _));
         Assert.Null(running.Pump(out PumpProgress holdApply));
         Assert.Equal(new RecordCount(1), holdApply.Work);
         Assert.Equal(new CommandSeq(4), running.ExecutionSnapshot().LastApplied);
@@ -151,7 +151,7 @@ public sealed class ControlsTests
         batch = result.Batch.Pcm;
         Assert.Equal(FixedGain.Unity.Raw, batch.Plan.PcmGain.Left);
         BatchId heldId = batch.Plan.Id;
-        Assert.Null(running.Commit(heldId, PcmBinding(1), OutputFrames.Pcm(new PcmFrames(1)), out _));
+        Assert.Null(running.Commit(heldId, TestSupport.PcmBinding(), OutputFrames.Pcm(new PcmFrames(1)), out _));
         Assert.Null(owner.TrySend(Command(5, OrderedAction.FromExecution(ExecutionAction.Resume))));
         Assert.Null(running.Pump(out PumpProgress progress));
         Assert.Equal(new RecordCount(1), progress.Work);
@@ -166,8 +166,9 @@ public sealed class ControlsTests
         Assert.Equal(new CanonicalPcmFrame(15, 15), batch.Samples[0]);
         Assert.Equal(0x08000, batch.Plan.PcmGain.Left);
         BatchId resumedId = batch.Plan.Id;
-        Assert.Null(running.Commit(resumedId, PcmBinding(1), OutputFrames.Pcm(new PcmFrames(1)), out _));
-        Assert.True(FrameControl.TryCreate(PcmBinding(1), OutputFrames.Pcm(new PcmFrames(1)), out FrameControl skip));
+        Assert.Null(running.Commit(resumedId, TestSupport.PcmBinding(), OutputFrames.Pcm(new PcmFrames(1)), out _));
+        Assert.True(
+            FrameControl.TryCreate(TestSupport.PcmBinding(), OutputFrames.Pcm(new PcmFrames(1)), out FrameControl skip));
         Assert.Null(owner.TrySend(Command(6, OrderedAction.FromExecution(ExecutionAction.Skip(skip)))));
         for (int index = 0; index < 2; index++)
             Assert.Null(running.Pump(out _));
@@ -207,14 +208,14 @@ public sealed class ControlsTests
         Assert.Equal(new CommandSeq(7), running.ExecutionSnapshot().LastSkip!.Value.Sequence);
         Assert.Equal(new CanonicalPcmFrame(50, 50), nextSample);
         Assert.Equal(FixedGain.Unity.Raw, nextGain.Left);
-        Assert.Null(running.Commit(nextId, PcmBinding(1), OutputFrames.Pcm(new PcmFrames(1)), out _));
+        Assert.Null(running.Commit(nextId, TestSupport.PcmBinding(), OutputFrames.Pcm(new PcmFrames(1)), out _));
         Assert.Null(running.PrepareAt(PcmRequest(PrepareMode.Content, 1), TestSupport.Start, out result));
         Assert.True(result.Outcome == PrepareOutcome.Batch && !result.Batch.IsDsd, "expected post-seq7 PCM batch");
         batch = result.Batch.Pcm;
         Assert.Equal(new CanonicalPcmFrame(60, 60), batch.Samples[0]);
         Assert.Equal(FixedGain.Unity.Raw, batch.Plan.PcmGain.Left);
         BatchId finalId = batch.Plan.Id;
-        Assert.Null(running.Commit(finalId, PcmBinding(1), OutputFrames.Pcm(new PcmFrames(1)), out _));
+        Assert.Null(running.Commit(finalId, TestSupport.PcmBinding(), OutputFrames.Pcm(new PcmFrames(1)), out _));
         parked = running.Park();
         Assert.Equal(ExecutionState.Running, parked.ExecutionSnapshot().State);
         Assert.Null(parked.Start(owner, out running));
@@ -242,7 +243,7 @@ public sealed class ControlsTests
         Assert.Null(Renderer.AttachHeld(
             identityRenderStorage, identityParts.Receiver, new PlaybackEpoch(1), new EndpointEpoch(1),
             VolumeMode.Fixed, out Renderer? renderer));
-        Assert.Null(renderer.BindEndpoint(PcmBinding(1)));
+        Assert.Null(renderer.BindEndpoint(TestSupport.PcmBinding()));
         ControlParts controlParts = controlStorage.Split();
         Assert.Null(controlParts.Wrap(renderer, out ControlOwner? owner, out Parked parked));
         TestSupport.Release(owner, parked);
@@ -250,12 +251,12 @@ public sealed class ControlsTests
         Assert.Null(Renderer.AttachHeld(
             otherRenderStorage, otherParts.Receiver, new PlaybackEpoch(1), new EndpointEpoch(1),
             VolumeMode.Fixed, out Renderer? otherRenderer));
-        Assert.Null(otherRenderer.BindEndpoint(PcmBinding(1)));
+        Assert.Null(otherRenderer.BindEndpoint(TestSupport.PcmBinding()));
         ControlParts otherControlParts = otherControlStorage.Split();
         Assert.Null(otherControlParts.Wrap(otherRenderer, out ControlOwner? otherOwner, out Parked otherParked));
         Assert.Equal(ControlError.Of(ControlErrorKind.WrongOwner), parked.Start(otherOwner, out _));
-        Assert.Equal(PcmBinding(1), owner.Context.Binding);
-        Assert.Equal(PcmBinding(1), parked.Snapshot().Bound);
+        Assert.Equal(TestSupport.PcmBinding(), owner.Context.Binding);
+        Assert.Equal(TestSupport.PcmBinding(), parked.Snapshot().Bound);
         Assert.Null(parked.Start(owner, out Running running));
         running.Dispose();
         otherParked.Dispose();
@@ -290,7 +291,7 @@ public sealed class ControlsTests
         Assert.Null(Renderer.AttachHeld(
             renderStorage, receiver, new PlaybackEpoch(1), new EndpointEpoch(1), VolumeMode.Fixed,
             out Renderer? renderer));
-        Assert.Null(renderer.BindEndpoint(PcmBinding(1)));
+        Assert.Null(renderer.BindEndpoint(TestSupport.PcmBinding()));
 
         ControlParts controlParts = controlStorage.Split();
         Assert.Null(controlParts.Wrap(renderer, out ControlOwner? owner, out Parked parked));
@@ -342,11 +343,12 @@ public sealed class ControlsTests
         Assert.Equal(
             RenderError.Unit,
             running.PrepareAt(
-                new PrepareRequest(PcmBinding(1), PrepareMode.Content, OutputFrames.Dop(new CarrierFrames(1))),
+                new PrepareRequest(
+                    TestSupport.PcmBinding(), PrepareMode.Content, OutputFrames.Dop(new CarrierFrames(1))),
                 TestSupport.Start, out _));
         Assert.Equal(
             RenderError.NeedsPump, running.PrepareAt(PcmRequest(PrepareMode.Content, 1), TestSupport.Start, out _));
-        Assert.Null(running.Commit(batchId, PcmBinding(1), OutputFrames.Pcm(new PcmFrames(1)), out _));
+        Assert.Null(running.Commit(batchId, TestSupport.PcmBinding(), OutputFrames.Pcm(new PcmFrames(1)), out _));
 
         Assert.Null(owner.PollAck(out InvalidationAck? ack));
         Assert.Null(ack);
@@ -365,7 +367,8 @@ public sealed class ControlsTests
         Assert.Equal(new EndpointEpoch(2), owner.Context.Endpoint);
         Assert.Null(owner.Context.Binding);
         Assert.Equal(
-            CommitError.Binding, running.Commit(batchId, PcmBinding(1), OutputFrames.Pcm(new PcmFrames(1)), out _));
+            CommitError.Binding,
+            running.Commit(batchId, TestSupport.PcmBinding(), OutputFrames.Pcm(new PcmFrames(1)), out _));
 
         for (int index = 0; index < 3; index++)
         {
@@ -389,7 +392,7 @@ public sealed class ControlsTests
         Assert.Equal(ExecutionState.Held, running.ExecutionSnapshot().State);
         Assert.Equal(new CommandSeq(0), running.ExecutionSnapshot().LastApplied);
         parked = running.Park();
-        OutputBinding endpointFour = PcmBinding(4);
+        OutputBinding endpointFour = TestSupport.PcmBinding(4);
         Assert.Null(parked.Bind(owner, endpointFour));
         Assert.Equal(endpointFour, parked.Snapshot().Bound);
         Assert.Null(parked.Start(owner, out running));
@@ -552,14 +555,15 @@ public sealed class ControlsTests
     [Fact]
     public void FiniteControlCountsPreservePcmAndDsdUnitsWithoutRescaling()
     {
-        Assert.True(FrameControl.TryCreate(PcmBinding(1), OutputFrames.Pcm(new PcmFrames(7)), out FrameControl pcm));
+        Assert.True(
+            FrameControl.TryCreate(TestSupport.PcmBinding(), OutputFrames.Pcm(new PcmFrames(7)), out FrameControl pcm));
         Assert.Equal(7UL, pcm.Count.Value);
 
         BitstreamBinding dsdBinding = BitstreamBinding(1);
         Assert.True(FrameControl.TryCreate(OutputBinding.Bitstream(dsdBinding), dsdBinding.Frames(3), out FrameControl dsd));
         Assert.Equal(3UL, dsd.Count.Value);
         Assert.Equal(OutputBinding.Bitstream(dsdBinding), dsd.Origin);
-        Assert.False(FrameControl.TryCreate(PcmBinding(1), dsdBinding.Frames(1), out _));
+        Assert.False(FrameControl.TryCreate(TestSupport.PcmBinding(), dsdBinding.Frames(1), out _));
     }
 
     #endregion
@@ -572,15 +576,6 @@ public sealed class ControlsTests
     private static PoolLayout PcmLayout() => new PoolLayout(
         new SlotCount(2), new StorageBytes(64), new SegmentCount(1), new RecordCount(1), new RecordCount(4),
         new FactCount(1), new FactCount(1));
-
-    /// <summary>
-    /// A 48 kHz PCM binding of <paramref name="endpoint"/>
-    /// </summary>
-    private static OutputBinding PcmBinding(ulong endpoint)
-    {
-        Assert.Null(SampleRate.Create(48_000, out SampleRate rate));
-        return OutputBinding.Pcm(new LuxHPA.Player.Domain.PcmBinding(new EndpointEpoch(endpoint), rate));
-    }
 
     /// <summary>
     /// A 48 kHz, 20-bit PCM segment of playback epoch 1
@@ -633,7 +628,7 @@ public sealed class ControlsTests
     /// A request for <paramref name="frames"/> PCM frames on endpoint 1
     /// </summary>
     private static PrepareRequest PcmRequest(PrepareMode mode, ulong frames) =>
-        new PrepareRequest(PcmBinding(1), mode, OutputFrames.Pcm(new PcmFrames(frames)));
+        new PrepareRequest(TestSupport.PcmBinding(), mode, OutputFrames.Pcm(new PcmFrames(frames)));
 
     #endregion
 }

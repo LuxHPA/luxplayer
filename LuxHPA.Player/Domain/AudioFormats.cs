@@ -3,6 +3,7 @@
 
 using LuxHPA.Output;
 using LuxHPA.Player.Configuration;
+using LuxHPA.Protocol;
 using System.Globalization;
 using System.Runtime.InteropServices;
 
@@ -118,7 +119,7 @@ internal readonly record struct CanonicalPcmFormat(SampleRate Rate, ValidBits Va
 internal readonly record struct CanonicalPcmFrame(int Left, int Right);
 
 /// <summary>
-/// Signed 16.16 fixed-point gain, where <c>0x10000</c> is unity; zero mutes
+/// Signed 16.16 fixed-point gain, where <see cref="ProtocolLimits.UnityGainQ16_16"/> is unity; zero mutes
 /// </summary>
 /// <param name="Raw">The 16.16 fixed-point value</param>
 internal readonly record struct FixedGain(int Raw)
@@ -126,7 +127,7 @@ internal readonly record struct FixedGain(int Raw)
     /// <summary>
     /// Gain 1.0, 0 dB
     /// </summary>
-    public static FixedGain Unity => new FixedGain(0x10000);
+    public static FixedGain Unity => new FixedGain(ProtocolLimits.UnityGainQ16_16);
 
     /// <summary>
     /// Zero gain, which mutes
@@ -152,7 +153,7 @@ internal readonly record struct PcmGainSnapshot(long Left, long Right)
     /// <summary>
     /// Unity on both channels
     /// </summary>
-    public static PcmGainSnapshot Unity => new PcmGainSnapshot(0x10000, 0x10000);
+    public static PcmGainSnapshot Unity => new PcmGainSnapshot(FixedGain.Unity.Raw, FixedGain.Unity.Raw);
 }
 
 /// <summary>

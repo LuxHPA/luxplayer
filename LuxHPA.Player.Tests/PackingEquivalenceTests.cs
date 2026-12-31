@@ -272,8 +272,7 @@ public sealed class PackingEquivalenceTests
         Assert.Equal(wire.Length, copied);
         Assert.Null(stream.TryFlush(parts.Producer));
 
-        Assert.Null(SampleRate.Create(48_000, out SampleRate rate));
-        OutputBinding binding = OutputBinding.Pcm(new PcmBinding(new EndpointEpoch(1), rate));
+        OutputBinding binding = TestSupport.PcmBinding();
         Assert.Null(rig.BindEndpoint(binding));
         Assert.Null(rig.Prepare(new PrepareRequest(binding, PrepareMode.Content, binding.Frames(frames)), out PrepareResult result));
         Assert.Equal(PrepareOutcome.Batch, result.Outcome);

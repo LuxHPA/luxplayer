@@ -38,7 +38,7 @@ public sealed class StdoutTests
             new ScriptedWrite(WriteAction.WouldBlock, 0), new ScriptedWrite(WriteAction.All, 0));
         WithFixture(writer, (owner, ports, control, parked) =>
         {
-            OpenBinding(owner, ports, Binding());
+            OpenBinding(owner, ports, TestSupport.PcmBinding());
             Assert.True(ports.TrySend(EndpointCommand.Start(Start(control, parked))));
 
             for (int index = 0; index < 8 && writer.Calls < 1; index++)
@@ -74,13 +74,13 @@ public sealed class StdoutTests
             // Playback invalidation changes the content identity, while accepted_transport counts
             // per endpoint and stays at the committed frame
             Assert.Equal(OutputFrames.Pcm(new PcmFrames(1)), snapshot.Committed.AcceptedTransport);
-            Assert.Equal(Binding(), snapshot.Committed.Binding);
+            Assert.Equal(TestSupport.PcmBinding(), snapshot.Committed.Binding);
             Assert.Null(control.PollAck(out InvalidationAck? ack));
             Assert.Equal(invalidation, ack?.Request);
             Step(owner);
             Assert.Equal(EndpointEventKind.Closed, ports.Poll()?.Kind);
 
-            OpenBinding(owner, ports, Binding());
+            OpenBinding(owner, ports, TestSupport.PcmBinding());
             Assert.True(ports.TrySend(EndpointCommand.Start(Start(control, returned))));
             bool measuredSuffix = false;
             for (int index = 0; index < 8; index++)
@@ -114,7 +114,7 @@ public sealed class StdoutTests
         TestWriter writer = new TestWriter([.. Enumerable.Repeat(new ScriptedWrite(WriteAction.WouldBlock, 0), 8)]);
         WithFixture(writer, (owner, ports, control, parked) =>
         {
-            OpenBinding(owner, ports, Binding());
+            OpenBinding(owner, ports, TestSupport.PcmBinding());
             Assert.True(ports.TrySend(EndpointCommand.Start(Start(control, parked))));
             for (int index = 0; index < 8 && writer.Calls != 1; index++)
                 Step(owner);
@@ -130,7 +130,7 @@ public sealed class StdoutTests
             Step(owner);
             Assert.Equal(EndpointEventKind.Closed, ports.Poll()?.Kind);
 
-            OpenBinding(owner, ports, Binding());
+            OpenBinding(owner, ports, TestSupport.PcmBinding());
             Assert.Equal(1, writer.Calls);
             Assert.True(ports.TrySend(EndpointCommand.Start(Start(control, returned))));
             for (int index = 0; index < 8 && writer.Calls != 2; index++)
@@ -163,7 +163,7 @@ public sealed class StdoutTests
         TestWriter writer = new TestWriter(new ScriptedWrite(WriteAction.Zero, 0));
         WithFixture(writer, (owner, ports, control, parked) =>
         {
-            OpenBinding(owner, ports, Binding());
+            OpenBinding(owner, ports, TestSupport.PcmBinding());
             Assert.True(ports.TrySend(EndpointCommand.Start(Start(control, parked))));
             for (int index = 0; index < 8 && writer.Calls != 2; index++)
                 Step(owner);
@@ -216,16 +216,6 @@ public sealed class StdoutTests
     #endregion
 
     #region Private methods
-
-    /// <summary>
-    /// The PCM binding at 48 kHz of endpoint 1
-    /// </summary>
-    /// <returns>The binding</returns>
-    private static OutputBinding Binding()
-    {
-        Assert.Null(SampleRate.Create(48_000, out SampleRate rate));
-        return OutputBinding.Pcm(new PcmBinding(new EndpointEpoch(1), rate));
-    }
 
     /// <summary>
     /// The DoP binding at the 48 kHz client rate of endpoint 1
@@ -316,7 +306,7 @@ public sealed class StdoutTests
             new PoolLayout(
                 new SlotCount(2), new StorageBytes(32), new SegmentCount(1), new RecordCount(1), new RecordCount(4),
                 new FactCount(1), new FactCount(1)),
-            new StdoutSettings(), Binding(), false, true, writer, test);
+            new StdoutSettings(), TestSupport.PcmBinding(), false, true, writer, test);
 
     /// <summary>
     /// One turn of <paramref name="owner"/>, which must succeed

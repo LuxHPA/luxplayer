@@ -126,8 +126,7 @@ public sealed class ControllerPowerTests
         Assert.Null(Renderer.AttachHeld(
             renderStorage, receiver, new PlaybackEpoch(1), new EndpointEpoch(1), VolumeMode.Fixed,
             out Renderer? renderer));
-        Assert.Null(SampleRate.Create(100, out SampleRate bindingRate));
-        Assert.Null(renderer.BindEndpoint(OutputBinding.Pcm(new PcmBinding(new EndpointEpoch(1), bindingRate))));
+        Assert.Null(renderer.BindEndpoint(TestSupport.PcmBinding(1, 100)));
         ControlParts controlParts = controlStorage.Split();
         Assert.Null(controlParts.Wrap(renderer, out ControlOwner? owner, out Parked parked));
         Assert.Null(EngineController.WithOutput(

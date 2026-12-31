@@ -136,7 +136,7 @@ public sealed class LifecycleTests
         lease.Dispose();
         Assert.Null(ledger.Cancel(handle));
         Assert.Null(producer.Finish(ProductionOutcome.Complete));
-        TestSupport.PlayPcm(validated, receiver, PcmBinding());
+        TestSupport.PlayPcm(validated, receiver, TestSupport.PcmBinding());
         AssertOneUnusedBoundaryAndRelease(ledger, 16);
         Assert.True(parts.Recover().Complete);
     }
@@ -203,7 +203,7 @@ public sealed class LifecycleTests
         Assert.Null(TestSupport.PcmLease(producer).Publish(new PcmFrames(1)));
         Assert.Null(producer.Finish(ProductionOutcome.Complete));
         Assert.Null(ledger.Cancel(handle));
-        TestSupport.PlayPcm(validated, receiver, PcmBinding());
+        TestSupport.PlayPcm(validated, receiver, TestSupport.PcmBinding());
         Assert.True(producer.ReclaimOne().Slot);
         AssertOneUnusedBoundaryAndRelease(ledger, 24);
         Assert.True(parts.Recover().Complete);
@@ -249,7 +249,7 @@ public sealed class LifecycleTests
         Assert.Null(producer.Begin(ticket));
         Assert.Null(TestSupport.PcmLease(producer).Publish(new PcmFrames(1)));
         Assert.Null(producer.Finish(ProductionOutcome.Cancelled));
-        TestSupport.PlayPcm(validated, receiver, PcmBinding());
+        TestSupport.PlayPcm(validated, receiver, TestSupport.PcmBinding());
         AssertOneUnusedBoundaryAndRelease(ledger, 32);
         Assert.True(parts.Recover().Complete);
     }
@@ -404,15 +404,6 @@ public sealed class LifecycleTests
     {
         Assert.Null(layout.Validate(out ValidatedPoolLayout validated));
         return validated;
-    }
-
-    /// <summary>
-    /// A 48 kHz PCM binding of endpoint 1
-    /// </summary>
-    private static OutputBinding PcmBinding()
-    {
-        Assert.Null(SampleRate.Create(48_000, out SampleRate rate));
-        return OutputBinding.Pcm(new PcmBinding(new EndpointEpoch(1), rate));
     }
 
     /// <summary>

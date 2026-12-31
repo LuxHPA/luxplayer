@@ -7,6 +7,7 @@ using LuxHPA.Player.Configuration;
 using LuxHPA.Player.Domain;
 using LuxHPA.Player.Engine;
 using LuxHPA.Player.Outputs;
+using LuxHPA.Protocol;
 
 namespace LuxHPA.Player.Tests;
 
@@ -51,7 +52,7 @@ public sealed class NativeOwnerTests
             Assert.True(ports.TrySend(EndpointCommand.Start(Start(control, parked))));
 
             AudioPositionSnapshot snapshot = Accepted(owner, ports);
-            Assert.Equal(Binding(), snapshot.Committed.Binding);
+            Assert.Equal(TestSupport.PcmBinding(), snapshot.Committed.Binding);
             Assert.Equal(1UL, snapshot.Committed.Content.Count);
             Assert.True(snapshot.Committed.AcceptedTransport.Count >= 1);
             Assert.NotNull(snapshot.Clock);
@@ -379,16 +380,6 @@ public sealed class NativeOwnerTests
     #region Private methods
 
     /// <summary>
-    /// The PCM binding at 48 kHz of endpoint 1
-    /// </summary>
-    /// <returns>The binding</returns>
-    private static OutputBinding Binding()
-    {
-        Assert.Null(SampleRate.Create(48_000, out SampleRate rate));
-        return OutputBinding.Pcm(new PcmBinding(new EndpointEpoch(1), rate));
-    }
-
-    /// <summary>
     /// Runs <paramref name="test"/> on an owner over a fake device and a renderer that holds
     /// <paramref name="frames"/> frames of finished content
     /// </summary>
@@ -440,7 +431,7 @@ public sealed class NativeOwnerTests
         Assert.Null(Renderer.AttachHeld(
             renderStorage, receiver, new PlaybackEpoch(1), new EndpointEpoch(1), VolumeMode.Fixed,
             out Renderer? renderer));
-        Assert.Null(renderer.BindEndpoint(Binding()));
+        Assert.Null(renderer.BindEndpoint(TestSupport.PcmBinding()));
         Assert.Null(controlStorage.Split().Wrap(renderer, out ControlOwner? control, out Parked parked));
         TestSupport.Release(control, parked);
         for (int index = 0; index < 4; index++)
@@ -475,7 +466,7 @@ public sealed class NativeOwnerTests
     /// <returns>The answer of the owner</returns>
     private static EndpointEvent OpenedEvent(NativeOwner owner, EndpointPorts ports)
     {
-        Assert.True(ports.TrySend(EndpointCommand.Open(Binding())));
+        Assert.True(ports.TrySend(EndpointCommand.Open(TestSupport.PcmBinding())));
         Step(owner);
         Step(owner);
         EndpointEvent? opened = ports.Poll();
@@ -504,7 +495,7 @@ public sealed class NativeOwnerTests
     private static void AssertOpened(EndpointEvent opened)
     {
         Assert.Null(opened.Failure);
-        Assert.Equal(Binding(), opened.Opened!.Binding);
+        Assert.Equal(TestSupport.PcmBinding(), opened.Opened!.Binding);
         Assert.Equal(OutputFrames.Pcm(new PcmFrames(2 * FakeOutput.BufferFrames)), opened.Opened.StartFrames);
         Assert.True(opened.Opened.Native!.BufferFrames >= opened.Opened.Native.PeriodFrames);
     }
@@ -544,8 +535,8 @@ public sealed class NativeOwnerTests
     #region Nested types
 
     /// <summary>
-    /// An output with a ring of <see cref="BufferFrames"/> frames that plays only when a
-    /// test says so
+    /// An output with a ring of <see cref="BufferFrames"/> frames that plays when a test says so, or by itself with
+    /// <see cref="FakeDevice.Plays"/>
     /// </summary>
     internal sealed class FakeOutput : IAudioOutput, IOutputRing
     {
@@ -566,6 +557,11 @@ public sealed class NativeOwnerTests
         #region Fields
 
         /// <summary>
+        /// The device of the output
+        /// </summary>
+        private readonly FakeDevice _device;
+
+        /// <summary>
         /// The frames in the ring
         /// </summary>
         private ulong _queued;
@@ -574,6 +570,21 @@ public sealed class NativeOwnerTests
         /// The frames the device presented
         /// </summary>
         private ulong _presented;
+
+        #endregion
+
+        #region Constructor
+
+        /// <summary>
+        /// An output of <paramref name="device"/> open in <paramref name="format"/>
+        /// </summary>
+        public FakeOutput(FakeDevice device, PcmFormat format)
+        {
+            this._device = device;
+            this.Opened = new OpenedOutput(
+                1, BufferFrames, PeriodFrames, SampleKind.Pcm, (uint)format, (uint)format.SampleBytes.Value * 2, Access.Shared, false, 0,
+                true, null, 0);
+        }
 
         #endregion
 
@@ -591,8 +602,10 @@ public sealed class NativeOwnerTests
         {
             this.Calls++;
             this.Writes++;
-            ulong taken = Math.Min((ulong)frames.Length / 8, this.Free);
+            ulong taken = Math.Min((ulong)frames.Length / this.Opened.FrameBytes, this.Free);
             this._queued += taken;
+            if (frames.ContainsAnyExcept((byte)0))
+                this._device.Hear();
             this.Written += taken;
             return taken;
         }
@@ -611,6 +624,8 @@ public sealed class NativeOwnerTests
         public OutputFailure? Status(out OutputState state)
         {
             this.Calls++;
+            if (this._device.Plays)
+                this.Play(BufferFrames);
             state = new OutputState(this._presented, 0, 0, 0, 0, this.Underruns, this.LostStatus, false, null, 0);
             return null;
         }
@@ -641,7 +656,11 @@ public sealed class NativeOwnerTests
         public OutputFailure? SetVolume(int leftGain, int rightGain, out HardwareLevel level)
         {
             level = default;
-            return new OutputFailure(OutputStatus.Volume, "no control");
+            if (this._device.Level is null)
+                return new OutputFailure(OutputStatus.Volume, "no control");
+            this._device.Level = Math.Max(leftGain, rightGain);
+            level = new HardwareLevel(LevelKind.Steps, leftGain, rightGain, 0, ProtocolLimits.UnityGainQ16_16, false);
+            return null;
         }
 
         /// <inheritdoc/>
@@ -652,8 +671,7 @@ public sealed class NativeOwnerTests
         #region Properties
 
         /// <inheritdoc/>
-        public OpenedOutput Opened { get; } = new OpenedOutput(
-            1, BufferFrames, PeriodFrames, SampleKind.Pcm, (uint)PcmFormat.S32Le, 8, Access.Shared, false, 0, false, null, 0);
+        public OpenedOutput Opened { get; }
 
         /// <summary>
         /// The frames written into the ring
@@ -743,6 +761,44 @@ public sealed class NativeOwnerTests
         /// </summary>
         public int Opens { get; private set; }
 
+        /// <summary>
+        /// What a read of the device finds, null while it does not read
+        /// </summary>
+        public DeviceQuery? Read { get; set; }
+
+        /// <summary>
+        /// The reads of the device
+        /// </summary>
+        public int Reads { get; private set; }
+
+        /// <summary>
+        /// Whether its outputs play what they hold at each status
+        /// </summary>
+        public bool Plays { get; set; }
+
+        /// <summary>
+        /// The gain its volume control holds, null without a control
+        /// </summary>
+        public int? Level { get; set; }
+
+        /// <summary>
+        /// The highest <see cref="Level"/> content was written at, null while none was
+        /// </summary>
+        public int? Heard { get; private set; }
+
+        /// <summary>
+        /// Content is written into the ring of an output
+        /// </summary>
+        public void Hear() => this.Heard = Math.Max(this.Heard ?? 0, this.Level ?? 0);
+
+        /// <inheritdoc/>
+        public OutputFailure? Query(out DeviceQuery? query)
+        {
+            query = this.Read;
+            this.Reads++;
+            return query is null ? new OutputFailure(OutputStatus.Lost, "the device is in use") : null;
+        }
+
         /// <inheritdoc/>
         public OutputFailure? Open(OutputRequest request, out IAudioOutput? output)
         {
@@ -750,7 +806,7 @@ public sealed class NativeOwnerTests
             this.Opens++;
             if (this.Refuses)
                 return new OutputFailure(OutputStatus.Native, "no such device");
-            this.Last = new FakeOutput();
+            this.Last = new FakeOutput(this, (PcmFormat)request.Format);
             output = this.Last;
             return null;
         }

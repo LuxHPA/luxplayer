@@ -100,6 +100,19 @@ internal sealed class ClientException : Exception
         return new ClientException(ClientErrorKind.Playback, message);
     }
 
+    /// <summary>
+    /// This end with the failure of the cleanup that followed it
+    /// </summary>
+    /// <param name="cleanup">What failed in the cleanup</param>
+    /// <returns>The exception, which keeps why the server refused the player</returns>
+    public ClientException WithCleanup(string cleanup)
+    {
+        return new ClientException(this.Kind, $"{this.Message}; cleanup: {cleanup}")
+        {
+            Rejection = this.Rejection, SessionRefused = this.SessionRefused,
+        };
+    }
+
     #endregion
 
     #region Properties
@@ -141,7 +154,7 @@ internal sealed class Connection : IDisposable
 
     #region Static fields
 
-    /// <summary>How long a blocking read or connect waits before checking for shutdown</summary>
+    /// <summary>How long a connect waits before checking for shutdown</summary>
     private static readonly TimeSpan s_stopPoll = TimeSpan.FromMilliseconds(100);
 
     /// <summary>How long the cookie and the upgrade of a lane may take</summary>
@@ -279,40 +292,29 @@ internal sealed class Connection : IDisposable
     /// <summary>
     /// The next complete frame. An audio block borrows the pipe until the next call
     /// </summary>
-    /// <param name="wait">Whether to wait up to 100 ms for data, as a blocking read with a timeout</param>
     /// <returns>The frame, or null when none is there yet</returns>
-    public DecodedFrame? Next(bool wait)
+    public DecodedFrame? Next()
     {
-        while (true)
-        {
-            bool complete;
-            DecodedFrame? frame;
+        bool complete;
+        DecodedFrame? frame;
 
-            // Reading releases the frame returned last
-            try
-            {
-                complete = this._reader.TryRead(out frame);
-            }
-            catch (ProtocolException error)
-            {
-                throw ClientException.Network($"{error.Error}: {error.Message}");
-            }
-            if (complete)
-            {
-                // The reader ends: cleanly between frames, truncated within one
-                if (frame is not { } decoded)
-                    throw ClientException.Network(this._error ?? "middleware connection closed");
-                if (decoded.Kind == FrameKind.Audio && decoded.AudioData.Length > RawStream.BlockBytes)
-                    throw ClientException.Network("audio exceeds negotiated 16 KiB payload");
-                return decoded;
-            }
-            if (!wait)
-                return null;
-            // The receive loop wakes the wait when data arrives; a signal ends it early, and the caller looks at
-            // Shutdown.Stopping
-            Wakeup.Wait(s_stopPoll);
-            wait = false;
+        // Reading releases the frame returned last
+        try
+        {
+            complete = this._reader.TryRead(out frame);
         }
+        catch (ProtocolException error)
+        {
+            throw ClientException.Network($"{error.Error}: {error.Message}");
+        }
+        if (!complete)
+            return null;
+        // The reader ends: cleanly between frames, truncated within one
+        if (frame is not { } decoded)
+            throw ClientException.Network(this._error ?? "middleware connection closed");
+        if (decoded.Kind == FrameKind.Audio && decoded.AudioData.Length > RawStream.BlockBytes)
+            throw ClientException.Network("audio exceeds negotiated 16 KiB payload");
+        return decoded;
     }
 
     /// <summary>

@@ -30,9 +30,6 @@ internal sealed class Link : IDisposable
     /// <summary>The longest pause between attempts once the grace of the session has passed</summary>
     private static readonly TimeSpan s_retryMax = TimeSpan.FromSeconds(10);
 
-    /// <summary>How often the handshake of a resume looks for the answer of the server</summary>
-    private static readonly TimeSpan s_handshakePoll = TimeSpan.FromMilliseconds(10);
-
     #endregion
 
     #region Fields
@@ -79,8 +76,8 @@ internal sealed class Link : IDisposable
     /// <summary>When the next attempt to resume starts, as a <see cref="Stopwatch"/> timestamp</summary>
     private long _retryAt;
 
-    /// <summary>The attempt to resume under way: the new lanes, control then audio, or null when the server did not resume</summary>
-    private Task<Connection[]?>? _attempt;
+    /// <summary>The attempt to resume under way: the new lanes, or null when the server did not resume</summary>
+    private Task<Lanes?>? _attempt;
 
     /// <summary>Gives up the attempt under way</summary>
     private CancellationTokenSource? _abandon;
@@ -111,16 +108,16 @@ internal sealed class Link : IDisposable
     #region Constructor
 
     /// <summary>
-    /// Holds the lanes of the session <paramref name="welcome"/> opened and its timing
+    /// Holds the lanes of a session and its timing
     /// </summary>
     /// <param name="client">The client the connection belongs to</param>
     /// <param name="address">The URL of the control lane</param>
     /// <param name="window">The bytes a lane takes unread</param>
-    /// <param name="welcome">The <c>Welcome</c> of the session</param>
-    /// <param name="control">The control lane</param>
-    /// <param name="audio">The audio lane</param>
-    public Link(Client client, Uri address, ulong window, ControlMessage.Welcome welcome, Connection control, Connection audio)
+    /// <param name="lanes">The lanes of the session</param>
+    public Link(Client client, Uri address, ulong window, Lanes lanes)
     {
+        ControlMessage.Welcome welcome = lanes.Welcome;
+
         this._client = client;
         this._address = address;
         this._window = window;
@@ -128,8 +125,8 @@ internal sealed class Link : IDisposable
         this._token = welcome.ResumeToken;
         this._heartbeat = TimeSpan.FromMilliseconds(welcome.HeartbeatIntervalMs);
         this._grace = TimeSpan.FromMilliseconds(welcome.GraceMs);
-        this._control = control;
-        this._audio = audio;
+        this._control = lanes.Control;
+        this._audio = lanes.Audio;
     }
 
     #endregion
@@ -143,7 +140,7 @@ internal sealed class Link : IDisposable
     /// </summary>
     public void Turn()
     {
-        Connection[]? lanes;
+        Lanes? lanes;
 
         if (this._up)
         {
@@ -169,12 +166,23 @@ internal sealed class Link : IDisposable
                                    ?? new SessionResume { Token = this._token, Epoch = null, NextSequence = 0UL, TotalGrantedBytes = 0UL };
             CancellationTokenSource abandon = new CancellationTokenSource();
             this._abandon = abandon;
-            this._attempt = Task.Run(() => this.Handshake(resume, abandon.Token));
+            this._attempt = Task.Run(() =>
+            {
+                try
+                {
+                    return Lanes.Open(this._client, this._address, this._window, this._session, resume, abandon.Token);
+                }
+                finally
+                {
+                    // The control loop takes the outcome at its next turn
+                    Wakeup.Set();
+                }
+            });
             return;
         }
         if (!this._attempt.IsCompleted)
             return;
-        Task<Connection[]?> attempt = this._attempt;
+        Task<Lanes?> attempt = this._attempt;
         this._attempt = null;
         this._abandon!.Dispose();
         this._abandon = null;
@@ -195,8 +203,8 @@ internal sealed class Link : IDisposable
         }
         if (lanes is null)
             throw ClientException.Network($"the server did not resume session {this._session}");
-        this._control = lanes[0];
-        this._audio = lanes[1];
+        this._control = lanes.Control;
+        this._audio = lanes.Audio;
         this._up = true;
         this.Generation++;
         Log.Write(LogComponent.Middleware, LogLevel.Info,
@@ -419,13 +427,7 @@ internal sealed class Link : IDisposable
             this.Wait(false, Math.Min(this.Deadline, Client.After(Client.TurnWait)));
             return;
         }
-        this._client.ReportDeviceVolume(this, this.VolumeReturns);
-        if (this._client.FollowedVolume() is { } followed)
-        {
-            if (this.VolumeReturns)
-                Client.SendDeviceVolume(this, followed);
-            this._client.Gains.Set(followed.LeftGain, followed.RightGain);
-        }
+        this._client.AdoptDeviceVolume(this);
         if (this.VolumeReturns && config.ReportedVolume() is { } reported)
             Client.SendDeviceVolume(this, reported);
         config.EmbedderVolume?.Restore();
@@ -576,7 +578,7 @@ internal sealed class Link : IDisposable
             return null;
         try
         {
-            return lane.Next(false);
+            return lane.Next();
         }
         catch (ClientException failed) when (failed.Kind == ClientErrorKind.Network)
         {
@@ -597,90 +599,12 @@ internal sealed class Link : IDisposable
         {
             if (ended.IsCompletedSuccessfully && ended.Result is { } lanes)
             {
-                lanes[1].Dispose();
-                lanes[0].Dispose();
+                lanes.Audio.Dispose();
+                lanes.Control.Dispose();
             }
         }, TaskScheduler.Default);
         this._attempt = null;
         this._abandon = null;
-    }
-
-    /// <summary>
-    /// Resumes the session on new lanes, off the control loop: <c>Hello</c> with <paramref name="resume"/>, then,
-    /// when the server resumes it, the audio lane and <c>SessionReady</c>. What the server sends after
-    /// <c>SessionReady</c> stays on the lanes for the control loop
-    /// </summary>
-    /// <param name="resume">What the player holds of the session</param>
-    /// <param name="abandon">Gives the attempt up</param>
-    /// <returns>The control and audio lanes, null when the server did not resume the session</returns>
-    private Connection[]? Handshake(SessionResume resume, CancellationToken abandon)
-    {
-        AppConfig config = this._client.Config;
-        Connection? control = null;
-        Connection? audio = null;
-
-        try
-        {
-            ControlMessage.Welcome welcome;
-
-            control = Connection.Connect(this._address, "control", this._window, config.Cookie, config.CertificateCheck, abandon);
-            control.Send(this._client.Hello(resume));
-            welcome = Client.Welcomed(Poll(control, abandon));
-            if (!welcome.Resumed || welcome.Session != this._session)
-            {
-                control.Dispose();
-                return null;
-            }
-            audio = Connection.Connect(new Uri(this._address, PlayerPaths.Audio), "audio", this._window, config.Cookie, config.CertificateCheck, abandon);
-            audio.Send(new ControlMessage.AttachAudio { Session = this._session, AudioToken = welcome.AudioToken });
-            if (Poll(audio, abandon) is not ControlMessage.AudioAttached attached || attached.Session != this._session)
-                throw ClientException.Network("expected AudioAttached");
-            while (true)
-            {
-                ControlMessage message = Poll(control, abandon);
-
-                if (message is ControlMessage.SessionReady ready && ready.Session == this._session)
-                    return [control, audio];
-                if (message is not ControlMessage.Heartbeat heartbeat || heartbeat.Session != this._session)
-                    throw ClientException.Network($"expected SessionReady, received {message}");
-                control.Send(new ControlMessage.Heartbeat { Session = this._session, Nonce = heartbeat.Nonce });
-            }
-        }
-        catch
-        {
-            audio?.Dispose();
-            control?.Dispose();
-            throw;
-        }
-        finally
-        {
-            // The control loop takes the outcome at its next turn
-            Wakeup.Set();
-        }
-    }
-
-    /// <summary>
-    /// The next control message on <paramref name="lane"/>, within the handshake timeout
-    /// </summary>
-    /// <param name="lane">The lane</param>
-    /// <param name="abandon">Gives the wait up</param>
-    /// <returns>The message</returns>
-    private static ControlMessage Poll(Connection lane, CancellationToken abandon)
-    {
-        long deadline = Client.After(Client.HandshakeTimeout);
-
-        while (true)
-        {
-            if (lane.Next(false) is { } frame)
-                return frame.Control ?? throw ClientException.Network("audio before the session was ready");
-            if (Shutdown.Stopping)
-                throw ClientException.Shutdown();
-            if (abandon.IsCancellationRequested)
-                throw ClientException.Network("resume given up");
-            if (Client.Passed(deadline))
-                throw ClientException.Network("resume handshake timeout");
-            abandon.WaitHandle.WaitOne(s_handshakePoll);
-        }
     }
 
     #endregion

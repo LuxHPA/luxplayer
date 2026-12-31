@@ -81,9 +81,9 @@ public sealed class PackingTests
             PoolReceiver receiver = parts.Receiver;
             Produce(ledger, producer, TestSupport.PcmDescriptor(1), samples);
             Rig renderer = Rig.Create(Attach(receiver, validated, 4, VolumeMode.Fixed));
-            Bind(renderer, 1);
+            renderer.Bind(1);
             Assert.Null(renderer.Prepare(
-                new PrepareRequest(NewPcmBinding(1), PrepareMode.Content, OutputFrames.Pcm(new PcmFrames(4))),
+                new PrepareRequest(TestSupport.PcmBinding(), PrepareMode.Content, OutputFrames.Pcm(new PcmFrames(4))),
                 out PrepareResult result));
             Assert.Equal(PrepareOutcome.Batch, result.Outcome);
             Assert.False(result.Batch.IsDsd);
@@ -95,7 +95,7 @@ public sealed class PackingTests
             Assert.Null(PcmPacker.Pack(batch, destination, new PcmFrames(0), new PcmFrames(4)));
             Assert.Equal(expected, bytes);
             BatchId batchId = batch.Plan.Id;
-            Assert.Null(renderer.Commit(batchId, NewPcmBinding(1), OutputFrames.Pcm(new PcmFrames(4)), out _));
+            Assert.Null(renderer.Commit(batchId, TestSupport.PcmBinding(), OutputFrames.Pcm(new PcmFrames(4)), out _));
             renderer.Dispose();
             Assert.True(parts.Recover().Complete);
         }
@@ -120,9 +120,9 @@ public sealed class PackingTests
         PoolReceiver receiver = parts.Receiver;
         Produce(ledger, producer, TestSupport.PcmDescriptor(2), samples);
         Rig renderer = Rig.Create(Attach(receiver, validated, 3, VolumeMode.Fixed));
-        Bind(renderer, 1);
+        renderer.Bind(1);
         Assert.Null(renderer.Prepare(
-            new PrepareRequest(NewPcmBinding(1), PrepareMode.Content, OutputFrames.Pcm(new PcmFrames(3))),
+            new PrepareRequest(TestSupport.PcmBinding(), PrepareMode.Content, OutputFrames.Pcm(new PcmFrames(3))),
             out PrepareResult result));
         Assert.Equal(PrepareOutcome.Batch, result.Outcome);
         Assert.False(result.Batch.IsDsd);
@@ -256,11 +256,11 @@ public sealed class PackingTests
             ledger, producer, TestSupport.PcmDescriptor(3),
             [new CanonicalPcmFrame(1000, -1000), new CanonicalPcmFrame(2000, -2000), new CanonicalPcmFrame(3000, -3000), new CanonicalPcmFrame(4000, -4000)]);
         Rig renderer = Rig.Create(Attach(receiver, validated, 4, VolumeMode.Software));
-        Bind(renderer, 1);
+        renderer.Bind(1);
         renderer.SetPcmControls(new PcmControls(new FixedGain(0x08000), new FixedGain(0x04000)));
 
         Assert.Null(renderer.Prepare(
-            new PrepareRequest(NewPcmBinding(1), PrepareMode.Content, OutputFrames.Pcm(new PcmFrames(4))),
+            new PrepareRequest(TestSupport.PcmBinding(), PrepareMode.Content, OutputFrames.Pcm(new PcmFrames(4))),
             out PrepareResult result));
         Assert.Equal(PrepareOutcome.Batch, result.Outcome);
         Assert.False(result.Batch.IsDsd);
@@ -288,9 +288,9 @@ public sealed class PackingTests
         BatchId batchId = batch.Plan.Id;
         PcmBinding binding = batch.Plan.Binding;
 
-        Assert.Null(renderer.Commit(batchId, NewPcmBinding(1), OutputFrames.Pcm(new PcmFrames(0)), out _));
+        Assert.Null(renderer.Commit(batchId, TestSupport.PcmBinding(), OutputFrames.Pcm(new PcmFrames(0)), out _));
         Assert.Null(renderer.Prepare(
-            new PrepareRequest(NewPcmBinding(1), PrepareMode.Silence, OutputFrames.Pcm(new PcmFrames(4))),
+            new PrepareRequest(TestSupport.PcmBinding(), PrepareMode.Silence, OutputFrames.Pcm(new PcmFrames(4))),
             out PrepareResult sameResult));
         Assert.Equal(PrepareOutcome.Batch, sameResult.Outcome);
         Assert.False(sameResult.Batch.IsDsd);
@@ -319,11 +319,11 @@ public sealed class PackingTests
         Assert.Equal([0xf4, 0x01, 0, 0, 0x06, 0xff, 0xff, 0xff], offsetBytes.AsSpan(16, 8).ToArray());
         Assert.Equal([0xe8, 0x03, 0, 0, 0x0c, 0xfe, 0xff, 0xff], offsetBytes.AsSpan(24, 8).ToArray());
 
-        Assert.Null(renderer.Commit(batchId, NewPcmBinding(1), OutputFrames.Pcm(new PcmFrames(2)), out _));
+        Assert.Null(renderer.Commit(batchId, TestSupport.PcmBinding(), OutputFrames.Pcm(new PcmFrames(2)), out _));
         Assert.Equal(ContentPosition.Pcm(new PcmFrames(2)), renderer.Snapshot().Position.Content);
         Assert.Equal(2UL, renderer.Snapshot().Position.AcceptedTransport.Count);
         Assert.Null(renderer.Prepare(
-            new PrepareRequest(NewPcmBinding(1), PrepareMode.Content, OutputFrames.Pcm(new PcmFrames(2))),
+            new PrepareRequest(TestSupport.PcmBinding(), PrepareMode.Content, OutputFrames.Pcm(new PcmFrames(2))),
             out PrepareResult suffixResult));
         Assert.Equal(PrepareOutcome.Batch, suffixResult.Outcome);
         Assert.False(suffixResult.Batch.IsDsd);
@@ -347,7 +347,7 @@ public sealed class PackingTests
         Assert.Equal(0, allocated);
         Assert.Equal([0xdc, 0x05, 0, 0, 0x12, 0xfd, 0xff, 0xff], suffixBytes.AsSpan(8, 8).ToArray());
         Assert.Equal([0xd0, 0x07, 0, 0, 0x18, 0xfc, 0xff, 0xff], suffixBytes.AsSpan(16, 8).ToArray());
-        Assert.Null(renderer.Commit(batchId, NewPcmBinding(1), OutputFrames.Pcm(new PcmFrames(2)), out _));
+        Assert.Null(renderer.Commit(batchId, TestSupport.PcmBinding(), OutputFrames.Pcm(new PcmFrames(2)), out _));
         renderer.Dispose();
         Assert.True(parts.Recover().Complete);
     }
@@ -381,20 +381,6 @@ public sealed class PackingTests
             Assert.True(lease.TryWriteFrames(new PcmFrames((ulong)offset), frames.AsSpan(offset, 1)));
         Assert.Null(lease.Publish(new PcmFrames((ulong)frames.Length)));
         Assert.Null(producer.Finish(ProductionOutcome.Complete));
-    }
-
-    /// <summary>
-    /// Binds the renderer to <paramref name="endpoint"/> at 48 kHz
-    /// </summary>
-    private static void Bind(Rig renderer, ulong endpoint) => Assert.Null(renderer.BindEndpoint(NewPcmBinding(endpoint)));
-
-    /// <summary>
-    /// A 48 kHz PCM binding of <paramref name="endpoint"/>
-    /// </summary>
-    private static OutputBinding NewPcmBinding(ulong endpoint)
-    {
-        Assert.Null(SampleRate.Create(48_000, out SampleRate rate));
-        return OutputBinding.Pcm(new PcmBinding(new EndpointEpoch(endpoint), rate));
     }
 
     /// <summary>

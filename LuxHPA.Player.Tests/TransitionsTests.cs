@@ -73,18 +73,6 @@ public sealed class TransitionsTests
     }
 
     /// <summary>
-    /// The PCM binding of <paramref name="endpoint"/> at <paramref name="rate"/>
-    /// </summary>
-    /// <param name="endpoint">The endpoint epoch</param>
-    /// <param name="rate">Sample rate</param>
-    /// <returns>The binding</returns>
-    private static OutputBinding PcmBinding(ulong endpoint, uint rate)
-    {
-        Assert.Null(SampleRate.Create(rate, out SampleRate sampleRate));
-        return OutputBinding.Pcm(new PcmBinding(new EndpointEpoch(endpoint), sampleRate));
-    }
-
-    /// <summary>
     /// A content prepare of <paramref name="frames"/> PCM frames on the binding of <paramref name="endpoint"/> at
     /// <paramref name="rate"/>
     /// </summary>
@@ -93,7 +81,8 @@ public sealed class TransitionsTests
     /// <param name="frames">Most frames the batch may hold</param>
     /// <returns>The request</returns>
     private static PrepareRequest PcmRequest(ulong endpoint, uint rate, ulong frames) =>
-        new PrepareRequest(PcmBinding(endpoint, rate), PrepareMode.Content, OutputFrames.Pcm(new PcmFrames(frames)));
+        new PrepareRequest(
+            TestSupport.PcmBinding(endpoint, rate), PrepareMode.Content, OutputFrames.Pcm(new PcmFrames(frames)));
 
     /// <summary>
     /// Prepares <paramref name="request"/> and asserts it gives a PCM batch
@@ -167,11 +156,12 @@ public sealed class TransitionsTests
         Assert.Null(Renderer.AttachHeld(
             storage, receiver, new PlaybackEpoch(1), new EndpointEpoch(1), VolumeMode.Fixed, out Renderer? attached));
         Rig renderer = Rig.Create(attached);
-        Assert.Null(renderer.BindEndpoint(PcmBinding(1, 44_100)));
+        renderer.Bind(1, 44_100);
 
         PreparedBatch firstBatch = PreparePcm(renderer, PcmRequest(1, 44_100, 4));
         AssertContent(firstBatch, first, 101, 202);
-        Assert.Null(renderer.Commit(firstBatch.Plan.Id, PcmBinding(1, 44_100), OutputFrames.Pcm(new PcmFrames(4)), out _));
+        Assert.Null(
+            renderer.Commit(firstBatch.Plan.Id, TestSupport.PcmBinding(1, 44_100), OutputFrames.Pcm(new PcmFrames(4)), out _));
         Assert.Equal(4UL, renderer.Snapshot().Position.Content.Count);
 
         PreparedBatch pre = PreparePcm(renderer, PcmRequest(1, 44_100, 4096));
@@ -182,7 +172,7 @@ public sealed class TransitionsTests
         Assert.Null(retry.Plan.Content);
         Assert.Equal(2205, retry.Samples.Length);
         BatchId retryId = retry.Plan.Id;
-        OutputBinding retryBinding = PcmBinding(1, 44_100);
+        OutputBinding retryBinding = TestSupport.PcmBinding(1, 44_100);
         OutputFrames retryFrames = OutputFrames.Pcm(new PcmFrames(1000));
         long before = GC.GetAllocatedBytesForCurrentThread();
         CommitError? committed = renderer.Commit(retryId, retryBinding, retryFrames, out _);
@@ -191,10 +181,11 @@ public sealed class TransitionsTests
         Assert.Equal(4UL, renderer.Snapshot().Position.Content.Count);
 
         Assert.Null(renderer.InvalidateEndpoint(new EndpointEpoch(2)));
-        Assert.Null(renderer.BindEndpoint(PcmBinding(2, 44_100)));
+        renderer.Bind(2, 44_100);
         PreparedBatch preTail = PreparePcm(renderer, PcmRequest(2, 44_100, 4096));
         AssertSilence(preTail, 1205);
-        Assert.Null(renderer.Commit(preTail.Plan.Id, PcmBinding(2, 44_100), OutputFrames.Pcm(new PcmFrames(1205)), out _));
+        Assert.Null(
+            renderer.Commit(preTail.Plan.Id, TestSupport.PcmBinding(2, 44_100), OutputFrames.Pcm(new PcmFrames(1205)), out _));
         Assert.Equal(4UL, renderer.Snapshot().Position.Content.Count);
 
         Assert.Null(renderer.Prepare(PcmRequest(2, 44_100, 1), out PrepareResult required));
@@ -202,14 +193,14 @@ public sealed class TransitionsTests
         Assert.Equal(48_000U, required.Required.AsPcm?.Rate.Value);
 
         Assert.Null(renderer.InvalidateEndpoint(new EndpointEpoch(3)));
-        Assert.Null(renderer.BindEndpoint(PcmBinding(3, 48_000)));
+        renderer.Bind(3);
         PreparedBatch post = PreparePcm(renderer, PcmRequest(3, 48_000, 4096));
         AssertSilence(post, 2400);
         BatchId postId = post.Plan.Id;
         Assert.Null(renderer.InvalidatePlayback(new PlaybackEpoch(2)));
         Assert.Equal(
             CommitError.StaleBatch,
-            renderer.Commit(postId, PcmBinding(3, 48_000), OutputFrames.Pcm(new PcmFrames(2400)), out _));
+            renderer.Commit(postId, TestSupport.PcmBinding(3), OutputFrames.Pcm(new PcmFrames(2400)), out _));
         Assert.Null(renderer.SubmitExecution(
             new ExecutionCommand(new PlaybackEpoch(2), new CommandSeq(1), ExecutionAction.Resume)));
 
@@ -220,7 +211,8 @@ public sealed class TransitionsTests
 
         PreparedBatch second = PreparePcm(renderer, PcmRequest(3, 48_000, 4));
         AssertContent(second, replacement, 505, 606);
-        Assert.Null(renderer.Commit(second.Plan.Id, PcmBinding(3, 48_000), OutputFrames.Pcm(new PcmFrames(4)), out _));
+        Assert.Null(
+            renderer.Commit(second.Plan.Id, TestSupport.PcmBinding(3), OutputFrames.Pcm(new PcmFrames(4)), out _));
         Assert.Equal(new PlaybackEpoch(2), renderer.Snapshot().Position.Playback);
         renderer.Dispose();
         Assert.True(parts.Recover().Complete);
