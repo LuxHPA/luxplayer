@@ -27,7 +27,7 @@ internal sealed class Epoch
     #region Constants
 
     /// <summary>The most controls queued behind an action or volume change, the volume beside them</summary>
-    private const int MaxDeferred = 64;
+    internal const int MaxDeferred = 64;
 
     #endregion
 

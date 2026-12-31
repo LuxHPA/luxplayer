@@ -898,28 +898,44 @@ public sealed class MiddlewareSessionTests
         for (int volume = 2; volume <= 90; volume++)
             controls.Add(Volume(1, 1, volume));
         controls.Add(PauseFor(2, 0));
-        server.Handshake();
-        server.PrepareEpoch(1, Pcm(48_000));
-        server.HoldOutput();
-        for (ulong block = 0; block < 32; block++)
-            server.SendAudio(1, block, block * BlockUnits);
-        server.Send(new ControlMessage.Start { Session = s_session, Epoch = 1 });
-        server.ExpectStatus(PlaybackState.Playing);
-        server.AwaitPush();
+        PlayBlocked(server);
 
         server.SendTogether([.. controls]);
         server.AwaitPush();
         server.ReleaseOutput();
-        ExpectSoftwareVolume(1);
+        server.ExpectSoftwareVolume(1);
         server.ExpectResult(1, ControlPhase.Applied);
         server.ExpectResult(1, ControlPhase.Completed);
-        ExpectSoftwareVolume(90);
+        server.ExpectSoftwareVolume(90);
         server.ExpectResult(2, ControlPhase.Applied);
         server.ExpectResult(2, ControlPhase.Completed);
+    }
 
-        void ExpectSoftwareVolume(int neutral) => Assert.Equal(
-            Client.NeutralGain(neutral, ProtocolLimits.SoftwareVolumeMinDb, 0.0),
-            server.Expect<ControlMessage.VolumeApplied>().LeftGainQ16_16);
+    /// <summary>
+    /// A full control queue answers the control it has no room for, plays those it holds, and still takes the latest
+    /// volume
+    /// </summary>
+    [Fact]
+    public void AFullControlQueueRejectsAControlAndKeepsTheVolume()
+    {
+        using FakeServer server = FakeServer.Start(Stdout(48_000));
+        List<ControlMessage> controls = [Volume(1, 1, 1)];
+
+        for (ulong command = 1; command <= Epoch.MaxDeferred + 1; command++)
+            controls.Add(PauseFor(command, 0));
+        controls.Add(Volume(1, 1, 2));
+        PlayBlocked(server);
+
+        server.SendTogether([.. controls]);
+        Assert.Equal(ErrorCode.BufferOverflow, server.ExpectResult(Epoch.MaxDeferred + 1, ControlPhase.Rejected).Error);
+        server.ReleaseOutput();
+        server.ExpectSoftwareVolume(1);
+        for (ulong command = 1; command <= Epoch.MaxDeferred; command++)
+        {
+            server.ExpectResult(command, ControlPhase.Applied);
+            server.ExpectResult(command, ControlPhase.Completed);
+        }
+        server.ExpectSoftwareVolume(2);
     }
 
     /// <summary>
@@ -1202,6 +1218,22 @@ public sealed class MiddlewareSessionTests
     private static ControlMessage.PauseFor PauseFor(ulong commandId, uint durationMs)
     {
         return new ControlMessage.PauseFor { Session = s_session, Epoch = 1, CommandId = commandId, DurationMs = durationMs };
+    }
+
+    /// <summary>
+    /// Plays an epoch of PCM on <paramref name="server"/> until its output blocks
+    /// </summary>
+    /// <param name="server">The server</param>
+    private static void PlayBlocked(FakeServer server)
+    {
+        server.Handshake();
+        server.PrepareEpoch(1, Pcm(48_000));
+        server.HoldOutput();
+        for (ulong block = 0; block < 32; block++)
+            server.SendAudio(1, block, block * BlockUnits);
+        server.Send(new ControlMessage.Start { Session = s_session, Epoch = 1 });
+        server.ExpectStatus(PlaybackState.Playing);
+        server.AwaitPush();
     }
 
     /// <summary>
@@ -1704,6 +1736,18 @@ public sealed class MiddlewareSessionTests
             Assert.Equal(new WireU64(commandId), result.CommandId);
             Assert.Equal(phase, result.Phase);
             return result;
+        }
+
+        /// <summary>
+        /// The next message, as <see cref="Expect{T}"/> takes it, which must apply <paramref name="neutral"/> as the
+        /// software volume
+        /// </summary>
+        /// <param name="neutral">The neutral volume</param>
+        public void ExpectSoftwareVolume(int neutral)
+        {
+            Assert.Equal(
+                Client.NeutralGain(neutral, ProtocolLimits.SoftwareVolumeMinDb, 0.0),
+                this.Expect<ControlMessage.VolumeApplied>().LeftGainQ16_16);
         }
 
         /// <summary>
