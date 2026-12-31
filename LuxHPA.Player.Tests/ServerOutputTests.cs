@@ -34,7 +34,7 @@ public sealed class ServerOutputTests
         Assert.Equal(OutputTarget.Stdout, applied.Output);
         Assert.Same(local.Logs, applied.Logs);
         Assert.Equal("luxplayer-0123456789abcdef", applied.PlayerId);
-        Assert.Equal([96_000u, 88_200u, 48_000u, 44_100u, 32_000u, 24_000u, 22_500u, 16_000u, 12_000u, 11_025u, 8_000u], applied.Rates);
+        Assert.Equal([96_000u, 88_200u, 48_000u, 44_100u, 32_000u, 24_000u, 22_050u, 16_000u, 12_000u, 11_025u, 8_000u], applied.Rates);
         Assert.Equal(BitstreamMode.Native16, applied.Stdout.DsdMode);
         Assert.True(applied.DeclaresDsd);
         Assert.Equal(4096UL * 1024, applied.OutputBytes);
