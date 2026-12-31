@@ -307,7 +307,8 @@ public sealed class ControlsTests
         Assert.Equal(new RecordCount(1), extracted.Work);
         Assert.True(extracted.Pending);
         Assert.Equal(
-            new ExecutionSnapshot(ExecutionState.Running, new CommandSeq(0), new CommandSeq(0), null, null, false),
+            new ExecutionSnapshot(
+                ExecutionState.Running, new CommandSeq(0), new CommandSeq(0), null, null, false, false),
             running.ExecutionSnapshot());
         Assert.Null(owner.TrySend(Command(1, OrderedAction.FromPcm(PcmControls.Unity))));
         Assert.Null(owner.TrySend(Command(2, OrderedAction.FromExecution(ExecutionAction.Resume))));

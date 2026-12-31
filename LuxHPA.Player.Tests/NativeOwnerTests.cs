@@ -645,6 +645,11 @@ public sealed class NativeOwnerTests
         {
             this.Calls++;
             this.Writes++;
+            if (this._device.Holds)
+            {
+                this.Blocked = true;
+                return 0;
+            }
             ulong taken = Math.Min((ulong)frames.Length / this.Opened.FrameBytes, this.Free);
             this._queued += taken;
             int start = (int)Math.Min(this.Written * this.Opened.FrameBytes, (ulong)this.Start.Length);
@@ -706,10 +711,16 @@ public sealed class NativeOwnerTests
         public OutputFailure? SetVolume(int leftGain, int rightGain, out HardwareLevel level)
         {
             level = default;
-            if (this._device.Level is null)
+            if (this._device.Level is not { } held)
                 return new OutputFailure(OutputStatus.Volume, "no control");
-            this._device.Level = Math.Max(leftGain, rightGain);
-            level = new HardwareLevel(LevelKind.Steps, leftGain, rightGain, 0, ProtocolLimits.UnityGainQ16_16, false);
+            if (this._device.Volume == VolumeAnswer.Fails)
+                return new OutputFailure(OutputStatus.Native, "the control does not answer");
+            if (this._device.Volume == VolumeAnswer.Takes)
+                this._device.Level = held = Math.Max(leftGain, rightGain);
+            level = new HardwareLevel(LevelKind.Steps, held, held, 0, ProtocolLimits.UnityGainQ16_16, false)
+            {
+                Refused = this._device.Volume == VolumeAnswer.Refuses,
+            };
             return null;
         }
 
@@ -743,6 +754,12 @@ public sealed class NativeOwnerTests
         /// Writes into the ring
         /// </summary>
         public ulong Writes { get; private set; }
+
+        /// <summary>
+        /// Whether a write found the device holding its outputs: the renderer keeps that batch, and every control behind
+        /// it, until the device takes frames again
+        /// </summary>
+        public bool Blocked { get; private set; }
 
         /// <summary>
         /// Turns of the ring the owner opened
@@ -837,9 +854,19 @@ public sealed class NativeOwnerTests
         public bool Plays { get; set; }
 
         /// <summary>
+        /// Whether its outputs take none of the frames written, whatever room they report
+        /// </summary>
+        public bool Holds { get; set; }
+
+        /// <summary>
         /// The gain its volume control holds, null without a control
         /// </summary>
         public int? Level { get; set; }
+
+        /// <summary>
+        /// How its volume control answers a write
+        /// </summary>
+        public VolumeAnswer Volume { get; set; }
 
         /// <summary>
         /// The highest <see cref="Level"/> content was written at, null while none was
@@ -870,6 +897,27 @@ public sealed class NativeOwnerTests
             output = this.Last;
             return null;
         }
+    }
+
+    /// <summary>
+    /// How the volume control of a device answers a write
+    /// </summary>
+    internal enum VolumeAnswer
+    {
+        /// <summary>
+        /// It takes the level
+        /// </summary>
+        Takes,
+
+        /// <summary>
+        /// It rejects the level and reads back the one it held
+        /// </summary>
+        Refuses,
+
+        /// <summary>
+        /// The write fails with nothing read back
+        /// </summary>
+        Fails,
     }
 
     /// <summary>

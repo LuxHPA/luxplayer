@@ -177,6 +177,11 @@ internal sealed class OutputCoordinator : IEndpointPowerPort
     /// </summary>
     private bool _awaitsVolume;
 
+    /// <summary>
+    /// Whether the open output has its volume
+    /// </summary>
+    private bool _hasVolume;
+
     #endregion
 
     #region Constructor
@@ -364,7 +369,11 @@ internal sealed class OutputCoordinator : IEndpointPowerPort
     /// <summary>
     /// Lets the executor start: the open output has its volume
     /// </summary>
-    public void VolumeWritten() => this._awaitsVolume = false;
+    public void VolumeWritten()
+    {
+        this._awaitsVolume = false;
+        this._hasVolume = this._nativeOpen;
+    }
 
     /// <summary>
     /// One turn of the output: reads one event from the owner, serves the parked
@@ -491,6 +500,7 @@ internal sealed class OutputCoordinator : IEndpointPowerPort
                     return CoordinatorError.FromEndpoint(EndpointError.Of(EndpointErrorKind.InvalidInput));
                 this._parked = polled.Executor;
                 this._nativeOpen = false;
+                this._hasVolume = false;
                 this._parkedReceivedAt = now;
                 this._closeDone = true;
                 this._format = polled.Format;
@@ -511,6 +521,7 @@ internal sealed class OutputCoordinator : IEndpointPowerPort
             case EndpointEventKind.Closed:
                 this.Opened = null;
                 this._nativeOpen = false;
+                this._hasVolume = false;
                 this._stopSent = false;
                 this._closeDone = true;
                 return null;
@@ -518,6 +529,7 @@ internal sealed class OutputCoordinator : IEndpointPowerPort
                 EndpointError lost = polled.Failure!.Value;
                 this._nativeFailure = lost;
                 this._nativeOpen = false;
+                this._hasVolume = false;
                 this._closeDone = true;
                 this.TakeFailure(lost, model, owner);
                 return null;
@@ -966,6 +978,11 @@ internal sealed class OutputCoordinator : IEndpointPowerPort
     /// Whether the open output waits for its volume to start
     /// </summary>
     public bool VolumeDue => this._awaitsVolume && this._nativeOpen;
+
+    /// <summary>
+    /// Whether the open output has taken no volume since it opened: its device is at a level of its own
+    /// </summary>
+    public bool VolumeOwed => this._nativeOpen && !this._hasVolume;
 
     #endregion
 

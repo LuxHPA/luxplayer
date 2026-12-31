@@ -118,6 +118,11 @@ internal sealed partial class Renderer : IDisposable
     private HardwareLevel? _hardwareLevel;
 
     /// <summary>
+    /// The last hardware volume did not reach the control
+    /// </summary>
+    private bool _hardwareVolumeFailed;
+
+    /// <summary>
     /// Sequences up to this one are obsolete
     /// </summary>
     private CommandSeq? _cutoff;
@@ -293,9 +298,14 @@ internal sealed partial class Renderer : IDisposable
     public bool ControlCovered(CommandSeq sequence) => this._cutoff is { } limit && sequence.Value <= limit.Value;
 
     /// <summary>
-    /// Records what the hardware control holds after a hardware volume write
+    /// Records what a hardware volume write left on the hardware control
     /// </summary>
-    public void RecordHardwareLevel(HardwareLevel? level) => this._hardwareLevel = level;
+    /// <param name="result">The answer of the native owner</param>
+    public void RecordHardwareVolume(HardwareVolumeResult result)
+    {
+        this._hardwareLevel = result.Level;
+        this._hardwareVolumeFailed = result.Failed;
+    }
 
     /// <summary>
     /// Applies one ordered control command for one pump credit. Execution commands use
@@ -413,6 +423,7 @@ internal sealed partial class Renderer : IDisposable
             this._binding = null;
             // The level read on the previous endpoint does not hold for the next one
             this._hardwareLevel = null;
+            this._hardwareVolumeFailed = false;
             this._timeline.InvalidatePrefix();
             this._pendingBoundary = null;
             this._position.InvalidateEndpoint(request.Endpoint);
@@ -493,7 +504,8 @@ internal sealed partial class Renderer : IDisposable
     /// Current execution state of the renderer
     /// </summary>
     public ExecutionSnapshot ExecutionSnapshot() => new ExecutionSnapshot(
-        this._execution, this._lastOrderedApplied, this._lastApplied, this._lastSkip, this._hardwareLevel, this.PlayerSilence);
+        this._execution, this._lastOrderedApplied, this._lastApplied, this._lastSkip, this._hardwareLevel,
+        this._hardwareVolumeFailed, this.PlayerSilence);
 
     /// <summary>
     /// Detaches the renderer, in O(1): it only marks the storage dirty. The receiver

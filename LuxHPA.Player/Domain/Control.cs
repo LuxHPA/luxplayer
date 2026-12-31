@@ -332,11 +332,13 @@ internal readonly record struct SkipResult(CommandSeq Sequence, ControlFrames Re
 /// <param name="LastApplied">Last execution action applied, timed holds included</param>
 /// <param name="LastSkip">Outcome of the last skip that completed or was replaced</param>
 /// <param name="HardwareLevel">What the hardware control held after the last hardware volume applied</param>
+/// <param name="HardwareVolumeFailed">The last hardware volume did not reach the control, which holds a level of its
+/// own</param>
 /// <param name="PlayerSilence">The player outputs silence for volume 0: software volume, or hardware volume whose
 /// control does not hold a mute</param>
 internal readonly record struct ExecutionSnapshot(
     ExecutionState State, CommandSeq? LastOrderedApplied, CommandSeq? LastApplied,
-    SkipResult? LastSkip, LuxHPA.Output.HardwareLevel? HardwareLevel, bool PlayerSilence);
+    SkipResult? LastSkip, LuxHPA.Output.HardwareLevel? HardwareLevel, bool HardwareVolumeFailed, bool PlayerSilence);
 
 /// <summary>
 /// What an ordered control applies
@@ -660,7 +662,13 @@ internal readonly record struct HardwareVolumeRequest(CommandSeq Sequence, Contr
 /// <param name="Error">The status of <see cref="LuxHPA.Output.Output.SetVolume"/> when the write failed; null on
 /// success</param>
 internal readonly record struct HardwareVolumeResult(
-    HardwareVolumeRequest Request, LuxHPA.Output.HardwareLevel? Level, LuxHPA.Output.OutputStatus? Error);
+    HardwareVolumeRequest Request, LuxHPA.Output.HardwareLevel? Level, LuxHPA.Output.OutputStatus? Error)
+{
+    /// <summary>
+    /// The volume did not reach the control: the write failed, or the device rejected it
+    /// </summary>
+    public bool Failed => this.Error is not null || this.Level is { Refused: true };
+}
 
 /// <summary>
 /// Writes hardware volume on the native owner's thread, through <see cref="LuxHPA.Output.Output.SetVolume"/>

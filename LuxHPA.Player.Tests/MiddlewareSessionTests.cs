@@ -1032,6 +1032,71 @@ public sealed class MiddlewareSessionTests
     }
 
     /// <summary>
+    /// A device whose volume does not reach its control plays nothing at the level it holds: the epoch fails to
+    /// prepare
+    /// </summary>
+    /// <param name="refuses">Whether the control rejects the level, or the write fails</param>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ADeviceThatDoesNotTakeItsFirstVolumeStaysSilent(bool refuses)
+    {
+        NativeOwnerTests.FakeDevice device = FakeDevices.Dac("dac", ProtocolLimits.UnityGainQ16_16);
+        FakeDevices devices = new FakeDevices { Current = device };
+
+        device.Volume = refuses ? NativeOwnerTests.VolumeAnswer.Refuses : NativeOwnerTests.VolumeAnswer.Fails;
+        using FakeServer server = FakeServer.Start(FakeDevices.Output with { Volume = VolumeControl.Hardware }, devices);
+        server.Handshake();
+        server.Send(Prepare(s_session, 1, Pcm(48_000)));
+        Assert.Equal(ErrorCode.DeviceOpenFailed, server.Expect<ControlMessage.PrepareFailed>().Code);
+        Assert.True(SpinWait.SpinUntil(() => device.Last!.Disposed, 10_000), "the output did not close");
+        Assert.Null(device.Heard);
+    }
+
+    /// <summary>
+    /// A device that comes back during an epoch and does not take the volume plays nothing at the level it holds: the
+    /// epoch fails
+    /// </summary>
+    [Fact]
+    public void ADeviceThatReturnsAndDoesNotTakeTheVolumeStaysSilent()
+    {
+        NativeOwnerTests.FakeDevice device = FakeDevices.Dac("dac", 0);
+        NativeOwnerTests.FakeDevice returned = FakeDevices.Dac("dac", ProtocolLimits.UnityGainQ16_16);
+        FakeDevices devices = new FakeDevices { Current = device };
+        using FakeServer server = FakeServer.Start(FakeDevices.Output with { Volume = VolumeControl.Hardware }, devices);
+
+        PlayOnDevice(server, device);
+        returned.Volume = NativeOwnerTests.VolumeAnswer.Refuses;
+        devices.Current = returned;
+        device.Last!.LostStatus = OutputStatus.Lost;
+        Assert.Equal(ErrorCode.DeviceIo, server.Expect<ControlMessage.Error>().Code);
+        Assert.True(SpinWait.SpinUntil(() => returned.Last!.Disposed, 10_000), "the output did not close");
+        Assert.Null(returned.Heard);
+    }
+
+    /// <summary>
+    /// An output that took its volume plays on, and into the next epoch, when its control rejects a later one: the
+    /// server gets the level the control holds
+    /// </summary>
+    [Fact]
+    public void AVolumeRejectedAfterTheFirstLeavesTheOutputPlaying()
+    {
+        NativeOwnerTests.FakeDevice device = FakeDevices.Dac("dac", 0);
+        using FakeServer server = FakeServer.Start(
+            FakeDevices.Output with { Volume = VolumeControl.Hardware }, new FakeDevices { Current = device });
+
+        PlayOnDevice(server, device);
+        device.Volume = NativeOwnerTests.VolumeAnswer.Refuses;
+        server.Send(Volume(1, FakeDevices.Quiet / 2));
+        Assert.Equal(
+            FakeDevices.Quiet, ((DeviceVolume.Steps)server.Expect<ControlMessage.VolumeApplied>().Device!).Left);
+        server.Send(new ControlMessage.Stop { Session = s_session, Epoch = 1 });
+        server.Expect<ControlMessage.Stopped>();
+        server.PrepareEpoch(2, Pcm(48_000));
+        Assert.Equal(1, device.Opens);
+    }
+
+    /// <summary>
     /// The default of the system moves between two epochs: the output that opens for the next one opens on a device
     /// the player read, at volume 0
     /// </summary>

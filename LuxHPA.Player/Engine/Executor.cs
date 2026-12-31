@@ -118,7 +118,7 @@ internal sealed class Executor
                     {
                         // The native owner writes the volume; its answer is recorded once it
                         // comes. A failed write is a volume problem only: the native owner logged
-                        // it, and playback goes on with no level read back.
+                        // it, and an output that took its first volume plays on.
                         if (volume is null)
                             break;
                         HardwareVolumeRequest request = new HardwareVolumeRequest(
@@ -128,7 +128,7 @@ internal sealed class Executor
                             break;
                         if (answer.Request != request)
                             return ControlError.Of(ControlErrorKind.Protocol);
-                        this.Renderer.RecordHardwareLevel(answer.Error is null ? answer.Level : null);
+                        this.Renderer.RecordHardwareVolume(answer);
                     }
                     if (this.Renderer.ApplyOrderedAt(command, now) is { } error)
                         return error;

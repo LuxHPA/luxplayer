@@ -239,7 +239,8 @@ internal sealed class OutputRun
     /// application, which owns the volume, or else the last acknowledged volume, zero until the server sends one,
     /// so the epoch stays silent until then. A gain the application set while no epoch ran stays pending, and the
     /// pending controls acknowledge it. On DSD software volume 0 plays silence and any other gain leaves the stream
-    /// at full scale. Fixed volume ignores the gain.
+    /// at full scale. Fixed volume ignores the gain. The device of an output that has just opened holds a level of its
+    /// own: a first hardware volume that does not reach it is an error, and nothing plays.
     /// </summary>
     /// <param name="fail">Builds the exception thrown for an error text</param>
     public void ApplyVolume(Func<string, ClientException> fail)
@@ -249,6 +250,7 @@ internal sealed class OutputRun
         CommandSeq sequence;
         SessionError? queued;
         long deadline;
+        bool applied;
 
         if (this._config.Volume == VolumeMode.Software)
         {
@@ -265,7 +267,7 @@ internal sealed class OutputRun
         if (queued is { } queueError)
             throw fail(queueError.ToString());
         deadline = Client.After(Client.ApplyTimeout);
-        while (!this._model.OutputOrderedApplied(sequence))
+        while (!(applied = this._model.OutputOrderedApplied(sequence)))
         {
             if (this.Drive() is { } driveError)
                 throw fail(driveError);
@@ -276,6 +278,10 @@ internal sealed class OutputRun
             }
             Wakeup.Wait(Client.IoWait);
         }
+        // An output lost meanwhile gets the volume again when it reopens
+        if (this._config.Volume == VolumeMode.Hardware && this._coordinator.VolumeOwed
+            && (!applied || this._model.OutputExecution is { HardwareVolumeFailed: true }))
+            throw fail("the device did not take the volume");
         this._coordinator.VolumeWritten();
     }
 
