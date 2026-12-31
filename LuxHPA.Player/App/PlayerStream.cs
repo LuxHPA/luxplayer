@@ -37,6 +37,7 @@ public enum StreamEncoding
 /// <param name="Dsd">The DSD storage, for <see cref="StreamEncoding.Dop"/> and
 /// <see cref="StreamEncoding.NativeDsd"/></param>
 /// <param name="DsdBitRate">DSD bits per second per channel, for DSD</param>
-/// <param name="Underruns">Times the ring ran empty while the output was playing, since it opened</param>
+/// <param name="Underruns">Times the ring ran empty while the output was playing, and on Android the device ran dry,
+/// since the output opened</param>
 public sealed record PlayerStream(
     uint Rate, StreamEncoding Encoding, PcmFormat? Pcm, DsdFormat? Dsd, uint? DsdBitRate, ulong Underruns);
