@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Simone Filippini <info@simonefilippini.it>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-using LuxHPA.Player.Middleware;
+using LuxHPA.Player.Configuration;
 using LuxHPA.Protocol;
 
 namespace LuxHPA.Player.Tests;
@@ -12,7 +12,33 @@ namespace LuxHPA.Player.Tests;
 /// </summary>
 public sealed class DeviceScaleTests
 {
+    #region Static fields
+
+    /// <summary>
+    /// The range of a DAC that goes down to the lowest level a gain tells apart from mute
+    /// </summary>
+    private static readonly DeviceScale s_dac = new DeviceScale(-96.0, 0.0);
+
+    #endregion
+
     #region Public methods
+
+    /// <summary>
+    /// Every neutral volume goes to its level and back
+    /// </summary>
+    /// <param name="bottom">The level of neutral volume 0 in dB</param>
+    /// <param name="top">The level of the top neutral volume in dB</param>
+    [Theory]
+    [InlineData(-96.0, 0.0)]
+    [InlineData(ProtocolLimits.SoftwareVolumeMinDb, 0.0)]
+    [InlineData(-80.5, -2.0)]
+    public void EveryNeutralVolumeGoesToItsLevelAndBack(double bottom, double top)
+    {
+        DeviceScale scale = new DeviceScale(bottom, top);
+
+        for (int volume = 0; volume <= ProtocolLimits.MaxVolume; volume++)
+            Assert.Equal(volume, scale.VolumeOf(scale.Db(volume)));
+    }
 
     /// <summary>
     /// Every neutral volume reads back as itself from the level a decibel control reads back
@@ -25,7 +51,7 @@ public sealed class DeviceScaleTests
         for (int volume = 0; volume <= ProtocolLimits.MaxVolume; volume++)
         {
             int centiDb = (int)Math.Round((-96.0 + volume * 0.96) * 100.0);
-            Assert.Equal(volume, Client.NeutralVolume(centiDb / 100.0, -96.0, 0.0));
+            Assert.Equal(volume, s_dac.VolumeOf(centiDb / 100.0));
         }
     }
 
@@ -37,8 +63,8 @@ public sealed class DeviceScaleTests
     {
         for (int volume = 0; volume <= ProtocolLimits.MaxVolume; volume++)
         {
-            int gain = Client.NeutralGain(volume, ProtocolLimits.SoftwareVolumeMinDb, 0.0);
-            Assert.Equal(volume, Client.NeutralVolume(Decibels(gain), ProtocolLimits.SoftwareVolumeMinDb, 0.0));
+            int gain = DeviceScale.Software.Gain(volume);
+            Assert.Equal(volume, DeviceScale.Software.VolumeOf(Decibels(gain)));
         }
     }
 
@@ -54,7 +80,7 @@ public sealed class DeviceScaleTests
         // themselves through their gain
         for (int volume = 0; volume <= ProtocolLimits.MaxVolume; volume++)
         {
-            int back = Client.NeutralVolume(Decibels(Client.NeutralGain(volume, -96.0, 0.0)), -96.0, 0.0);
+            int back = s_dac.VolumeOf(Decibels(s_dac.Gain(volume)));
             Assert.InRange(back, 0, volume);
             if (volume >= 23)
                 Assert.Equal(volume, back);
@@ -67,10 +93,11 @@ public sealed class DeviceScaleTests
     [Fact]
     public void TheEndsOfTheScaleAreItsRangeAndUnityAtTheTop()
     {
-        Assert.Equal(ProtocolLimits.UnityGainQ16_16, Client.NeutralGain(ProtocolLimits.MaxVolume, -96.0, 0.0));
-        Assert.Equal(65, Client.NeutralGain(0, ProtocolLimits.SoftwareVolumeMinDb, 0.0));
-        Assert.Equal(0, Client.NeutralVolume(double.NegativeInfinity, -96.0, 0.0));
-        Assert.Equal(ProtocolLimits.MaxVolume, Client.NeutralVolume(0.0, -96.0, 0.0));
+        Assert.Equal(ProtocolLimits.UnityGainQ16_16, s_dac.Gain(ProtocolLimits.MaxVolume));
+        Assert.Equal(1, s_dac.Gain(0));
+        Assert.Equal(65, DeviceScale.Software.Gain(0));
+        Assert.Equal(0, s_dac.VolumeOf(double.NegativeInfinity));
+        Assert.Equal(ProtocolLimits.MaxVolume, s_dac.VolumeOf(0.0));
     }
 
     /// <summary>
@@ -79,8 +106,10 @@ public sealed class DeviceScaleTests
     [Fact]
     public void OnAScaleOfASingleLevelAnyLevelButMinusInfinityIsTheTop()
     {
-        Assert.Equal(ProtocolLimits.MaxVolume, Client.NeutralVolume(-30.0, -20.0, -20.0));
-        Assert.Equal(0, Client.NeutralVolume(double.NegativeInfinity, -20.0, -20.0));
+        DeviceScale scale = new DeviceScale(-20.0, -20.0);
+
+        Assert.Equal(ProtocolLimits.MaxVolume, scale.VolumeOf(-30.0));
+        Assert.Equal(0, scale.VolumeOf(double.NegativeInfinity));
     }
 
     #endregion

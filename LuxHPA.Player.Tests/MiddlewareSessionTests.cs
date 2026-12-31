@@ -799,7 +799,7 @@ public sealed class MiddlewareSessionTests
         });
         volume = server.Expect<ControlMessage.VolumeApplied>();
         // The neutral volume sets the gain on the software scale
-        Assert.Equal(Client.NeutralGain(50, ProtocolLimits.SoftwareVolumeMinDb, 0.0), volume.LeftGainQ16_16);
+        Assert.Equal(DeviceScale.Software.Gain(50), volume.LeftGainQ16_16);
 
         // A pause, a skip queued behind it and the Stop arrive together: the Stop supersedes the running pause, the
         // pause it replaces and the skip, before its Stopped
@@ -1746,7 +1746,7 @@ public sealed class MiddlewareSessionTests
         public void ExpectSoftwareVolume(int neutral)
         {
             Assert.Equal(
-                Client.NeutralGain(neutral, ProtocolLimits.SoftwareVolumeMinDb, 0.0),
+                DeviceScale.Software.Gain(neutral),
                 this.Expect<ControlMessage.VolumeApplied>().LeftGainQ16_16);
         }
 

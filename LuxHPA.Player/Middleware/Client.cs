@@ -167,11 +167,11 @@ internal sealed class Client
     #region Fields
 
     /// <summary>
-    /// The range of the latest level of the ALSA mixer control the client read, in hundredths of a dB: the
-    /// device scale hardware volume maps the neutral volume of the music server onto. Null until the first read, and with
-    /// the backends that report no level of their own
+    /// The range of the latest level of the ALSA mixer control the client read: the device scale hardware volume maps
+    /// the neutral volume of the music server onto. Null until the first read, and with the backends that report no
+    /// level of their own
     /// </summary>
-    private DeviceRange? _deviceRange;
+    private DeviceScale? _deviceScale;
 
     /// <summary>The pause before the next reconnection</summary>
     private TimeSpan _backoff;
@@ -411,7 +411,7 @@ internal sealed class Client
     {
         if (!this.FollowsDevice || NativeEvents.TakeFollowedVolume() is not { } followed)
             return null;
-        this._deviceRange = new DeviceRange(followed.MinimumCentiDb, followed.MaximumCentiDb);
+        this._deviceScale = DeviceScale.Of(followed);
         if (link.VolumeReturns)
             SendDeviceVolume(link, followed);
         return followed;
@@ -453,42 +453,6 @@ internal sealed class Client
     }
 
     /// <summary>
-    /// The 16.16 gain of a neutral volume on a device scale, linear in dB from <paramref name="minimumDb"/> at 0 to
-    /// <paramref name="maximumDb"/>, at most 0 dB, at <see cref="ProtocolLimits.MaxVolume"/>; rounded down, so that
-    /// it sets at most the level of the volume
-    /// </summary>
-    /// <param name="volume">The neutral volume</param>
-    /// <param name="minimumDb">The bottom of the scale in dB</param>
-    /// <param name="maximumDb">The top of the scale in dB</param>
-    /// <returns>The gain, 16.16 fixed point</returns>
-    internal static int NeutralGain(int volume, double minimumDb, double maximumDb)
-    {
-        double decibels = minimumDb + volume * (maximumDb - minimumDb) / ProtocolLimits.MaxVolume;
-        return (int)Math.Floor(Math.Pow(10.0, decibels / 20.0) * FixedGain.Unity.Raw);
-    }
-
-    /// <summary>
-    /// The neutral volume of a level on the device scale of <see cref="NeutralGain"/>: where it lies between
-    /// <paramref name="minimumDb"/> and <paramref name="maximumDb"/>, rounded and within 0 to
-    /// <see cref="ProtocolLimits.MaxVolume"/>. Minus infinity is 0; on a scale of a single level any other level is
-    /// the top
-    /// </summary>
-    /// <param name="decibels">The level in dB</param>
-    /// <param name="minimumDb">The bottom of the scale in dB</param>
-    /// <param name="maximumDb">The top of the scale in dB</param>
-    /// <returns>The neutral volume</returns>
-    internal static int NeutralVolume(double decibels, double minimumDb, double maximumDb)
-    {
-        if (double.IsNegativeInfinity(decibels))
-            return 0;
-        if (maximumDb <= minimumDb)
-            return ProtocolLimits.MaxVolume;
-        double volume = Math.Round((decibels - minimumDb) / (maximumDb - minimumDb) * ProtocolLimits.MaxVolume,
-            MidpointRounding.AwayFromZero);
-        return (int)Math.Clamp(volume, 0, ProtocolLimits.MaxVolume);
-    }
-
-    /// <summary>
     /// Tells the server of a level the hardware control took outside the player, as its neutral volume on the range
     /// of the control: that of the quieter channel the control reads back, or for a control without a dB scale that
     /// of the quieter gain the player adopts; 0 when muted or at minus infinity
@@ -511,8 +475,7 @@ internal sealed class Client
                 : Math.Min(level.Left, level.Right) / 100.0;
         else
             decibels = gain > 0 ? 20.0 * Math.Log10((double)gain / FixedGain.Unity.Raw) : double.NegativeInfinity;
-        int volume = NeutralVolume(decibels, followed.MinimumCentiDb / 100.0, followed.MaximumCentiDb / 100.0);
-        SendDeviceVolume(link, new VolumeReport(volume, device));
+        SendDeviceVolume(link, new VolumeReport(DeviceScale.Of(followed).VolumeOf(decibels), device));
     }
 
     /// <summary>
@@ -561,8 +524,7 @@ internal sealed class Client
     /// <returns>The control to apply: other messages as they are</returns>
     public ControlMessage ApplyMusicServerVolume(ControlMessage message)
     {
-        double minimumDb;
-        double maximumDb;
+        DeviceScale scale;
         int gain;
 
         if (message is not ControlMessage.Volume level)
@@ -579,20 +541,12 @@ internal sealed class Client
         if (level.Fixed)
             return level;
         if (this.Config.Volume == VolumeMode.Software)
-        {
-            minimumDb = ProtocolLimits.SoftwareVolumeMinDb;
-            maximumDb = 0.0;
-        }
-        else if (this.Config.Volume == VolumeMode.Hardware && this._deviceRange is { } range)
-        {
-            minimumDb = range.MinimumCentiDb / 100.0;
-            maximumDb = range.MaximumCentiDb / 100.0;
-        }
+            scale = DeviceScale.Software;
+        else if (this.Config.Volume == VolumeMode.Hardware && this._deviceScale is { } device)
+            scale = device;
         else
-        {
             return level;
-        }
-        gain = NeutralGain(level.NeutralVolume, minimumDb, maximumDb);
+        gain = scale.Gain(level.NeutralVolume);
         return level with
         {
             LeftGainQ16_16 = level.LeftGainQ16_16 == 0 ? 0 : gain,
@@ -928,7 +882,7 @@ internal sealed class Client
         if (this.Declared is not { } declared || declared.VolumeReported || !link.VolumeReturns || !this.FollowsDevice
             || NativeOutput.DeviceVolume() is not { } level)
             return;
-        this._deviceRange = new DeviceRange(level.MinimumCentiDb, level.MaximumCentiDb);
+        this._deviceScale = DeviceScale.Of(level);
         SendDeviceVolume(link, level);
         this.Gains.Set(level.LeftGain, level.RightGain);
         declared.VolumeReported = true;
@@ -1464,13 +1418,6 @@ internal sealed class Client
     #endregion
 
     #region Nested types
-
-    /// <summary>
-    /// The range of a hardware control, in hundredths of a dB
-    /// </summary>
-    /// <param name="MinimumCentiDb">The bottom of the range</param>
-    /// <param name="MaximumCentiDb">The top of the range</param>
-    private readonly record struct DeviceRange(int MinimumCentiDb, int MaximumCentiDb);
 
     /// <summary>
     /// A configuration whose device is missing or did not read
