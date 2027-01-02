@@ -84,6 +84,11 @@ internal interface IAudioOutput : IDisposable
 internal interface IOutputRing
 {
     /// <summary>
+    /// Frames the ring holds when full
+    /// </summary>
+    ulong Capacity { get; }
+
+    /// <summary>
     /// Frames the ring takes now
     /// </summary>
     ulong Free { get; }
@@ -156,6 +161,11 @@ internal ref struct RingTurn : IDisposable
     #endregion
 
     #region Properties
+
+    /// <summary>
+    /// Frames the ring holds when full
+    /// </summary>
+    public readonly ulong Capacity => this._ring is null ? this._writer.Capacity : this._ring.Capacity;
 
     /// <summary>
     /// Frames the ring takes now

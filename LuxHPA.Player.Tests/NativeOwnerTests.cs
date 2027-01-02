@@ -253,13 +253,18 @@ public sealed class NativeOwnerTests
     }
 
     /// <summary>
-    /// Content that comes late plays out of a ring that still holds two periods, with no silence and no gap
+    /// Content that comes late plays out of a ring that still holds two periods, as deep as the device buffer or
+    /// deeper, with no silence and no gap
     /// </summary>
-    [Fact]
-    public void LateContentPlaysOutOfTheRingWithoutSilenceOrGap()
+    /// <param name="ringFrames">The frames of the ring</param>
+    [Theory]
+    [InlineData(FakeOutput.BufferFrames)]
+    [InlineData(2 * FakeOutput.BufferFrames)]
+    public void LateContentPlaysOutOfTheRingWithoutSilenceOrGap(ulong ringFrames)
     {
         WithStream(false, (owner, ports, device, control, parked, source) =>
         {
+            device.RingFrames = ringFrames;
             AssertOpened(OpenedEvent(owner, ports));
             Assert.True(ports.TrySend(EndpointCommand.Start(TestSupport.StartParked(control, parked))));
             FakeOutput output = device.Last!;
@@ -574,15 +579,15 @@ public sealed class NativeOwnerTests
     #region Nested types
 
     /// <summary>
-    /// An output with a ring of <see cref="BufferFrames"/> frames that plays when a test says so, or by itself with
-    /// <see cref="FakeDevice.Plays"/>
+    /// An output with a ring of <see cref="FakeDevice.RingFrames"/> frames that plays when a test says so, or by itself
+    /// with <see cref="FakeDevice.Plays"/>
     /// </summary>
     internal sealed class FakeOutput : IAudioOutput, IOutputRing
     {
         #region Constants
 
         /// <summary>
-        /// The frames of the ring
+        /// The frames of the buffer of the device
         /// </summary>
         public const ulong BufferFrames = 8;
 
@@ -787,12 +792,15 @@ public sealed class NativeOwnerTests
         public bool Disposed { get; private set; }
 
         /// <inheritdoc/>
+        public ulong Capacity => this._device.RingFrames;
+
+        /// <inheritdoc/>
         public ulong Free
         {
             get
             {
                 this.Calls++;
-                return BufferFrames - this._queued;
+                return this.Capacity - this._queued;
             }
         }
 
@@ -832,6 +840,11 @@ public sealed class NativeOwnerTests
         /// Whether every open is refused
         /// </summary>
         public bool Refuses { get; set; }
+
+        /// <summary>
+        /// The frames of the ring of its outputs
+        /// </summary>
+        public ulong RingFrames { get; set; } = FakeOutput.BufferFrames;
 
         /// <summary>
         /// The opens asked for, refused ones included

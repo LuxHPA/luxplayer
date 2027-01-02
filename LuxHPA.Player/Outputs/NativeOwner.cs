@@ -349,8 +349,7 @@ internal sealed class NativeStream
                     this.Drained |= prepared.Outcome == PrepareOutcome.Drained;
                     this._silence = mode == PrepareMode.Content
                                     && (prepared.Outcome != PrepareOutcome.AwaitingInput
-                                        || this.Output.Opened.BufferFrames - Math.Min(avail, this.Output.Opened.BufferFrames)
-                                        < 2 * this.Output.Opened.PeriodFrames);
+                                        || ring.Capacity - avail < 2 * this.Output.Opened.PeriodFrames);
                     return null;
                 case PrepareOutcome.Batch:
                     break;
